@@ -792,6 +792,10 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
                 * sizeof(struct gameos_read_epoch))) return STATUS_INVALID_PARAMETER;
         return gameos_query_readable_ranges( in_buf, in_len / sizeof(struct gameos_read_range), out_buf,
                 code == GAMEOS_QUERY_STAGE_RANGES );
+    case GAMEOS_BEGIN_STORAGE_WRITE:
+    case GAMEOS_END_STORAGE_WRITE:
+        if (!in_buf || in_len != sizeof(struct gameos_storage_write)) return STATUS_INVALID_PARAMETER;
+        return gameos_storage_write( in_buf, code == GAMEOS_BEGIN_STORAGE_WRITE );
     case GAMEOS_NOTIFY_STORAGE_WRITE:
     {
         const UINT64 *args = in_buf;

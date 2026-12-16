@@ -323,6 +323,8 @@ struct ds_worker_ctx
     SIZE_T src_scratch_cap;
     BYTE  *mid_scratch;
     SIZE_T mid_scratch_cap;
+    BYTE  *dst_scratch;
+    SIZE_T dst_scratch_cap;
     HANDLE io_event;
     z_stream inflate_stream;
 };
@@ -409,7 +411,8 @@ static bool ds_ptr_readable( const void *ptr, SIZE_T len )
     return true;
 }
 
-static HRESULT ds_read_file_all( HANDLE fh, UINT64 offset, BYTE *dst, UINT32 len, HANDLE io_event )
+static HRESULT ds_read_file_all( HANDLE fh, UINT64 offset, BYTE *dst, UINT32 len, HANDLE io_event,
+        UINT32 *written )
 {
     UINT32 done = 0;
     while (done < len)
@@ -445,6 +448,7 @@ static HRESULT ds_read_file_all( HANDLE fh, UINT64 offset, BYTE *dst, UINT32 len
         if (!rd) break;
         done += rd;
     }
+    if (written) *written = done;
     return S_OK;
 }
 
@@ -452,6 +456,53 @@ static void notify_storage_write( const BYTE *ptr, SIZE_T size, BOOL is_page_dst
 {
     UINT64 args[3] = { (UINT_PTR)ptr, size, is_page_dst ? 1 : 0 };
     NtDirectGraphicsCall( GAMEOS_NOTIFY_STORAGE_WRITE, args, sizeof(args), NULL, 0 );
+}
+
+/* The worker owns this bounded list for the entire asynchronous read. The
+ * addresses are stable until publication even if the guest remaps its views. */
+static void begin_page_write( struct ds_worker_ctx *ctx, struct gameos_storage_write *write,
+        const ULONG_PTR *pages, SIZE_T count, const struct ds_queue_item *item, bool raw_memory,
+        BYTE **out, bool *scatter )
+{
+    const UINT32 stride = DS_PHYS_PAGE_SIZE / 4096;
+    BYTE *scratch = NULL;
+    bool contiguous = true;
+    SIZE_T i;
+
+    if (sizeof(void *) != 8 || count > ARRAY_SIZE(write->pages)) return;
+    write->offset = item->dst_page_off;
+    write->size = item->dst_size;
+    for (i = 0; i < count; ++i)
+    {
+        write->pages[i] = pages[i];
+        if (i && pages[i] != pages[i - 1] + stride) contiguous = false;
+    }
+
+    /* Settle on the destination before pinning. Large fragmented decodes
+     * keep the XMem window instead of retaining a large buffer per worker. */
+    if (!contiguous && !raw_memory)
+    {
+        if (write->size > 1024 * 1024) return;
+        if (!(scratch = ensure_scratch( &ctx->dst_scratch, &ctx->dst_scratch_cap, write->size ))) return;
+    }
+    if (NtDirectGraphicsCall( GAMEOS_BEGIN_STORAGE_WRITE, write, sizeof(*write), NULL, 0 )) return;
+    *scatter = !contiguous;
+    *out = contiguous ? (BYTE *)(UINT_PTR)write->pages[0] + write->offset : scratch;
+}
+
+static void scatter_page_write( const struct gameos_storage_write *write, const BYTE *src )
+{
+    UINT32 i, offset = write->offset, remaining = write->size;
+
+    for (i = 0; remaining; ++i)
+    {
+        UINT32 bytes = min( remaining, DS_PHYS_PAGE_SIZE - offset );
+
+        memcpy( (BYTE *)(UINT_PTR)write->pages[i] + offset, src, bytes );
+        src += bytes;
+        remaining -= bytes;
+        offset = 0;
+    }
 }
 
 static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_ctx *wctx )
@@ -465,14 +516,17 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
     const BYTE *src_ptr = NULL;
     UINT32 src_len = item->src_size;
     BYTE *out_ptr = NULL;
+    struct gameos_storage_write write;
+    UINT32 written = is_zlib || bc_mode ? item->dst_size : min( src_len, item->dst_size );
     void *mapped_win = NULL;
-    bool temp_win = false;
+    bool temp_win = false, scatter = false;
     ULONG_PTR stack_pages[64];
     ULONG_PTR *pages_copy = NULL;
     SIZE_T n_pages = 0;
     BYTE *fallback_out = NULL;
     HRESULT hr = S_OK;
 
+    write.cookie = 0;
     if (!item->dst || !item->dst_size)
         return S_OK;
 
@@ -524,6 +578,9 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
         }
 
         if (all_nonzero)
+            begin_page_write( wctx, &write, pages_copy, n_pages, item, is_mem && !is_zlib && !bc_mode,
+                    &out_ptr, &scatter );
+        if (all_nonzero && !write.cookie)
         {
             if (n_pages <= DS_PHYS_WIN_PAGES)
             {
@@ -555,7 +612,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
             }
         }
 
-        if (!out_ptr)
+        if (!out_ptr && !write.cookie)
         {
             fallback_out = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, item->dst_size );
             if (!fallback_out)
@@ -582,7 +639,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
         else if (!is_zlib && !bc_mode)
         {
             UINT32 rd_len = src_len < item->dst_size ? src_len : item->dst_size;
-            hr = ds_read_file_all( item->file->handle, item->offset, out_ptr, rd_len, wctx->io_event );
+            hr = ds_read_file_all( item->file->handle, item->offset, out_ptr, rd_len, wctx->io_event, &written );
             src_ptr = out_ptr;
         }
         else
@@ -591,7 +648,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
             if (!sbuf) hr = E_OUTOFMEMORY;
             else
             {
-                hr = ds_read_file_all( item->file->handle, item->offset, sbuf, src_len, wctx->io_event );
+                hr = ds_read_file_all( item->file->handle, item->offset, sbuf, src_len, wctx->io_event, NULL );
                 src_ptr = sbuf;
             }
         }
@@ -629,17 +686,28 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
         }
         else if (is_zlib)
         {
-            if (!ds_zlib_inflate( wctx, src_ptr, src_len, out_ptr, item->dst_size, NULL ))
+            if (!ds_zlib_inflate( wctx, src_ptr, src_len, out_ptr, item->dst_size, &written ))
                 hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         }
-        else if (is_mem)
+        else if (is_mem && out_ptr)
         {
             UINT32 copy_sz = src_len < item->dst_size ? src_len : item->dst_size;
             memcpy( out_ptr, src_ptr, copy_sz );
         }
     }
 
-    if (!fallback_out)
+    if (write.cookie)
+    {
+        /* Failed in-place reads may already have modified the destination.
+         * Never publish unwritten bytes from a previous scratch use. */
+        if (SUCCEEDED(hr)) write.size = written;
+        else if (scatter) write.size = 0;
+        /* Uncompressed memory is already a contiguous source. */
+        if (scatter) scatter_page_write( &write, out_ptr ? out_ptr : src_ptr );
+        if (NtDirectGraphicsCall( GAMEOS_END_STORAGE_WRITE, &write, sizeof(write), NULL, 0 ) && SUCCEEDED(hr))
+            hr = E_FAIL;
+    }
+    else if (!fallback_out)
         notify_storage_write( out_ptr, !is_zlib && !bc_mode ? min( src_len, item->dst_size ) : item->dst_size, is_page_dst );
 
     /* Unmap or scatter-copy physical pages */
@@ -791,6 +859,7 @@ static DWORD WINAPI ds_queue_worker( void *param )
     if (wctx.phys_win) VirtualFree( wctx.phys_win, 0, MEM_RELEASE );
     if (wctx.src_scratch) HeapFree( GetProcessHeap(), 0, wctx.src_scratch );
     if (wctx.mid_scratch) HeapFree( GetProcessHeap(), 0, wctx.mid_scratch );
+    if (wctx.dst_scratch) HeapFree( GetProcessHeap(), 0, wctx.dst_scratch );
     if (wctx.inflate_stream.state) inflateEnd( &wctx.inflate_stream );
     return 0;
 }

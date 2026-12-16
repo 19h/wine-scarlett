@@ -7850,7 +7850,7 @@ struct phys_alias
     UINT_PTR address;
     SIZE_T size, count;
     char *base;
-    BOOL mixed, has_holes;
+    BOOL mixed, has_holes, storage;
     struct gameos_physical_tile tiles[];
 };
 
@@ -7910,13 +7910,23 @@ static struct
  * writes. A physical reader must see their published results before sampling. */
 static UINT32 phys_watch_batches;
 
-static struct phys_alias *find_phys_alias_locked( UINT64 cookie )
+/* Keep transient writers out of the GPU reader counts and write history. */
+static UINT32 phys_storage_pins[GAMEOS_PHYS_MAX_PAGES];
+
+static BOOL phys_frame_pinned_locked( UINT32 frame )
 {
+    return phys_pool.pins[frame] || phys_storage_pins[frame];
+}
+
+static struct phys_alias *find_phys_alias_locked( UINT64 cookie, BOOL storage )
+{
+    struct phys_alias *alias;
     UINT32 index = cookie;
 
     if (!index || index >= phys_pool.alias_capacity) return NULL;
     if (phys_pool.alias_slots[index].generation != (cookie >> 32)) return NULL;
-    return phys_pool.alias_slots[index].alias;
+    alias = phys_pool.alias_slots[index].alias;
+    return alias && alias->storage == storage ? alias : NULL;
 }
 
 static inline SIZE_T phys_va_hash( UINT64 key )
@@ -8395,7 +8405,7 @@ NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batc
         for (i = 0; i < count; ++i)
         {
             struct gameos_physical_alias_check *check = &batch->checks[i];
-            struct phys_alias *alias = find_phys_alias_locked( check->cookie );
+            struct phys_alias *alias = find_phys_alias_locked( check->cookie, FALSE );
 
             check->status = alias ? check_phys_alias_locked( alias ) : STATUS_INVALID_PARAMETER;
             if (check->status) all_current = FALSE;
@@ -8429,9 +8439,11 @@ static void release_phys_alias_locked( struct phys_alias *alias )
     {
         UINT32 idx = alias->tiles[i].frame;
 
-        if (!idx || --phys_pool.pins[idx] || phys_frame_allocation_locked( idx )) continue;
-        /* The guest freed this frame while it was leased. Reclaim it only
-         * once no GPU backing can still read the old contents. */
+        if (!idx) continue;
+        if (alias->storage) --phys_storage_pins[idx];
+        else --phys_pool.pins[idx];
+        if (phys_frame_pinned_locked( idx ) || phys_frame_allocation_locked( idx )) continue;
+        /* A guest free can race a storage write or an older GPU backing. */
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
         if (!fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                         (off_t)idx * frame_size, frame_size )) continue;
@@ -8539,6 +8551,16 @@ static NTSTATUS refresh_phys_alias_locked( struct phys_alias *alias,
     return STATUS_SUCCESS;
 }
 
+/* The shared view supplies stable addresses. The lease pins, not the
+ * mapping, protect the contents against allocation reuse. */
+static BOOL ensure_phys_frame_view_locked(void)
+{
+    if (!phys_pool.frame_view)
+        phys_pool.frame_view = mmap( NULL, phys_pool.total_pages * phys_pool.frame_size,
+                PROT_READ | PROT_WRITE, MAP_SHARED, phys_pool.fd, 0 );
+    return phys_pool.frame_view != MAP_FAILED;
+}
+
 NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, void *map, ULONG map_size )
 {
     BOOL by_frame = op == GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME;
@@ -8570,7 +8592,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     frame_size = phys_pool.frame_size;
     if (op != GAMEOS_ACQUIRE_PHYSICAL_ALIAS && !mixed)
     {
-        if (!(alias = find_phys_alias_locked( args->cookie ))) goto done;
+        if (!(alias = find_phys_alias_locked( args->cookie, FALSE ))) goto done;
         if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
             status = check_phys_alias_locked( alias );
         else if (op == GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME)
@@ -8631,6 +8653,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     alias->size = args->size;
     alias->count = count;
     alias->mixed = mixed;
+    alias->storage = FALSE;
     if (!phys_alias_frames_locked( alias, FALSE ))
     {
         free( alias );
@@ -8640,12 +8663,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     alias->base = NULL;
     if (by_frame)
     {
-        /* Lease pins protect the bytes. This mapping just gives them stable
-         * CPU addresses and also lets the allocator clear retired frames. */
-        if (!phys_pool.frame_view)
-            phys_pool.frame_view = mmap( NULL, phys_pool.total_pages * frame_size,
-                    PROT_READ | PROT_WRITE, MAP_SHARED, phys_pool.fd, 0 );
-        if (phys_pool.frame_view == MAP_FAILED)
+        if (!ensure_phys_frame_view_locked())
         {
             free( alias );
             status = STATUS_NOT_SUPPORTED;
@@ -9249,7 +9267,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
         {
             word = idx >> 6;
             bit = 1ull << (idx & 63);
-            if (!(phys_pool.bitmap[word] & bit) && !phys_pool.pins[idx])
+            if (!(phys_pool.bitmap[word] & bit) && !phys_frame_pinned_locked( idx ))
             {
                 phys_pool.bitmap[word] |= bit;
                 phys_pool.allocations[idx] = generation;
@@ -9263,7 +9281,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
             {
                 word = idx >> 6;
                 bit = 1ull << (idx & 63);
-                if (!(phys_pool.bitmap[word] & bit) && !phys_pool.pins[idx])
+                if (!(phys_pool.bitmap[word] & bit) && !phys_frame_pinned_locked( idx ))
                 {
                     phys_pool.bitmap[word] |= bit;
                     phys_pool.allocations[idx] = generation;
@@ -9315,7 +9333,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                         munmap( base, phys_pool.frame_size );
                     }
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
-                    else if (!phys_pool.pins[idx])
+                    else if (!phys_frame_pinned_locked( idx ))
                         fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                                 (off_t)idx * phys_pool.frame_size, phys_pool.frame_size );
 #endif
@@ -9718,10 +9736,46 @@ NTSTATUS gameos_drain_texture_events( struct gameos_texture_event_batch *batch, 
     return STATUS_SUCCESS;
 }
 
-/* A storage worker may write through a temporary mapping of a physical frame.
- * The kernel tracks writes per PTE. Expose changed pages through each watched
- * mapping before the worker signals completion, and record byte/page ranges for
- * frame-boundary texture refresh. */
+/* Storage writes through an alias are invisible to the kernel's per-PTE
+ * write watch. Publish to the aliases that exist at completion, not just
+ * those that existed when the worker acquired the destination. */
+static NTSTATUS notify_storage_frame_locked( UINT32 frame, UINT32 pages, UINT_PTR source )
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    UINT64 key = phys_pool.alias_heads[frame];
+
+    phys_note_frame_writes_locked( frame, pages, FALSE );
+    while (key)
+    {
+        struct phys_va_entry *entry = phys_va_slot_locked( key );
+        UINT_PTR alias = (UINT_PTR)key << page_shift;
+        unsigned int bits = pages & entry->valid_pages;
+        while (alias != source && bits)
+        {
+            unsigned int first = __builtin_ctz( bits ), n = __builtin_ctz( ~(bits >> first) );
+            UINT_PTR begin = alias + first * page_size;
+            SIZE_T len = n * page_size;
+            gameos_record_texture_event_locked( (UINT64)begin, (UINT64)begin + len, GAMEOS_TEX_EVENT_STORAGE );
+#ifdef USE_UFFD_WRITEWATCH
+            if (use_kernel_writewatch)
+            {
+                struct file_view *view = find_view( (void *)begin, len );
+                if (view && (view->protect & VPROT_WRITEWATCH))
+                {
+                    struct uffdio_writeprotect wp = { .range = { begin & ~host_page_mask,
+                            ROUND_SIZE( begin, len, host_page_mask ) } };
+                    if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) < 0)
+                        status = STATUS_UNSUCCESSFUL;
+                }
+            }
+#endif
+            bits &= ~(((1u << n) - 1) << first);
+        }
+        key = entry->next_alias;
+    }
+    return status;
+}
+
 NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size, BOOL is_page_dst )
 {
     UINT_PTR end = address + size, frame, mask;
@@ -9740,40 +9794,95 @@ NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size, BOOL is_pag
         unsigned int lo = (max( frame, address ) - frame) >> page_shift;
         unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
         unsigned int pages = (1u << hi) - (1u << lo);
-        UINT64 key = source && source->key ? phys_pool.alias_heads[source->pfn / (phys_pool.frame_size / page_size)] : 0;
-        if (source) phys_note_mapping_writes_locked( source, pages, FALSE );
-        while (key)
-        {
-            struct phys_va_entry *entry = phys_va_slot_locked( key );
-            UINT_PTR alias = (UINT_PTR)key << page_shift;
-            unsigned int bits = pages & source->valid_pages & entry->valid_pages;
-            while (alias != frame && bits)
-            {
-                unsigned int first = __builtin_ctz( bits ), n = __builtin_ctz( ~(bits >> first) );
-                UINT_PTR begin = alias + first * page_size;
-                SIZE_T len = n * page_size;
-                gameos_record_texture_event_locked( (UINT64)begin, (UINT64)begin + len, GAMEOS_TEX_EVENT_STORAGE );
-#ifdef USE_UFFD_WRITEWATCH
-                if (use_kernel_writewatch)
-                {
-                    struct file_view *view = find_view( (void *)begin, len );
-                    if (view && (view->protect & VPROT_WRITEWATCH))
-                    {
-                        struct uffdio_writeprotect wp = { .range = { begin & ~host_page_mask,
-                                ROUND_SIZE( begin, len, host_page_mask ) } };
-                        if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) < 0)
-                            status = STATUS_UNSUCCESSFUL;
-                    }
-                }
-#endif
-                bits &= ~(((1u << n) - 1) << first);
-            }
-            key = entry->next_alias;
-        }
+
+        if (source && source->key && notify_storage_frame_locked( source->pfn / (phys_pool.frame_size / page_size),
+                pages & source->valid_pages, frame )) status = STATUS_UNSUCCESSFUL;
         if (end - frame <= phys_pool.frame_size) break;
         frame += phys_pool.frame_size;
     }
 done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+/* A storage destination names physical frames, not a guest reservation.
+ * Pin them across I/O and decompression without creating temporary guest
+ * mappings, changing address-space generations or holding virtual_mutex. */
+static NTSTATUS begin_storage_write_locked( struct gameos_storage_write *args )
+{
+    const SIZE_T frame_size = GAMEOS_PHYS_PAGE_SIZE;
+    const UINT32 stride = frame_size / page_size;
+    UINT32 offset = args->offset, size = args->size, count, i;
+    struct phys_alias *alias;
+
+    if (!phys_pool.va_map || phys_pool.va_map_overflow || phys_pool.file_backed
+            || phys_pool.frame_size != frame_size || page_size != 4096 || sizeof(void *) != 8)
+        return STATUS_NOT_SUPPORTED;
+    if (args->cookie || offset >= frame_size || !size || size > ARRAY_SIZE(args->pages) * frame_size - offset)
+        return STATUS_INVALID_PARAMETER;
+    count = (offset + size + frame_size - 1) / frame_size;
+    if (!(alias = calloc( 1, sizeof(*alias) + count * sizeof(*alias->tiles) ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < count; ++i)
+    {
+        UINT64 pfn = args->pages[i], frame = pfn / stride;
+
+        if (pfn % stride || frame >= phys_pool.total_pages || !phys_frame_allocation_locked( frame ))
+        {
+            free( alias );
+            return STATUS_INVALID_PARAMETER;
+        }
+        alias->tiles[i].frame = frame;
+    }
+    if (!ensure_phys_frame_view_locked() || !insert_phys_alias_locked( alias ))
+    {
+        free( alias );
+        return STATUS_NO_MEMORY;
+    }
+    alias->storage = TRUE;
+    alias->address = offset;
+    alias->size = size;
+    alias->count = count;
+    for (i = 0; i < count; ++i)
+    {
+        UINT32 frame = alias->tiles[i].frame;
+
+        ++phys_storage_pins[frame];
+        if (mirrors_enabled) mirror_invalidate_locked( frame );
+        args->pages[i] = (UINT_PTR)(phys_pool.frame_view + frame * frame_size);
+    }
+    args->cookie = alias->cookie;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS end_storage_write_locked( const struct gameos_storage_write *args )
+{
+    struct phys_alias *alias = find_phys_alias_locked( args->cookie, TRUE );
+    NTSTATUS status = STATUS_SUCCESS;
+    UINT32 i, offset, remaining = args->size;
+
+    if (!alias || remaining > alias->size) return STATUS_INVALID_PARAMETER;
+    offset = alias->address;
+    for (i = 0; remaining; ++i)
+    {
+        UINT32 bytes = min( remaining, GAMEOS_PHYS_PAGE_SIZE - offset );
+        UINT32 first = offset >> page_shift, end = (offset + bytes + page_mask) >> page_shift;
+
+        if (notify_storage_frame_locked( alias->tiles[i].frame, (1u << end) - (1u << first), 0 ))
+            status = STATUS_UNSUCCESSFUL;
+        remaining -= bytes;
+        offset = 0;
+    }
+    release_phys_alias_locked( alias );
+    return status;
+}
+
+NTSTATUS gameos_storage_write( struct gameos_storage_write *args, BOOL begin )
+{
+    NTSTATUS status;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    status = begin ? begin_storage_write_locked( args ) : end_storage_write_locked( args );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
@@ -10662,7 +10771,7 @@ static UINT64 *mirror_frame_locked( UINT_PTR addr, unsigned int *budget )
     entry = phys_va_slot_locked( (addr & ~65535ull) >> page_shift );
     if (!entry || !entry->key || entry->valid_pages != 0xffff || (entry->pfn & 15)) return NULL;
     frame = entry->pfn / 16;
-    if (!frame || frame >= phys_pool.total_pages || phys_pool.pins[frame]
+    if (!frame || frame >= phys_pool.total_pages || phys_frame_pinned_locked( frame )
             || !(phys_pool.bitmap[frame >> 6] & (1ull << (frame & 63)))) return NULL;
     generation = &mirror_generations[frame];
     if (*generation && *generation != ~0ull) return generation;

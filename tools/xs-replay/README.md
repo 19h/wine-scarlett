@@ -559,6 +559,22 @@ certifies a prefix only if no other readable run follows within the
 reservation. The proof covers the layout. Write detection still samples
 the bytes at submission.
 
+Run `physical-write-watch-parity.exe --storage-pages` with the GameOS
+memfd pool. It checks that in-flight DirectStorage writes invalidate
+physical mirrors, reach remapped watch aliases and retain freed frame
+IDs until the last writer is done. It temporarily reserves the unused
+frame IDs in its own process without faulting in their contents.
+
+Build `storage-page-parity.c` as a 64-bit console fixture with the same
+Wine headers and kernel32 imports. Run it under `WINE_GAMEOS=1` with
+the matching xcrdapi, xmem and Unix ntdll. It checks the public queue,
+status and event path for scattered memory, partial DEFLATE, errors and
+file reads. A retained physical view should publish storage events with
+no temporary mapping events. Use `--mapped` with a file-backed physical
+pool or a pre-change runtime to require the fallback path instead.
+The fast path accepts up to 64 physical frames. Fragmented file reads
+and decodes above 1 MiB use the mapping window to bound worker scratch.
+
 Run `physical-write-watch-parity.exe --private-delta` to check two readers
 of the same private memory across a pending write, an explicit reset, a
 batch collection, loss of access and replacement at the same address.

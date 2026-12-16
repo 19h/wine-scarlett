@@ -613,6 +613,102 @@ static int test_physical_mirrors(graphics_call call)
     return 0;
 }
 
+static int test_storage_pages(graphics_call call)
+{
+    struct gameos_storage_write write = {.offset = FRAME - 2, .size = 4}, old, second;
+    struct gameos_physical_alias lease = {0}, wrong;
+    struct gameos_read_epoch epoch, busy;
+    struct gameos_watch_range range;
+    struct write_sample sample = {.frame_count = 2};
+    ULONG_PTR pfns[3], reversed[2], count = 3, n, *fill, reused;
+    DWORD granularity;
+    BYTE *data, *watch;
+    void *dirty[8];
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3);
+    CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((watch = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    CHECK(MapUserPhysicalPages(data, 2, pfns) && MapUserPhysicalPages(watch, 2, pfns));
+    memset(data, 0x5c, 2 * FRAME);
+    range = (struct gameos_watch_range){(UINT_PTR)(data + FRAME - 2), 4};
+    CHECK(arm_mirror(call, data + FRAME - 2, &epoch));
+
+    write.pages[0] = pfns[0];
+    CHECK(call(GAMEOS_BEGIN_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    write.pages[1] = pfns[1] + 1;
+    CHECK(call(GAMEOS_BEGIN_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    write.pages[1] = pfns[1];
+    CHECK(call(GAMEOS_BEGIN_STORAGE_WRITE, &write, sizeof(write) - 1, NULL, 0));
+    CHECK(!write.cookie && mirror_current(&epoch));
+    CHECK(!call(GAMEOS_BEGIN_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    CHECK(write.cookie && !mirror_current(&epoch));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MIRRORS, &range, sizeof(range), &busy, sizeof(busy)));
+    CHECK(!busy.sequence);
+    wrong = (struct gameos_physical_alias){.cookie = write.cookie};
+    CHECK(call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &wrong, sizeof(wrong), NULL, 0));
+    CHECK(call(GAMEOS_CHECK_PHYSICAL_ALIAS, &wrong, sizeof(wrong), NULL, 0));
+
+    /* Replace a mapping and enroll a second observer while the I/O is pending. */
+    reversed[0] = pfns[1];
+    reversed[1] = pfns[0];
+    CHECK(MapUserPhysicalPages(watch, 2, reversed) && !ResetWriteWatch(watch, 2 * FRAME));
+    lease.address = (UINT_PTR)data;
+    lease.size = 2 * FRAME;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    sample.frames[0].frame = pfns[0] / PAGES_PER_FRAME;
+    sample.frames[1].frame = pfns[1] / PAGES_PER_FRAME;
+    CHECK(!query(call, &sample));
+    memset((BYTE *)(UINT_PTR)write.pages[0] + FRAME - 2, 0x12, 2);
+    memset((BYTE *)(UINT_PTR)write.pages[1], 0x34, 1);
+    old = write;
+    write.size = 5;
+    CHECK(call(GAMEOS_END_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    write.size = 3;
+    write.pages[0] = write.pages[1] = 0;
+    CHECK(!call(GAMEOS_END_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    CHECK(call(GAMEOS_END_STORAGE_WRITE, &old, sizeof(old), NULL, 0));
+    CHECK(data[FRAME-3] == 0x5c && data[FRAME-2] == 0x12 && data[FRAME-1] == 0x12);
+    CHECK(data[FRAME] == 0x34 && data[FRAME+1] == 0x5c);
+    CHECK(watch[0] == 0x34 && watch[2 * FRAME - 1] == 0x12);
+    CHECK(!query(call, &sample) && sample.frames[0].pages == 0x8000 && sample.frames[1].pages == 1);
+    n = ARRAY_SIZE(dirty);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, watch, 2 * FRAME, dirty, &n, &granularity));
+    CHECK(n == 2 && granularity == PAGE && dirty[0] == watch && dirty[1] == watch + 2 * FRAME - PAGE);
+    CHECK(!call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    CHECK(VirtualFree(watch, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+
+    /* Two in-flight operations must keep a freed frame out of the allocator
+     * until both finish. Reserve the other frame IDs without touching the bulk data. */
+    write = (struct gameos_storage_write){.size = 1, .pages = {pfns[2]}};
+    second = write;
+    CHECK(!call(GAMEOS_BEGIN_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    CHECK(!call(GAMEOS_BEGIN_STORAGE_WRITE, &second, sizeof(second), NULL, 0));
+    CHECK(write.cookie != second.cookie && write.pages[0] == second.pages[0]);
+    CHECK(call(GAMEOS_END_STORAGE_WRITE, &old, sizeof(old), NULL, 0));
+    n = GAMEOS_PHYSICAL_MAX_FRAMES - 4;
+    CHECK((fill = HeapAlloc(GetProcessHeap(), 0, n * sizeof(*fill))));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &n, fill) && n == GAMEOS_PHYSICAL_MAX_FRAMES - 4);
+    count = 1;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns + 2) && count == 1);
+    *(BYTE *)(UINT_PTR)write.pages[0] = 0xc3;
+    CHECK(!call(GAMEOS_END_STORAGE_WRITE, &write, sizeof(write), NULL, 0));
+    count = 1;
+    CHECK(!AllocateUserPhysicalPages(GetCurrentProcess(), &count, &reused) && !count);
+    CHECK(*(BYTE *)(UINT_PTR)second.pages[0] == 0xc3);
+    second.size = 0;
+    CHECK(!call(GAMEOS_END_STORAGE_WRITE, &second, sizeof(second), NULL, 0));
+    count = 1;
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, &reused) && reused == pfns[2]);
+    CHECK((data = VirtualAlloc(NULL, FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK(MapUserPhysicalPages(data, 1, &reused) && !data[0]);
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &n, fill) && HeapFree(GetProcessHeap(), 0, fill));
+    count = 3;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3);
+    puts("Storage pins, remapped watches, independent epochs and deferred PFN reuse passed");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -635,6 +731,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     if (argc == 2 && !strcmp(argv[1], "--watch-observation")) return test_watch_observation(call);
     if (argc == 2 && !strcmp(argv[1], "--physical-mirrors")) return test_physical_mirrors(call);
+    if (argc == 2 && !strcmp(argv[1], "--storage-pages")) return test_storage_pages(call);
     if (argc == 2 && !strcmp(argv[1], "--private-delta")) return test_private_delta(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));

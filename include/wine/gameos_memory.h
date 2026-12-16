@@ -1,4 +1,4 @@
-/* Private memory-query ABI shared by GameOS ntdll and d3d12_xs. */
+/* Private memory ABI shared by GameOS ntdll, d3d12_xs and xcrdapi. */
 #ifndef __WINE_GAMEOS_MEMORY_H
 #define __WINE_GAMEOS_MEMORY_H
 
@@ -57,6 +57,20 @@ struct gameos_private_delta
     UINT64 sequence;
     UINT32 first;
     UINT32 end;
+};
+
+/* Begin with a bounded list of 4 KiB PFNs naming 64 KiB XMem pages.
+ * On success pages[] holds writable addresses until the matching end.
+ * Adjacent PFNs (stride 16) produce adjacent writable frames.
+ * End publishes size bytes from the original offset, even when the list
+ * or its guest mappings changed. A size of zero only drops the pins. */
+#define GAMEOS_BEGIN_STORAGE_WRITE     0x58530024u
+#define GAMEOS_END_STORAGE_WRITE       0x58530025u
+struct gameos_storage_write
+{
+    UINT64 cookie;
+    UINT32 offset, size;
+    UINT64 pages[64];
 };
 
 #define GAMEOS_TEX_EVENT_STORAGE       1u

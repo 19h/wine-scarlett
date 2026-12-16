@@ -4862,16 +4862,17 @@ static inline BOOL mirror_possible( UINT_PTR addr )
             & (1ull << (key & 63)));
 }
 
+/* After consecutive writes, release a short run of fully guarded frames
+ * in the same reservation at once. The hint is only used under virtual_mutex.
+ * It cannot establish that a page is a mirror or that it is writable. */
 static BOOL mirror_unprotect_locked( void *addr )
 {
+    static UINT_PTR next_frame;
     void *base = ROUND_ADDR( addr, 65535 );
     unsigned int j, size = 65536;
+    struct file_view *view;
 
     if (get_page_vprot( addr ) != MIRROR_WATCHED || !mirror_was_armed_locked( addr )) return FALSE;
-    /* Invalidate the whole physical frame before any PTE becomes writable.
-     * Avoid 16 faults on a streaming write. A subsequent protection change
-     * can split an alias, in which case only restore the faulting page. */
-    mirror_invalidate_range_locked( (UINT_PTR)base, (UINT_PTR)base + size );
     for (j = 0; j < 16; ++j)
         if ((get_page_vprot( (char *)base + j * 4096 ) & ~VPROT_WRITEWATCH) != MIRROR_ACCESS)
         {
@@ -4879,8 +4880,28 @@ static BOOL mirror_unprotect_locked( void *addr )
             size = 4096;
             break;
         }
+    if (size == 65536 && (UINT_PTR)base == next_frame && (view = find_view( base, size )))
+    {
+        UINT_PTR end = (UINT_PTR)view->base + view->size;
+
+        while (size < 8 * 65536 && end - (UINT_PTR)base - size >= 65536)
+        {
+            char *p = (char *)base + size;
+
+            if (!mirror_was_armed_locked( p )) break;
+            for (j = 0; j < 16; ++j)
+                if (get_page_vprot( p + j * 4096 ) != MIRROR_WATCHED) break;
+            if (j != 16) break;
+            size += 65536;
+        }
+    }
+
+    /* Invalidate every physical frame before restoring any write access,
+     * including frames that the writer might never reach. */
+    mirror_invalidate_range_locked( (UINT_PTR)base, (UINT_PTR)base + size );
     if (mprotect_range( base, size, 0, VPROT_WRITEWATCH )) return FALSE;
     set_page_vprot_bits( base, size, 0, VPROT_WRITEWATCH );
+    next_frame = size >= 65536 ? (UINT_PTR)base + size : 0;
     return TRUE;
 }
 

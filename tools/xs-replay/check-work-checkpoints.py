@@ -189,6 +189,32 @@ def check_summary():
             ("xid", "pid"), ("xid", "time only"), ("oom", "scope or pid")]
 
 
+def check_critical_waits():
+    collect = runpy.run_path(str(root / "xs-fault-report.py"))["collect"]
+    wait = ('0024:err:sync:RtlpWaitForCriticalSection section 00000000001A90B0 "?" '
+            'wait timed out in thread 0024, blocked by 0abc, retrying (60 sec)')
+    report = collect(["PRESENT_HB f=82", "120.331:" + wait, "FRAME_T f=82 frames=1", "180.331:" + wait,
+                      "PRESENT_HB f=83", "FRAME_T f=84 frames=1", wait.replace("0abc", "0120")])
+    assert report["signal_lines"] == {"critical_section_timeout": 3}
+    assert report["before_first_signal"]["PRESENT_HB"][-1]["text"] == "PRESENT_HB f=82"
+    first, second, last = report["critical_section_waits"]
+    assert first["line"] == 2 and first["waiter"] == "0024" and first["owner"] == "0abc"
+    assert first["section"] == "00000000001A90B0" and first["retry_seconds"] == 60
+    assert first["log_seconds"] == 120.331 and second["log_seconds"] == 180.331
+    assert first["previous_frame"] == second["previous_frame"] == 82
+    assert first["next_frame"] == second["next_frame"] == 83
+    assert last["owner"] == "0120" and last["previous_frame"] == 84 and last["next_frame"] is None
+    assert last["log_seconds"] is None
+    report = collect([wait] * 40 + ["PRESENT_HB f=1", "Failed to submit queue(s), vr -4."])
+    assert report["signal_lines"] == {"critical_section_timeout": 40, "device_loss": 1}
+    assert len(report["critical_section_waits"]) == 32
+    assert all(w["previous_frame"] is None and w["next_frame"] == 1 for w in report["critical_section_waits"])
+    assert not collect([wait.split(", blocked")[0], "WAIT #64", "PSO_SLOW total=150"])["signals"]
+    assert collect(["DXGI_ERROR_DEVICE_HUNG", "VkResult = -4", "vulkan device LOST",
+                    "Wine: Page fault", "unhandled exception", "Assertion test failed"])["signal_lines"] == {
+                        "device_loss": 3, "exception": 3}
+
+
 def check_batch_order():
     lines = ["QUEUE_REPORT report=1 device=123 reason=-4 mode=list",
              "QUEUE_WINDOW queue=direct report=1 first=8 count=13",
@@ -231,6 +257,7 @@ if __name__ == "__main__":
     check(args.evict, True)
     check_batch_order()
     check_summary()
+    check_critical_waits()
     if args.fault:
         check_fault(args.fault, False)
     if args.fault_only:

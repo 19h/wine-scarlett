@@ -82,6 +82,14 @@ PID are marked as time-only evidence. The report also accepts `--exit-code N`.
 Keep the source log, matching binaries and cache. If a log ends during
 a report the decoded window can be incomplete.
 
+A Wine critical-section timeout appears as `critical_section_timeout`.
+The report keeps the last 32 observations in `critical_section_waits`.
+Each names the section, waiting and owning Wine thread IDs in hex,
+the next retry interval and the surrounding frame numbers. Repeated
+observations can describe the same wait. A later frame shows that
+presentation advanced. The log alone cannot prove a deadlock or identify
+what the owning thread was doing.
+
 ### Memory pressure
 
 With `trace+vkmemory` in WINEDEBUG, win32u samples process-wide allocations

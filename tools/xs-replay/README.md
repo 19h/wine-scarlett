@@ -1160,6 +1160,13 @@ for watch in 0 1; do
 done
 ```
 
+Use `private-watch-parity.exe --epochs` to check layout changes, including
+replacement without a CPU write and reuse of the counters for large ranges.
+Pass `--large-private` to `static-upload-gpu-parity.exe` with both watch
+modes. Its unaligned 4 MiB view spans three layout regions. It checks a
+page update after Close and a subsequent recommit without a store. With
+private watch enabled and audit modes off it also requires a page refresh.
+
 Pass `--raw-keys` to `static-upload-gpu-parity.exe` to test the exact raw
 view cache with the default stable typed SRVs. It creates 128 widths at
 one address and 128 more addresses on the same page, then requests each

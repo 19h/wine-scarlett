@@ -76,6 +76,50 @@ static BOOL epoch_current(const struct gameos_read_epoch *epoch)
     return max(region, global) == epoch->sequence;
 }
 
+/* A same-address recommit can replace data without setting a write bit.
+ * Exercise a range too wide for a two-region readable-prefix stamp. */
+static int check_wide_watch(graphics_call call)
+{
+    const SIZE_T width = 5 * 1024 * 1024;
+    BYTE *data = VirtualAlloc(NULL, width + PAGE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    struct gameos_watch_range range = {(UINT_PTR)data, width};
+    struct gameos_private_watch_epoch epoch = {0};
+    UINT64 enable[] = {(UINT_PTR)data, width};
+    unsigned int i;
+    DWORD old;
+
+    CHECK(data && !call(GAMEOS_ENABLE_PRIVATE_WATCH, enable, sizeof(enable), NULL, 0));
+    data[width - 1] = 0x7d;
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, &range, sizeof(range), &epoch, sizeof(epoch)));
+    CHECK(range.allocation_base == (UINT_PTR)data && epoch_current(&epoch.layout));
+    CHECK(VirtualProtect(data + width, PAGE_BYTES, PAGE_READONLY, &old));
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, &range, sizeof(range), &epoch, sizeof(epoch)));
+    CHECK(epoch.unchanged && epoch_current(&epoch.layout));
+
+    CHECK(VirtualFree(data + width - PAGE_BYTES, PAGE_BYTES, MEM_DECOMMIT));
+    CHECK(VirtualAlloc(data + width - PAGE_BYTES, PAGE_BYTES, MEM_COMMIT, PAGE_READWRITE)
+            == data + width - PAGE_BYTES);
+    CHECK(!data[width - 1] && !epoch_current(&epoch.layout));
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, &range, sizeof(range), &epoch, sizeof(epoch)));
+    CHECK(!epoch.unchanged && epoch_current(&epoch.layout));
+    /* A reused counter must not make an older range appear current. */
+    for (i = 1; i <= 160; ++i)
+    {
+        struct gameos_watch_range other = {(UINT_PTR)data, width - i * PAGE_BYTES};
+        struct gameos_private_watch_epoch stamp = {0};
+
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, &other, sizeof(other), &stamp, sizeof(stamp)));
+        CHECK(epoch_current(&stamp.layout));
+    }
+    CHECK(VirtualAlloc(data + width - PAGE_BYTES, PAGE_BYTES, MEM_RESET, PAGE_READWRITE)
+            == data + width - PAGE_BYTES);
+    CHECK(!epoch_current(&epoch.layout));
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, &range, sizeof(range), &epoch, sizeof(epoch)));
+    CHECK(!epoch.unchanged && epoch_current(&epoch.layout));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const BOOL test_epochs = argc > 1 && !strcmp(argv[1], "--epochs");
@@ -94,6 +138,7 @@ int main(int argc, char **argv)
     ULONG_PTR pfns[2];
 
     CHECK(call && base && !check_watch_reuse(call));
+    if (test_epochs) CHECK(!check_wide_watch(call));
     CHECK(!ResetWriteWatch(base, 16 * PAGE_BYTES));
     base[PAGE_BYTES] = 9;
     base[3 * PAGE_BYTES] = 11;

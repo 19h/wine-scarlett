@@ -5572,8 +5572,12 @@ static void xs_query_static_upload_watches(struct xs_resource *const *views, UIN
 
         /* A new committed page may have no writes since it replaced
          * the bytes in the last snapshot. */
-        if (view->static_upload_watch_epoch.sequence && (!queried || !epochs[i].unchanged))
+        if (!queried || !epochs[i].unchanged)
             view->static_upload_initial = true;
+        /* Only renew a previously complete copy when the journal rules
+         * out changes since the last successful watch query. */
+        else if (view->static_upload_read_epoch.sequence)
+            view->static_upload_read_epoch = epochs[i].layout;
         view->static_upload_watch_base = queried ? ranges[i].allocation_base : 0;
         view->static_upload_watch_epoch = queried ? epochs[i].layout : (struct gameos_read_epoch){0};
         view->static_upload_watch_generation = queried && epochs[i].layout.sequence ? epochs[i].generation : 0;
@@ -5588,10 +5592,16 @@ static bool xs_sync_static_upload_view(struct xs_resource *view, UINT64 size)
     UINT64 checksum;
     bool copied = false;
 
-    if (size == ~0ull)
+    /* A current private watch certifies the entire readable range, even
+     * when it is too large for a regular readable-prefix epoch. */
+    if (size == ~0ull && view->static_upload_watch && xs_read_epoch_current(&view->static_upload_watch_epoch))
+    {
+        size = view->desc.Width;
+        if (size >= XS_STATIC_PAGE_UPLOAD_MIN_SIZE) epoch = view->static_upload_watch_epoch;
+    }
+    else if (size == ~0ull)
         size = xs_readable_bytes_at(view->cpu_ptr, view->desc.Width,
-                (view->static_upload_watch && view->desc.Width >= XS_STATIC_PAGE_UPLOAD_MIN_SIZE)
-                || !view->static_upload_watch ? &epoch : NULL);
+                !view->static_upload_watch || view->desc.Width >= XS_STATIC_PAGE_UPLOAD_MIN_SIZE ? &epoch : NULL);
     if (view->static_upload_read_epoch.sequence && !xs_read_epoch_current(&view->static_upload_read_epoch))
         view->static_upload_read_epoch.sequence = 0;
     if (!size) return false;
@@ -10792,10 +10802,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
             if (res->static_upload_watch_epoch.sequence && !xs_read_epoch_current(&res->static_upload_watch_epoch))
             {
-                /* The watch covered the old layout. Recover bytes even
-                 * if the replacement pages have no CPU writes to report. */
-                res->static_upload_initial = true;
-                dirty_flags[i] = true;
+                /* A shared or evicted stamp may expire without a change
+                 * to this view. Revalidate before trusting the dirty pages. */
+                xs_query_static_upload_watches(&res, 1);
+                if (res->static_upload_initial || !xs_read_epoch_current(&res->static_upload_watch_epoch))
+                    dirty_flags[i] = true;
             }
             if (audit && !dirty_flags[i] && !res->static_upload_initial)
             {

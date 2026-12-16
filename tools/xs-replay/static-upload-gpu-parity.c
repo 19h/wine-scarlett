@@ -259,10 +259,12 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
 
 int main(int argc, char **argv)
 {
-    const bool wide = argc > 1 && !strcmp(argv[1], "--wide");
+    const bool large = argc > 1 && !strcmp(argv[1], "--large-private");
+    const bool wide = large || (argc > 1 && !strcmp(argv[1], "--wide"));
     const bool reset_small = argc > 1 && !strcmp(argv[1], "--reset-small");
     const unsigned int submissions = reset_small ? 7 : 6;
-    const UINT32 width = (wide ? 16 : 2) * PAGE, first_offset = wide ? 16 : 0;
+    /* Four MiB at a nonzero offset spans three two-MiB layout regions. */
+    const UINT32 width = (large ? 1024 : wide ? 16 : 2) * PAGE, first_offset = wide ? 16 : 0;
     const UINT32 overlap_offset = (wide ? 4 : 1) * PAGE;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -286,6 +288,7 @@ int main(int argc, char **argv)
     BYTE *read;
     void *allocator;
     const char *watch = getenv("XS_STATIC_PRIVATE_WATCH");
+    bool refreshed_pages = false;
     unsigned int pass;
 
     EXPECT(dll && finished && data);
@@ -361,6 +364,7 @@ int main(int argc, char **argv)
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
         EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        if (large && pass == 2) refreshed_pages = views[0]->static_upload_partial;
         if (memcmp(read, data + first_offset, width) || memcmp(read + width, data + overlap_offset, PAGE))
         {
             fprintf(stderr, "Fenced typed views differed from guest bytes on submission %u\n", pass);
@@ -368,6 +372,10 @@ int main(int argc, char **argv)
         }
         IUnknown_Release((IUnknown *)list);
     }
+
+    if (large && views[0]->static_upload_watch && !getenv("XS_AUDIT_STATIC_PRIVATE_WATCH")
+            && !getenv("XS_AUDIT_TYPED_UPLOAD"))
+        EXPECT(refreshed_pages);
 
     ID3D12Resource_Unmap(readback, 0, NULL);
     ID3D12Resource_Release(readback);

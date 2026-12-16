@@ -92,6 +92,9 @@ def resolve(lines, batch_order=False):
             continue
         reason = "loss" if report["reason"] == "-4" else "timeout"
         base = dict(report=number, device=report["device"], reason=reason)
+        stride = int(report.get("stride", 1))
+        if stride > 1:
+            base["checkpoint_stride"] = stride
         names = sorted(name for serial, name in queues if serial == number)
         if not names:
             yield dict(base, status="missing history")
@@ -133,6 +136,16 @@ def resolve(lines, batch_order=False):
                     continue
                 result.update(boundary="end" if marker & 1 else "begin",
                               earliest=entries[matches[0]], latest=entries[matches[-1]])
+                if stride > 1 and ("operation" in result or not marker & 1):
+                    # The stage last crossed this marker. Report the full next
+                    # group, including any holes in the bounded CPU history.
+                    start = result.get("operation", {}).get("ordinal", 0) + 1
+                    limit = result["earliest"].get("operations")
+                    if limit is not None and start <= limit:
+                        last = min(start + stride - 1, limit)
+                        covered = {op["ordinal"] for op in near if start <= op["ordinal"] <= last}
+                        result["following_group"] = dict(first=start, last=last, retained=len(covered),
+                                                         complete=len(covered) == last - start + 1)
                 if len(matches) > 1:
                     yield dict(result, status="ambiguous replay")
                 else:

@@ -129,15 +129,21 @@ struct vkd3d_checkpoint_op
     size_t shader_size, ps_size;
 };
 
+#define VKD3D_MAX_CHECKPOINT_STRIDE 32
+
 struct vkd3d_checkpoint_ops
 {
     struct vkd3d_mutex mutex;
-    unsigned int cursor;
+    unsigned int cursor, stride;
     struct vkd3d_checkpoint_op entries[131072];
 };
 
 void vkd3d_checkpoint_ops_init(struct d3d12_device *device)
 {
+    const char *option = getenv("VKD3D_CHECKPOINT_STRIDE");
+    unsigned long stride = 1;
+    char *end;
+
     if (sizeof(uintptr_t) < sizeof(uint64_t)
             || !(device->checkpoint_ops = vkd3d_calloc(1, sizeof(*device->checkpoint_ops))))
     {
@@ -145,6 +151,18 @@ void vkd3d_checkpoint_ops_init(struct d3d12_device *device)
         return;
     }
     vkd3d_mutex_init(&device->checkpoint_ops->mutex);
+    if (option && *option)
+    {
+        stride = strtoul(option, &end, 10);
+        if (*option < '0' || *option > '9' || *end || !stride || stride > VKD3D_MAX_CHECKPOINT_STRIDE)
+        {
+            WARN("Invalid VKD3D_CHECKPOINT_STRIDE, keeping per-command markers.\n");
+            stride = 1;
+        }
+    }
+    device->checkpoint_ops->stride = stride;
+    if (stride > 1)
+        ERR("CHECKPOINT_STRIDE commands=%lu\n", stride);
 }
 
 void vkd3d_checkpoint_ops_cleanup(struct d3d12_device *device)
@@ -180,6 +198,11 @@ static uintptr_t vkd3d_checkpoint_work(struct d3d12_command_list *list, const ch
         state ? state->checkpoint_shader_size : 0, state ? state->checkpoint_ps_size : 0,
     };
     vkd3d_mutex_unlock(&ops->mutex);
+    /* Preserve every command in CPU history. In grouped mode the list
+     * boundaries cover the first and last partial groups, and only a
+     * completed group needs an additional GPU progress marker. */
+    if (ops->stride > 1 && list->checkpoint_operations % ops->stride)
+        return 0;
     return id;
 }
 
@@ -190,7 +213,8 @@ static uintptr_t vkd3d_checkpoint_work(struct d3d12_command_list *list, const ch
     if (list->device->checkpoint_ops) \
     { \
         id_ = vkd3d_checkpoint_work(list, #cmd, state, a, b, c); \
-        VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)id_)); \
+        if (list->device->checkpoint_ops->stride == 1) \
+            VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)id_)); \
     } \
     VK_CALL(cmd(list->vk_command_buffer, __VA_ARGS__)); \
     if (id_) VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)(id_ | 1))); \
@@ -8634,13 +8658,19 @@ static void vkd3d_report_checkpoint(struct d3d12_device *device, const char *que
     uintptr_t recording = marker & ~(uintptr_t)VKD3D_CHECKPOINT_MASK;
     unsigned int ordinal = (marker & VKD3D_CHECKPOINT_MASK) >> 1;
     struct vkd3d_checkpoint_ops *ops = device->checkpoint_ops;
-    struct vkd3d_checkpoint_op window[7] = {0};
-    unsigned int i, center = ordinal;
+    struct vkd3d_checkpoint_op window[4 + VKD3D_MAX_CHECKPOINT_STRIDE] = {0};
+    unsigned int i, center = ordinal, after = 3;
 
     if (!ops || !ordinal)
         ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=%s\n",
                 queue, data->stage, (uint64_t)marker, report, device->queue_checkpoints ? "list" : "op");
     if (!ops || !marker) return;
+
+    /* A stopped stage may be anywhere before the next progress marker.
+     * At list begin the window is centered on operation one. Never cross
+     * into another recording, including after a Reset or ring wrap. */
+    if (ops->stride > 1 && (ordinal || !(marker & 1)))
+        after = ops->stride - !ordinal;
 
     vkd3d_mutex_lock(&ops->mutex);
     for (i = 0; i < ARRAY_SIZE(ops->entries); ++i)
@@ -8652,7 +8682,7 @@ static void vkd3d_report_checkpoint(struct d3d12_device *device, const char *que
         index = (op->id & VKD3D_CHECKPOINT_MASK) >> 1;
         if (!center) center = marker & 1 ? index : 1;
         if (index + 3 < center) break;
-        if (index <= center + 3) window[index + 3 - center] = *op;
+        if (index <= center + after) window[index + 3 - center] = *op;
     }
     vkd3d_mutex_unlock(&ops->mutex);
 
@@ -8703,8 +8733,9 @@ void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
         vkd3d_report_fault_addresses(device, report);
     if (!device->vk_info.NV_device_diagnostic_checkpoints)
         return;
-    ERR("QUEUE_REPORT report=%u device=%p reason=%d mode=%s work=%u\n", report, device, reason,
-            device->queue_checkpoints ? "list" : "op", !!device->checkpoint_ops);
+    ERR("QUEUE_REPORT report=%u device=%p reason=%d mode=%s work=%u stride=%u\n", report, device, reason,
+            device->queue_checkpoints ? "list" : "op", !!device->checkpoint_ops,
+            device->checkpoint_ops ? device->checkpoint_ops->stride : 0);
     queues[0] = device->direct_queue;
     queues[1] = device->async_direct_queue;
     queues[2] = device->compute_queue;

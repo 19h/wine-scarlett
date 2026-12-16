@@ -9682,8 +9682,7 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
     return status;
 }
 
-#define GAMEOS_TEX_EVENT_RING_CAP 4096u
-static struct gameos_texture_event gameos_tex_events[GAMEOS_TEX_EVENT_RING_CAP];
+static struct gameos_texture_event gameos_tex_events[GAMEOS_TEX_EVENT_CAPACITY];
 static UINT32 gameos_tex_event_count;
 static UINT32 gameos_tex_event_overflow;
 
@@ -9700,9 +9699,9 @@ static void gameos_record_texture_event_locked( UINT64 start, UINT64 end, UINT32
             return;
         }
     }
-    if (gameos_tex_event_count >= GAMEOS_TEX_EVENT_RING_CAP)
+    if (gameos_tex_event_count >= ARRAY_SIZE(gameos_tex_events))
     {
-        gameos_tex_event_overflow = 1;
+        gameos_tex_event_overflow |= GAMEOS_TEX_EVENT_LOST(kind);
         return;
     }
     gameos_tex_events[gameos_tex_event_count].start = start;
@@ -9722,10 +9721,10 @@ NTSTATUS gameos_drain_texture_events( struct gameos_texture_event_batch *batch, 
     cap = (out_len - sizeof(*batch)) / sizeof(batch->events[0]);
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     n = gameos_tex_event_count;
-    if (n > cap)
+    while (n > cap)
     {
-        n = cap;
-        gameos_tex_event_overflow = 1;
+        --n;
+        gameos_tex_event_overflow |= GAMEOS_TEX_EVENT_LOST(gameos_tex_events[n].kind);
     }
     if (n) memcpy( batch->events, gameos_tex_events, n * sizeof(batch->events[0]) );
     batch->count = n;

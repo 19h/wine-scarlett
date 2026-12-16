@@ -559,6 +559,10 @@ certifies a prefix only if no other readable run follows within the
 reservation. The proof covers the layout. Write detection still samples
 the bytes at submission.
 
+Run `physical-write-watch-parity.exe --texture-events` to check loss flags
+for short reads and full notification queues, coalescing at the limit
+and reset on the next drain.
+
 Run `physical-write-watch-parity.exe --storage-pages` with the GameOS
 memfd pool. It checks that in-flight DirectStorage writes invalidate
 physical mirrors, reach remapped watch aliases and retain freed frame
@@ -1154,6 +1158,10 @@ it reopens, even when the ordinary write watch has already been reset.
 and a partial group. On alternate submits, it clears the first buffer's
 write watch too and notifies both ends of the array. Fenced readback checks
 that groups sharing a mask bit still refresh independently.
+`--placed-storage-overflow` places the only notification for the last
+buffer just before and just after the old and current event limits.
+It checks both pages after the fence with a clean write watch, then
+repeats ordinary submissions to check recovery.
 
 Use `--placed-interleaved-residency-churn` to change page accessibility
 while adding and removing 129 aliases across two watch groups. The fenced

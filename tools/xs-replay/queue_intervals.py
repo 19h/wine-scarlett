@@ -10,7 +10,7 @@ SPAN = re.compile(rb"VKSPAN q=([\da-fA-F]+) seq=(\d+) cpu=(\d+) begin=(\d+) end=
 ZONE = re.compile(rb"\bCPUZONE XS_FT_(\w+) (\d+) (\d+)\b")
 WINE = re.compile(rb"(\d+)\.\d{3}:[\da-fA-F]+:(?:warn|fixme|trace|err):")
 OTHER = re.compile(rb"vkd3d:[\da-fA-F]+:(?:warn|fixme|trace|err):vkd3d:|WAIT_EDGE ")
-PHASES = (b"UP_COLLECT", b"UP_HEAPS", b"UP_FULLSCAN", b"WW_QUERY", b"WW_BUFFER", b"WW_DESC", b"UP_TEX")
+PHASES = (b"UP_COLLECT", b"UP_LOCK", b"UP_HEAPS", b"UP_FULLSCAN", b"WW_QUERY", b"WW_BUFFER", b"WW_DESC", b"UP_TEX")
 
 
 def merged(spans):
@@ -195,13 +195,18 @@ class QueueTrace:
         if cursor < end:
             gaps.append((cursor, end))
         exposed = list(intersection(gaps, uploads))
-        phases = {name.decode().lower(): overlap(records, intersection(exposed, merged(self.zones[name])))
-                  for name in PHASES if self.zones[name]}
+        zones = {name.decode().lower(): merged(self.zones[name]) for name in PHASES if self.zones[name]}
+        phases = {name: overlap(records, intersection(exposed, spans)) for name, spans in zones.items()}
+        labelled = merged(span for spans in zones.values() for span in spans)
+        classified = overlap(records, intersection(exposed, labelled))
         gpu = overlap(records, timed)
         submitted = overlap(records, pending)
         upload_time = overlap(records, uploads)
         uncovered = overlap(records, exposed)
         wall = [b - a for a, b, _ in records]
+        # Keep the fractional frame budget exact until after the per-frame cap.
+        excess = [max(0, ticks * fps - rate) for ticks in wall]
+        unclassified = [u - c for u, c in zip(uncovered, classified)]
         waiting = [s - g for s, g in zip(submitted, gpu)]
         other = [w - s - u for w, s, u in zip(wall, submitted, uncovered)]
         if self.tagged:
@@ -210,21 +215,33 @@ class QueueTrace:
             # Another queue may be executing ordinary command lists while
             # this one uploads. Only remove time outside the union of bodies.
             exclusive = [g - b for g, b in zip(gpu, body)]
+            combined = [u + e for u, e in zip(uncovered, exclusive)]
 
         def summary(indices):
             def mean(values):
                 return round(sum(values[i] for i in indices) * 1000 / (rate * len(indices)), 4)
 
-            result = {"count": len(indices), "timed_ms": mean(gpu),
+            def excess_ms(values):
+                # Reducing a phase in a fast frame cannot recover a missed
+                # deadline in another. Phases can overlap, so test each alone.
+                total = sum(min(excess[i], values[i] * fps) for i in indices)
+                return round(total * 1000 / (rate * fps), 4)
+
+            limits = {name: excess_ms(values) for name, values in phases.items()}
+            limits["unclassified"] = excess_ms(unclassified)
+            deadline = {"total": excess_ms(wall), "uncovered_upload": excess_ms(uncovered),
+                        "uncovered_phases": dict(sorted(limits.items(), key=lambda item: -item[1]))}
+            result = {"count": len(indices), "timed_ms": mean(gpu), "deadline_excess_ms": deadline,
                       "pending_only_ms": mean(waiting), "upload_zone_ms": mean(upload_time),
                       "uncovered_upload_ms": mean(uncovered), "uncovered_other_ms": mean(other),
                       "uncovered_phases_ms": {name: mean(values) for name, values in phases.items()},
                       "late_without_uncovered_upload": sum((wall[i] - uncovered[i]) * fps > rate for i in indices)}
             if self.tagged:
+                deadline["uncovered_and_prefix_only"] = excess_ms(combined)
                 result["tagged_uploads"] = {
                     "prefix_ms": mean(prefix), "prefix_only_ms": mean(exclusive), "other_timed_ms": mean(body),
                     "late_without_uncovered_and_prefix_only": sum(
-                        (wall[i] - uncovered[i] - exclusive[i]) * fps > rate for i in indices)}
+                        (wall[i] - combined[i]) * fps > rate for i in indices)}
             return result
 
         return {"queues": len(self.clocks), "rejoined": self.rejoined,

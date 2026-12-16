@@ -93,6 +93,28 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(first["late_without_uncovered_upload"], 1)
         self.assertEqual(first["tagged_uploads"]["late_without_uncovered_and_prefix_only"], 0)
 
+    def test_deadline_excess(self):
+        # The first frame is 20 ms late. The 5 ms in the next frame and the
+        # part of the 24 ms texture upload beyond the miss must not count.
+        q = report(trace())["queue_overlap"]
+        e = q["all"]["deadline_excess_ms"]
+        self.assertEqual(e, {"total": 20, "uncovered_upload": 20,
+                             "uncovered_phases": {"up_tex": 20, "unclassified": 20, "ww_desc": 11}})
+        self.assertEqual(q["slowest_percent"]["deadline_excess_ms"], e)
+
+        # The overlapping 1 ms belongs to both phases. Subtract the union
+        # only once when calculating the time still missing a label.
+        log = trace() + f"CPUZONE XS_FT_UP_LOCK {cpu(99)} {cpu(119)}\n"
+        e = report(log)["queue_overlap"]["all"]["deadline_excess_ms"]
+        self.assertEqual(e["uncovered_phases"], {"up_tex": 20, "up_lock": 20, "ww_desc": 11, "unclassified": 1})
+        self.assertEqual(list(e["uncovered_phases"].values()), [20, 20, 11, 1])
+
+        log = tagged_trace().replace(f" {cpu(90)}\n", f" {cpu(75)}\n")
+        log = log.replace(f" {cpu(125)}\n", f" {cpu(80)}\n")
+        e = report(log)["queue_overlap"]["all"]["deadline_excess_ms"]
+        self.assertEqual(e["uncovered_upload"], 15)
+        self.assertEqual(e["uncovered_and_prefix_only"], 20)
+
     def test_bad_prefix(self):
         for old, new in (("prefix=2", "prefix=4"), ("extra=0", "extra=1"),
                          ("up=0 prefix=0", "up=1 prefix=0"), ("prefix=1", "prefix=0"),

@@ -82,6 +82,16 @@ PID are marked as time-only evidence. The report also accepts `--exit-code N`.
 Keep the source log, matching binaries and cache. If a log ends during
 a report the decoded window can be incomplete.
 
+If the title handled the exception and wrote a dump, add
+`--minidump /path/to/matching.dmp`. Check the dump timestamp against the
+run, particularly when a prefix contains several sessions. The `minidump`
+section gives the Wine thread ID, exception code, instruction address and
+module offset when known. Memory faults also give the operation and target
+when recorded. A null location means the dump listed no image there.
+On AMD64 the first 4 KiB from the saved exception stack pointer can supply
+up to 16 `stack_candidates`. These pointers can include data or stale
+values. They do not prove a call chain or ownership of the fault.
+
 A Wine critical-section timeout appears as `critical_section_timeout`.
 The report keeps the last 32 observations in `critical_section_waits`.
 Each names the section, waiting and owning Wine thread IDs in hex,

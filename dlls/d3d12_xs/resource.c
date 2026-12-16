@@ -5784,7 +5784,7 @@ struct xs_static_upload_scan
     struct xs_resource **list; /* each holds a reference for the scan */
     UINT32 count, next, phase;
     UINT32 total, changed;
-    UINT64 bytes, reused;
+    UINT64 bytes, reused, copied;
     bool mirrors;
 };
 
@@ -5965,7 +5965,7 @@ struct xs_static_upload_region
 
 /* When enrolling, observe before the whole-view comparison. Otherwise
  * update only stale pieces. A length of zero means no piece hash yet. */
-static bool xs_update_static_region(struct xs_resource *view, UINT64 off, UINT32 len,
+static UINT32 xs_update_static_region(struct xs_resource *view, UINT64 off, UINT32 len,
         xs_direct_graphics_call call, bool initial, UINT64 *bytes, UINT64 *reused)
 {
     struct xs_static_upload_region *region = &view->static_upload_regions[off / XS_STATIC_REGION_BYTES];
@@ -5975,7 +5975,7 @@ static bool xs_update_static_region(struct xs_resource *view, UINT64 off, UINT32
     UINT32 count = (len + XS_STATIC_PIECE_BYTES - 1) / XS_STATIC_PIECE_BYTES;
     bool layout = region->length == len && xs_read_epoch_current(&region->layout);
     UINT32 pending[XS_STATIC_PIECE_COUNT], next = 0, n = 0, i;
-    bool copied = false;
+    UINT32 copied = 0;
 
     if (!layout)
     {
@@ -6033,40 +6033,58 @@ static bool xs_update_static_region(struct xs_resource *view, UINT64 off, UINT32
         }
         piece->length = part;
         piece->changed = true;
-        copied = true;
+        copied += part;
     }
     return copied;
 }
 
-/* Probe only for eligibility. A missing stamp here falls back to the
- * regular full comparison. No probe authorizes skipping any bytes. */
-static bool xs_alloc_static_regions(struct xs_resource *view, UINT64 size, xs_direct_graphics_call call)
+/* At creation the view may still enter private write watch. Only
+ * seed physical history if some piece is observable. After registration
+ * on the non-private list, even a view with no observable pieces can
+ * compare by piece and avoid copying unchanged bytes. These probes
+ * establish eligibility only, never permission to skip a read. */
+static bool xs_static_regions_supported(const BYTE *src, UINT64 size, bool seed)
 {
-    struct gameos_watch_range range = {(UINT_PTR)view->cpu_ptr, min(size, XS_STATIC_PIECE_BYTES)};
-    UINT64 groups = 1 + (view->desc.Width - 1) / XS_STATIC_REGION_BYTES;
-    struct gameos_read_epoch epoch;
+    struct gameos_read_epoch epochs[GAMEOS_WATCH_GROUP_SIZE];
+    const UINT32 batch = ARRAY_SIZE(epochs) * XS_STATIC_PIECE_BYTES;
+    UINT64 off;
 
-    if (!call || XS_GETENV("XS_AUDIT_TYPED_UPLOAD") || groups > ~(SIZE_T)0 / sizeof(*view->static_upload_regions)
-            || call(GAMEOS_QUERY_PHYSICAL_MIRRORS, &range, sizeof(range), &epoch, sizeof(epoch))
-            || !xs_read_epoch_current(&epoch)) return false;
+    for (off = 0; off < size; off += batch)
+    {
+        UINT32 len = min(size - off, batch), i;
+
+        if (!xs_query_mirror_pieces(src + off, len, epochs)) return false;
+        if (!seed) return true;
+        for (i = 0; i * XS_STATIC_PIECE_BYTES < len; ++i)
+            if (xs_read_epoch_current(&epochs[i])) return true;
+    }
+    return false;
+}
+
+static bool xs_alloc_static_regions(struct xs_resource *view, UINT64 size, bool seed)
+{
+    UINT64 groups = 1 + (view->desc.Width - 1) / XS_STATIC_REGION_BYTES;
+
+    if (XS_GETENV("XS_AUDIT_TYPED_UPLOAD") || groups > ~(SIZE_T)0 / sizeof(*view->static_upload_regions)
+            || !xs_static_regions_supported(view->cpu_ptr, size, seed)) return false;
     view->static_upload_regions = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
             (SIZE_T)groups * sizeof(*view->static_upload_regions));
     return !!view->static_upload_regions;
 }
 
-static bool xs_scan_static_regions(struct xs_resource *view, UINT64 size, UINT64 *bytes, UINT64 *reused)
+static UINT64 xs_scan_static_regions(struct xs_resource *view, UINT64 size, UINT64 *bytes, UINT64 *reused, bool seed)
 {
     xs_direct_graphics_call call = xs_watch_graphics_call();
-    bool initial = !view->static_upload_regions, copied = false;
-    UINT64 off;
+    bool initial = !view->static_upload_regions;
+    UINT64 off, copied = 0;
 
-    if (!size) return false;
+    if (!size) return 0;
     if (initial)
     {
-        if (!xs_alloc_static_regions(view, size, call))
+        if (!xs_alloc_static_regions(view, size, seed))
         {
             *bytes += size;
-            return xs_sync_static_upload_view(view, size);
+            return xs_sync_static_upload_view(view, size) ? size : 0;
         }
     }
     else if (__atomic_load_n(&view->cpu_dirty, __ATOMIC_ACQUIRE))
@@ -6078,12 +6096,12 @@ static bool xs_scan_static_regions(struct xs_resource *view, UINT64 size, UINT64
     }
 
     for (off = 0; off < size; off += XS_STATIC_REGION_BYTES)
-        copied |= xs_update_static_region(view, off, min(XS_STATIC_REGION_BYTES, size - off),
+        copied += xs_update_static_region(view, off, min(XS_STATIC_REGION_BYTES, size - off),
                 call, initial, bytes, reused);
     if (!initial) return copied;
 
     *bytes += size;
-    return xs_sync_static_upload_view(view, size);
+    return xs_sync_static_upload_view(view, size) ? size : 0;
 }
 
 /* Cover the creation copy too. Descriptor publication can be followed by a
@@ -6096,7 +6114,7 @@ static bool xs_seed_raw_upload(struct xs_resource *view, UINT64 size)
         UINT64 bytes = 0, reused = 0;
 
         if (!watch || strcmp(watch, "0"))
-            return xs_scan_static_regions(view, size, &bytes, &reused);
+            return xs_scan_static_regions(view, size, &bytes, &reused, true) != 0;
     }
     return xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size, &view->last_upload_checksum);
 }
@@ -6125,15 +6143,15 @@ static bool xs_acquire_wide_mirror(struct xs_resource *view)
     return xs_query_mirror_pieces(view->cpu_ptr, view->desc.Width, epochs);
 }
 
-static bool xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mirrors,
+static UINT64 xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mirrors,
         UINT64 *bytes, UINT64 *reused)
 {
     bool acquired, copied;
 
     if (mirrors && view->desc.Width > XS_STATIC_REGION_LIMIT)
-        return xs_scan_static_regions(view, size, bytes, reused);
+        return xs_scan_static_regions(view, size, bytes, reused, false);
     *bytes += size;
-    if (!mirrors || view->desc.Width <= 65536) return xs_sync_static_upload_view(view, size);
+    if (!mirrors || view->desc.Width <= 65536) return xs_sync_static_upload_view(view, size) ? size : 0;
     acquired = size == view->desc.Width && view->static_upload_clean_streak >= 2
             && xs_acquire_wide_mirror(view);
     copied = xs_sync_static_upload_view(view, size);
@@ -6142,7 +6160,7 @@ static bool xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mi
     if (view->static_upload_wide_epochs && (!acquired || view->cpu_dirty || view->static_upload_partial
             || !xs_static_mirror_current(view) || !xs_read_epoch_current(&view->static_upload_read_epoch)))
         view->static_upload_wide_epochs[0].sequence = 0;
-    return copied;
+    return copied ? size : 0;
 }
 
 static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
@@ -6154,7 +6172,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     struct gameos_read_epoch epochs[ARRAY_SIZE(views)];
     UINT8 indices[ARRAY_SIZE(views)];
     UINT32 count, qcount, i, pos, pending, total = 0, changed = 0;
-    UINT64 bytes = 0, reused = 0;
+    UINT64 bytes = 0, reused = 0, copied = 0, written;
     for (;;)
     {
         struct xs_resource *r;
@@ -6193,8 +6211,9 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                         &view->static_upload_read_epoch);
                 else view->static_upload_read_epoch = epochs[i];
                 view->static_upload_readable = size;
-                if (xs_scan_static_mirror(view, size, scan->mirrors, &bytes, &reused))
+                if ((written = xs_scan_static_mirror(view, size, scan->mirrors, &bytes, &reused)))
                 {
+                    copied += written;
                     view->static_upload_clean_streak = 0;
                     ++changed;
                 }
@@ -6222,8 +6241,9 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                 continue;
             }
             view->static_upload_mirror_epoch.sequence = 0;
-            if (xs_scan_static_mirror(view, view->static_upload_readable, scan->mirrors, &bytes, &reused))
+            if ((written = xs_scan_static_mirror(view, view->static_upload_readable, scan->mirrors, &bytes, &reused)))
             {
+                copied += written;
                 view->static_upload_clean_streak = 0;
                 ++changed;
             }
@@ -6244,6 +6264,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     scan->bytes += bytes;
     scan->changed += changed;
     scan->reused += reused;
+    scan->copied += copied;
     ReleaseSRWLockExclusive(&scan->lock);
 }
 
@@ -6323,8 +6344,8 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
         CloseThreadpoolWork(work);
     }
     if (scan.total && timing && (!(dev->dbg_present_count % 100) || !strcmp(timing, "all")))
-        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u reused=%I64u\n",
-                dev->dbg_present_count, scan.total, scan.bytes, scan.changed, scan.reused);
+        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u reused=%I64u copied=%I64u\n",
+                dev->dbg_present_count, scan.total, scan.bytes, scan.changed, scan.reused, scan.copied);
 }
 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:

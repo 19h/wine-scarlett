@@ -1220,10 +1220,21 @@ of 24 fences, including alias rewrites and changes in readability.
 Use `--physical-regions` on a host with kernel write watch and 4 KiB
 pages. Eight overlapping inline buffer descriptors each cover 8 MiB
 plus one page. They cross both the layout stamp and physical mirror
-query limits. The test checks the bytes after alias writes following
-Close, a remap, full rewrites, a protection hole and restoration.
+query limits. The first tile has a read-only alias. The test checks that
+later tiles still enroll and that writes through the writable alias reach
+both ends of the view after Close. It also checks a remap, full rewrites,
+a protection hole and restoration.
 During the hole only the readable prefix may change. Repeat with
 `XS_STATIC_PHYSICAL_WATCH=0` for the whole-view comparison path.
+
+Use `--physical-compare` to cover every frame with a read-only alias.
+The collector must compare every readable byte on each submission, but
+can still update the upload mirror in 64 KiB pieces. If the host lacks
+physical mirror queries, the whole-view fallback remains in use.
+With `XS_WATCH_TIMING=all`, `STATIC_VIEW_UPLOAD` reports compared bytes
+in `bytes`, bytes skipped under valid write stamps in `reused`, and the
+subset of compared bytes written to the host upload mirror in `copied`.
+These counters do not measure traffic on the PCIe bus.
 
 On a host with kernel write watch and 4 KiB pages, pass
 `--physical-mirrors` to extend this test to 36 submissions. It locates

@@ -122,6 +122,7 @@ struct vkd3d_vulkan_info
     bool KHR_external_memory_capabilities;
     /* EXT instance extensions */
     bool EXT_debug_report;
+    bool EXT_debug_utils;
 
     /* KHR device extensions */
     bool KHR_buffer_device_address;
@@ -156,6 +157,7 @@ struct vkd3d_vulkan_info
     bool EXT_depth_range_unrestricted;
     bool EXT_descriptor_indexing;
     bool EXT_device_fault;
+    bool EXT_device_address_binding_report;
     bool EXT_extended_dynamic_state;
     bool EXT_fragment_shader_interlock;
     bool EXT_mesh_shader;
@@ -239,11 +241,20 @@ struct vkd3d_instance
     enum vkd3d_api_version api_version;
 
     VkDebugReportCallbackEXT vk_debug_callback;
+    VkDebugUtilsMessengerEXT binding_messenger;
+    struct vkd3d_binding_history *binding_history;
+    uint64_t watch_va;
+    unsigned int watch_events;
 
     uint64_t host_ticks_per_second;
 
     unsigned int refcount;
 };
+
+void vkd3d_report_address_bindings(struct vkd3d_instance *instance, unsigned int report,
+        unsigned int index, const VkDeviceFaultAddressInfoEXT *address);
+void vkd3d_annotate_binding(struct vkd3d_instance *instance, const struct d3d12_resource *resource,
+        uint64_t size);
 
 union vkd3d_thread_handle
 {

@@ -54,6 +54,8 @@ VK_INSTANCE_EXT_PFN(vkGetPhysicalDeviceExternalBufferProperties)
 
 /* VK_EXT_debug_report */
 VK_INSTANCE_EXT_PFN(vkCreateDebugReportCallbackEXT)
+VK_INSTANCE_EXT_PFN(vkCreateDebugUtilsMessengerEXT)
+VK_INSTANCE_EXT_PFN(vkDestroyDebugUtilsMessengerEXT)
 VK_INSTANCE_EXT_PFN(vkDestroyDebugReportCallbackEXT)
 
 /* VK_EXT_calibrated_timestamps */

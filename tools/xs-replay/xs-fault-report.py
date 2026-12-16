@@ -10,7 +10,7 @@ import subprocess
 import time
 
 resolver = runpy.run_path(str(Path(__file__).with_name("resolve-queue-checkpoints.py")))
-FAULT = re.compile(r"\b(FAULT_READY|VKFAULT_(?:COUNTS|DETAIL|ADDRESS|VENDOR|NATIVE|BUFFER)) (.*)")
+FAULT = re.compile(r"\b(FAULT_READY|VKFAULT_(?:COUNTS|DETAIL|ADDRESS|VENDOR|NATIVE|BUFFER|BINDINGS?)) (.*)")
 LOSS = re.compile(r"\b(?:vr|VkResult)\s*[=:]?\s*-4\b|VK_ERROR_DEVICE_LOST|DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)"
                   r"|Vulkan device lost|QUEUE_REPORT .*reason=-4\b", re.I)
 EXCEPTION = re.compile(r"unhandled (?:page fault|exception)|exception [0-9a-f]{8} in system thread|"
@@ -88,6 +88,38 @@ def read_memory(log, run):
                 if str(row["pid"]) == run.get("pid") and row["scope"] == run.get("scope"):
                     samples.append(row)
     return memory_summary(samples, "time", 1)
+
+
+def address_summary(records):
+    """Keep the driver's binding evidence separate from the optional native VA registry."""
+    kinds = {"1": "read", "2": "write", "3": "execute", "4": "unknown_instruction_pointer",
+             "5": "invalid_instruction_pointer", "6": "faulting_instruction_pointer"}
+    objects = {"8": "memory", "9": "buffer", "10": "image"}
+    rows = {}
+    for r in records:
+        if "report" not in r or "index" not in r:
+            continue
+        key = r["report"], r["index"]
+        row = rows.setdefault(key, dict(report=key[0], index=key[1], bindings=[], coverage=None))
+        if r["kind"] == "VKFAULT_ADDRESS":
+            row.update(address=r.get("address"), precision=r.get("precision"),
+                       access=kinds.get(r.get("type"), "unknown"))
+        elif r["kind"] == "VKFAULT_NATIVE":
+            row["native_registry"] = r
+        elif r["kind"] == "VKFAULT_BINDINGS":
+            row["coverage"] = r
+        elif r["kind"] == "VKFAULT_BINDING":
+            row["bindings"].append(dict(r, object_type=objects.get(r.get("type"), "other")))
+    for row in rows.values():
+        counts = row["coverage"] or {}
+        states = [s for s in ("live", "unbound") if counts.get(s + "_hits", "0") != "0"]
+        if not {"events", "live_hits", "unbound_hits"} <= counts.keys():
+            row["overlap"] = "unavailable"
+        elif counts["events"] == "0":
+            row["overlap"] = "no_events"
+        else:
+            row["overlap"] = "_and_".join(states) or "no_recorded_overlap"
+    return list(rows.values())
 
 
 def collect(stream):
@@ -178,7 +210,8 @@ def collect(stream):
     return dict(run=run, binaries=binaries, signals=first, signal_lines=counters, preceding_errors=list(errors),
                 vulkan_memory=memory_summary(vulkan, "tick", .001), last_pool_growth=pools,
                 before_first_signal=before, latest={k: list(v) for k, v in progress.items()},
-                diagnostics=diagnostics, queues=queues, raw_markers=raw, warnings=warnings)
+                diagnostics=diagnostics, addresses=address_summary(diagnostics),
+                queues=queues, raw_markers=raw, warnings=warnings)
 
 
 def kernel_events(lines, pid, scope):

@@ -84,7 +84,7 @@ def check_lookup(rows):
         assert all(op["shader"]["matches"] == shader["matches"] for op in row["nearby"])
 
 
-def check_fault(path, fault_only):
+def check_fault(path, fault_only, bindings=False):
     reporter = runpy.run_path(str(root / "xs-fault-report.py"))
     run = reporter["analyze"](path)
     assert "Queue checkpoint checks passed." in path.read_text(errors="replace")
@@ -94,6 +94,34 @@ def check_fault(path, fault_only):
         return [r for r in run["diagnostics"] if r["kind"] == kind]
 
     assert len(records("FAULT_READY")) == 2
+    assert all(r.get("bindings", "0") == str(int(bindings)) for r in records("FAULT_READY"))
+    if bindings:
+        assert [x["overlap"] for x in run["addresses"]] == ["live", "unbound", "live", "live"] * 2
+        assert [x["access"] for x in run["addresses"]] == ["read", "write", "read", "faulting_instruction_pointer"] * 2
+        assert run["addresses"][1]["bindings"][0]["object_type"] == "image"
+        rows = records("VKFAULT_BINDINGS")
+        assert [(r["index"], r["live_hits"], r["unbound_hits"]) for r in rows] == [
+            ("0", "3", "0"), ("1", "0", "1"), ("2", "1", "0"), ("3", "2", "0")] * 2
+        assert all(r["events"] == "131081" and r["live"] == "5" and r["unbinds"] == "65538"
+                   and r["annotated"] == "2" and (r["index"] not in ("0", "3") or r["outside"] == "1")
+                   and r["unmatched"] == r["dropped"] == "0" for r in rows)
+        matches = records("VKFAULT_BINDING")
+        placed = [r for r in matches if r["resource"] != "0"]
+        assert [r["index"] for r in placed] == ["0", "3"] * 2
+        assert all(r["state"] == "live" and r["offset"] == "65536" and r["allocation"] == "131072"
+                   and r["type"] == "9" and int(r["span"]) >= 64 and int(r["heap"], 0) for r in placed)
+        assert [(r["index"], r["state"], r["type"], r["handle"]) for r in matches if r not in placed] == [
+            ("0", "live", "8", "0x1"), ("0", "live", "10", "0x4"),
+            ("1", "unbound", "10", "0x4"), ("2", "live", "9", "0x5"),
+            ("3", "live", "8", "0x1")] * 2
+        for r in matches:
+            if r["state"] == "live":
+                assert r["unbind_ms"] == "0"
+            else:
+                assert int(r["unbind_ms"]) >= int(r["bind_ms"])
+    else:
+        assert not records("VKFAULT_BINDINGS") and not records("VKFAULT_BINDING")
+        assert all(x["overlap"] == "unavailable" for x in run["addresses"])
     assert len(records("VKFAULT_COUNTS")) == len(records("VKFAULT_DETAIL")) == 2
     assert all(r["description"] == "Synthetic loss" for r in records("VKFAULT_DETAIL"))
     if fault_only:
@@ -195,6 +223,8 @@ if __name__ == "__main__":
     parser.add_argument("evict", type=Path)
     parser.add_argument("--fault", type=Path)
     parser.add_argument("--fault-only", type=Path)
+    parser.add_argument("--bindings", type=Path)
+    parser.add_argument("--bindings-unsupported", type=Path)
     parser.add_argument("--group", nargs=3, metavar=("NORMAL", "SHORT", "EVICTED"), type=Path)
     args = parser.parse_args()
     check_lookup(check(args.work, False))
@@ -205,6 +235,10 @@ if __name__ == "__main__":
         check_fault(args.fault, False)
     if args.fault_only:
         check_fault(args.fault_only, True)
+    if args.bindings:
+        check_fault(args.bindings, False, bindings=True)
+    if args.bindings_unsupported:
+        check_fault(args.bindings_unsupported, False)
     if args.group:
         check_group(args.group[0])
         check_group(args.group[1], short=True)

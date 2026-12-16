@@ -1547,6 +1547,17 @@ check on the proposed saving. The queue marks can include waits and omit
 other work on the device. Inspect calibration brackets, clock corrections
 and actual frame times in a matched run before attributing a speedup.
 
+To rank upload work by the deadlines it could affect, inspect
+`deadline_excess_ms` in each cohort. `total` sums each frame's time beyond
+its budget in milliseconds. `uncovered_upload` caps the saving in each
+frame at that frame's excess before summing. `uncovered_phases` applies
+the same cap to each phase independently and lists the largest first.
+`unclassified` covers gaps in the phase labels, including short spans.
+Overlapping phases can cover the same miss, so their values cannot be
+added. On tagged logs, `uncovered_and_prefix_only` applies the cap once
+to the combined CPU and exclusive GPU upload time. These estimates hold
+the remaining work fixed. A large value warrants a matched timing test.
+
 New logs include `tagged_uploads` for lists marked by the XS upload
 pre-barrier. Copy lists and alternate barrier paths can be unmarked.
 `prefix_ms` measures the union of those leading intervals across queues.

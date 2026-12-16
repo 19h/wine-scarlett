@@ -78,21 +78,27 @@ static BOOL physical_epoch_current(const struct gameos_read_epoch *epoch)
             *(volatile UINT64 *)(UINT_PTR)epoch->global_address) == epoch->sequence;
 }
 
-static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished, BOOL mirrors, BOOL growth)
+static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
+        BOOL mirrors, BOOL growth, BOOL regions)
 {
     enum { FRAME = 65536, VIEWS = 4100, STRIDE = 16384, WIDTH = 32768, FRAMES = VIEWS * STRIDE / FRAME + 1 };
-    enum { EXTRA = 8, WIDE = FRAME + FRAME / 2, BASE = 64 * FRAME };
+    enum { EXTRA = 8 };
+    const UINT32 base = (regions ? 16 : 64) * FRAME;
+    const UINT32 wide = regions ? 128 * FRAME + PAGE : FRAME + FRAME / 2;
+    const unsigned int remap = regions ? base / FRAME + 73 : 3;
+    const char *watch = getenv("XS_STATIC_PHYSICAL_WATCH");
     ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
     unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0, wide_hits = 0, registered = 0;
-    BYTE *data, *writer;
+    BYTE *data, *writer, *snapshot = NULL;
+    const BYTE *expected;
     DWORD protection, old;
     enum { HOLE = 23 * FRAME, PARTIAL = HOLE / STRIDE - 1, AFTER = (HOLE + FRAME) / STRIDE };
     BYTE saved[(AFTER - PARTIAL) * WIDTH];
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
-    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS + EXTRA,
-            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            regions ? XS_DESC_HEAP_HOST_MAX + 1 : VIEWS + EXTRA, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_HEAP_PROPERTIES read_heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
-    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = VIEWS * WIDTH + EXTRA * WIDE,
+    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = VIEWS * WIDTH + EXTRA * wide,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
     D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
@@ -121,6 +127,36 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&read));
 
+    if (regions)
+    {
+        snapshot = HeapAlloc(GetProcessHeap(), 0, wide + (EXTRA - 1) * STRIDE);
+        EXPECT(snapshot);
+        /* Inline V#s exercise the actual paged collector above the typed
+         * view size limit. Each descriptor extends past 128 full tiles. */
+        for (i = 0; i < EXTRA; ++i)
+        {
+            UINT64 va = (UINT_PTR)data + base + i * STRIDE;
+            UINT32 words[] = {(UINT32)va, (UINT32)(va >> 32) & 0xffff, wide, 0x31014204};
+
+            memcpy(heap->shadow_cpu + (VIEWS + i) * heap->xbox_inc, words, sizeof(words));
+        }
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
+                (void **)&list));
+        CHECK(METHOD(list, 9, close_fn)(list));
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
+        EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        IUnknown_Release((IUnknown *)list);
+        for (i = 0; i < EXTRA; ++i)
+        {
+            struct xs_resource *view = views[VIEWS + i] = heap->entries[VIEWS + i].res;
+
+            EXPECT(view && view->cpu_ptr == data + base + i * STRIDE && view->desc.Width == wide);
+            EXPECT(!view->static_upload_watch && view->mapped_upload_ptr);
+        }
+    }
+
     srv.Format = DXGI_FORMAT_R16_UINT;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -131,12 +167,12 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
 
         /* Exercise both growth across a reallocation and new registrations
          * in spare capacity. Keep every previously registered view live. */
-        for (i = registered; i < active + (pass == 1 ? EXTRA : 0); ++i)
+        for (i = registered; i < active + (pass == 1 && !regions ? EXTRA : 0); ++i)
         {
             unsigned int slot = i < active ? i : VIEWS + i - active;
 
-            srv.Buffer.NumElements = (slot < VIEWS ? WIDTH : WIDE) / 2;
-            srv.ResourceLocation = (UINT_PTR)data + (slot < VIEWS ? slot * STRIDE : BASE + (slot - VIEWS) * STRIDE);
+            srv.Buffer.NumElements = (slot < VIEWS ? WIDTH : wide) / 2;
+            srv.ResourceLocation = (UINT_PTR)data + (slot < VIEWS ? slot * STRIDE : base + (slot - VIEWS) * STRIDE);
             handle.ptr = (UINT_PTR)heap->shadow_cpu + slot * heap->xbox_inc;
             METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
             views[slot] = heap->entries[slot].res;
@@ -152,19 +188,18 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
         for (i = 0; i < EXTRA; ++i)
         {
             struct xs_resource *view = views[VIEWS + i];
-            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, VIEWS * WIDTH + i * WIDE,
-                    view->host_res, view->host_pool_idx == XS_MEM_POOL_RAW_SRV ? view->host_pool_off : 0, WIDE);
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, VIEWS * WIDTH + i * wide,
+                    view->host_res, view->host_pool_idx == XS_MEM_POOL_RAW_SRV ? view->host_pool_off : 0, wide);
         }
         CHECK(METHOD(list, 9, close_fn)(list));
-        /* Leave the wide views unchanged past the former rotation threshold.
-         * View 3 starts 48 KiB into a tile and ends in a third tile. Touch
-         * its tail and its first tile through a different VA after Close. */
+        /* In mirror mode view 3 starts 48 KiB into a tile and ends in
+         * a third tile. Touch both through a different VA after Close. */
         if (pass == 13 || pass == 23 || pass == 29)
         {
-            struct gameos_read_epoch *epochs = views[VIEWS + 3]->static_upload_wide_epochs;
-            if (mirrors && epochs && physical_epoch_current(&epochs[0]) && physical_epoch_current(&epochs[1]))
+            struct gameos_read_epoch *epochs = mirrors ? views[VIEWS + 3]->static_upload_wide_epochs : NULL;
+            if (epochs && physical_epoch_current(&epochs[0]) && physical_epoch_current(&epochs[1]))
                 ++wide_hits;
-            writer[BASE + (pass == 23 ? 3 * STRIDE : 2 * FRAME) + 319] ^= 0x7d;
+            writer[base + (pass == 23 ? 3 * STRIDE : 2 * FRAME) + 319] ^= 0x7d;
         }
         /* Rewrite an actually protected view through its second mapping
          * after Close. Stay outside the remapped and partially readable
@@ -180,16 +215,19 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
                     break;
                 }
             }
-        if (pass == 6) EXPECT(MapUserPhysicalPages(data + 3 * FRAME, 1, pfns + FRAMES));
-        if (pass == 9) EXPECT(MapUserPhysicalPages(data + 3 * FRAME, 1, pfns + 3));
+        if (pass == 6) EXPECT(MapUserPhysicalPages(data + remap * FRAME, 1, pfns + FRAMES));
+        if (pass == 9) EXPECT(MapUserPhysicalPages(data + remap * FRAME, 1, pfns + remap));
         if (pass == 12) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 26));
         if (pass == 14) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 17));
+        if (regions && (pass == 4 || pass == 11 || pass == 23))
+            writer[base + wide - 1] ^= 0x74;
         if (pass == 15) memset(writer, 0x58, FRAMES * FRAME);
         /* A protected tile clips the preceding view and hides four more.
          * Keep their old GPU bytes until the reader can see the writes. */
         if (pass == 17)
         {
             memcpy(saved, read + PARTIAL * WIDTH, sizeof(saved));
+            if (regions) memcpy(snapshot, data + base, wide + (EXTRA - 1) * STRIDE);
             EXPECT(VirtualProtect(data + HOLE, FRAME, PAGE_NOACCESS, &protection));
         }
         if (pass >= 17 && pass <= 19)
@@ -198,6 +236,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
             writer[HOLE] += pass;
             writer[HOLE + FRAME - 1] += pass;
             saved[STRIDE - 1] = writer[HOLE - 1];
+            if (regions) writer[base + wide - 1] ^= 0x94;
         }
         if (pass == 20) EXPECT(VirtualProtect(data + HOLE, FRAME, protection, &old));
         if (pass % 4)
@@ -209,9 +248,11 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
             writer[FRAMES * FRAME + 31] = pass;
         }
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
-        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
-        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + regions));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + regions, finished));
         EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        if (regions && pass == 11 && (!watch || strcmp(watch, "0")) && !getenv("XS_AUDIT_TYPED_UPLOAD"))
+            EXPECT(views[VIEWS]->static_upload_regions && views[VIEWS]->static_upload_partial);
         /* Verify that this path actually cached the two different prefixes.
          * Their layout stamps must also expire on the protection change. */
         EXPECT(views[PARTIAL]->static_upload_read_epoch.sequence);
@@ -225,14 +266,23 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
                 fprintf(stderr, "Fenced physical view %u differed from guest bytes on submission %u\n", i, pass);
                 return 2;
             }
+        expected = data + base;
+        if (regions && pass >= 17 && pass <= 19)
+        {
+            /* The new prefix is visible. The suffix must still match the
+             * last submission before the hole, even beyond the next tile. */
+            memcpy(snapshot, data + base, HOLE - base);
+            expected = snapshot;
+        }
         for (i = 0; i < EXTRA; ++i)
-            if (memcmp(read + VIEWS * WIDTH + i * WIDE, data + BASE + i * STRIDE, WIDE))
+            if (memcmp(read + VIEWS * WIDTH + i * wide, expected + i * STRIDE, wide))
             {
                 fprintf(stderr, "Fenced wide physical view %u differed on submission %u\n", i, pass);
                 return 2;
             }
         IUnknown_Release((IUnknown *)list);
     }
+    if (snapshot) HeapFree(GetProcessHeap(), 0, snapshot);
     ID3D12Resource_Unmap(readback, 0, NULL);
     ID3D12Resource_Release(readback);
     IUnknown_Release((IUnknown *)fence);
@@ -295,11 +345,12 @@ int main(int argc, char **argv)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     if (argc > 1 && (!strcmp(argv[1], "--raw-keys") || !strcmp(argv[1], "--physical")
-            || !strcmp(argv[1], "--physical-mirrors") || !strcmp(argv[1], "--physical-growth")))
+            || !strcmp(argv[1], "--physical-mirrors") || !strcmp(argv[1], "--physical-growth")
+            || !strcmp(argv[1], "--physical-regions")))
     {
         int result = !strcmp(argv[1], "--raw-keys") ? test_raw_keys(dll, device, data)
                 : test_physical(dll, device, finished, !strcmp(argv[1], "--physical-mirrors"),
-                        !strcmp(argv[1], "--physical-growth"));
+                        !strcmp(argv[1], "--physical-growth"), !strcmp(argv[1], "--physical-regions"));
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

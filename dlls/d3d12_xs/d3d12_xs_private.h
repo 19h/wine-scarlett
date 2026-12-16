@@ -1382,7 +1382,8 @@ struct xs_resource
     union
     {
         UINT64                static_upload_watch_generation; /* private write watch */
-        struct gameos_read_epoch *static_upload_wide_epochs; /* non-private views over 64 KiB */
+        struct gameos_read_epoch *static_upload_wide_epochs; /* non-private views over 64 KiB through 2 MiB */
+        struct xs_static_upload_region *static_upload_regions; /* non-private views larger than 2 MiB */
     };
     bool                      static_upload_window;
     UINT32                    xg_linear_plane_pitch;

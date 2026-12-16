@@ -1734,6 +1734,7 @@ struct vkd3d_queue
     /* Access to VkQueue must be externally synchronized. */
     struct vkd3d_mutex mutex;
     struct vkd3d_checkpoint_history *checkpoint_history;
+    struct vkd3d_queue_intervals *intervals;
 
     struct d3d12_device *device;
     VkQueue vk_queue;

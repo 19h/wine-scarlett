@@ -599,6 +599,24 @@ static inline void xs_ft_add(enum xs_ft_kind k, LONG64 t0)
     xs_ft_add_ticks(k, xs_ft_now() - t0);
 }
 
+static inline bool xs_upload_intervals_enabled(void)
+{
+    const char *opt = XS_GETENV("VKD3D_QUEUE_INTERVALS");
+    return opt && opt[0] == '1' && !opt[1];
+}
+
+void xs_log_upload_interval(const char *name, LONG64 start, LONG64 end);
+
+static inline LONG64 xs_upload_ticks(const char *name, LONG64 start)
+{
+    LONG64 end = xs_ft_now();
+
+    if (xs_upload_intervals_enabled()) xs_log_upload_interval(name, start, end);
+    return end - start;
+}
+
+#define xs_ft_add_upload(kind, start) xs_ft_add_ticks(kind, xs_upload_ticks(#kind, start))
+
 #define XS_FT_SAMPLE_BITS 5u
 #define XS_FT_RECORDING_SHARDS 32u
 

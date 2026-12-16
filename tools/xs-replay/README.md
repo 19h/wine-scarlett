@@ -1473,11 +1473,27 @@ overlapping spans before clipping them to each frame. Overlap measures
 concurrency only. It cannot establish how much faster a frame would be
 without that work.
 
-For a diagnostic capture with `CPUZONE XS_FT_UPLOADS`, `VKCAL` and
-`VKSPAN` records, use `--queue-overlap` to separate upload preparation
-that overlaps outstanding submissions from time with no measured queue
-work. The CPU and queue probes must cover the same process, clock and
-entire interval. An ordinary frame log alone cannot supply this breakdown.
+Set `VKD3D_QUEUE_INTERVALS=1` and enable `warn+d3d12_xs` in Wine's debug
+channels to record both sides of the upload path in one log. This enables
+the frame clock and detailed watch counters. `CPUZONE XS_FT_UPLOADS` covers
+each upload pass, with nested zones for phases of at least 50 microseconds.
+The bundled backend records `VKCAL` calibration points and `VKSPAN` intervals
+for command list batches. It inserts two timestamp command buffers in each
+execute submission and checks an older fence on slot reuse. The probe adds
+GPU commands, CPU work and log traffic. Leave it off for final FPS runs.
+
+Use `--queue-overlap` to separate upload preparation that overlaps outstanding
+submissions from time with no measured queue work. Both probes must cover
+the same process, clock and entire interval. A queue needs graphics or
+compute capability, 64-bit timestamps and calibrated clock support. A missed
+slot, an unsupported execute path or a calibration failure stops tracing on
+that queue and emits `VKSPAN_SKIP`. Normal submissions continue.
+
+Turn on `VKD3D_QUEUE_INTERVALS=1` for the software
+`xs-descriptor-watch.exe --queue-intervals` fixture to exercise a full
+timestamp ring wrap, zero-plane presents and overlapping upload mirrors.
+Check its log with `--frames 6 60 --queue-overlap --uploads`. The timer
+results here verify the measurement path only.
 
 ```sh
 python3 tools/xs-replay/frame-budget.py "$log" --frames 850 1209 --uploads --queue-overlap

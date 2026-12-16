@@ -79,7 +79,7 @@ static BOOL physical_epoch_current(const struct gameos_read_epoch *epoch)
 }
 
 static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
-        BOOL mirrors, BOOL growth, BOOL regions)
+        BOOL mirrors, BOOL growth, BOOL regions, BOOL compare)
 {
     enum { FRAME = 65536, VIEWS = 4100, STRIDE = 16384, WIDTH = 32768, FRAMES = VIEWS * STRIDE / FRAME + 1 };
     enum { EXTRA = 8 };
@@ -89,7 +89,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     const char *watch = getenv("XS_STATIC_PHYSICAL_WATCH");
     ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
     unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0, wide_hits = 0, registered = 0;
-    BYTE *data, *writer, *snapshot = NULL;
+    BYTE *data, *writer, *snapshot = NULL, *readonly = NULL;
     const BYTE *expected;
     DWORD protection, old;
     enum { HOLE = 23 * FRAME, PARTIAL = HOLE / STRIDE - 1, AFTER = (HOLE + FRAME) / STRIDE };
@@ -129,6 +129,19 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
 
     if (regions)
     {
+        if (compare)
+        {
+            /* Cover even the remap target. No tile can acquire a write stamp. */
+            readonly = VirtualAlloc(NULL, (FRAMES + 1) * FRAME, MEM_RESERVE, PAGE_READWRITE);
+            EXPECT(readonly && MapUserPhysicalPages(readonly, FRAMES + 1, pfns));
+            EXPECT(VirtualProtect(readonly, (FRAMES + 1) * FRAME, PAGE_READONLY, &old));
+        }
+        else
+        {
+            /* A read-only alias disqualifies this one tile from physical
+             * write tracking. Later tiles must still enroll. */
+            EXPECT(VirtualProtect(data + base, FRAME, PAGE_READONLY, &old));
+        }
         snapshot = HeapAlloc(GetProcessHeap(), 0, wide + (EXTRA - 1) * STRIDE);
         EXPECT(snapshot);
         /* Inline V#s exercise the actual paged collector above the typed
@@ -220,7 +233,10 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
         if (pass == 12) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 26));
         if (pass == 14) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 17));
         if (regions && (pass == 4 || pass == 11 || pass == 23))
+        {
+            writer[base + 17] ^= 0x62;
             writer[base + wide - 1] ^= 0x74;
+        }
         if (pass == 15) memset(writer, 0x58, FRAMES * FRAME);
         /* A protected tile clips the preceding view and hides four more.
          * Keep their old GPU bytes until the reader can see the writes. */
@@ -291,6 +307,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     IUnknown_Release((IUnknown *)queue);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     EXPECT(VirtualFree(writer, 0, MEM_RELEASE));
+    if (readonly) EXPECT(VirtualFree(readonly, 0, MEM_RELEASE));
     EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
     if (mirrors)
     {
@@ -312,6 +329,7 @@ int main(int argc, char **argv)
     const bool large = argc > 1 && !strcmp(argv[1], "--large-private");
     const bool wide = large || (argc > 1 && !strcmp(argv[1], "--wide"));
     const bool reset_small = argc > 1 && !strcmp(argv[1], "--reset-small");
+    const bool compare = argc > 1 && !strcmp(argv[1], "--physical-compare");
     const unsigned int submissions = reset_small ? 7 : 6;
     /* Four MiB at a nonzero offset spans three two-MiB layout regions. */
     const UINT32 width = (large ? 1024 : wide ? 16 : 2) * PAGE, first_offset = wide ? 16 : 0;
@@ -346,11 +364,11 @@ int main(int argc, char **argv)
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     if (argc > 1 && (!strcmp(argv[1], "--raw-keys") || !strcmp(argv[1], "--physical")
             || !strcmp(argv[1], "--physical-mirrors") || !strcmp(argv[1], "--physical-growth")
-            || !strcmp(argv[1], "--physical-regions")))
+            || !strcmp(argv[1], "--physical-regions") || compare))
     {
         int result = !strcmp(argv[1], "--raw-keys") ? test_raw_keys(dll, device, data)
                 : test_physical(dll, device, finished, !strcmp(argv[1], "--physical-mirrors"),
-                        !strcmp(argv[1], "--physical-growth"), !strcmp(argv[1], "--physical-regions"));
+                        !strcmp(argv[1], "--physical-growth"), !strcmp(argv[1], "--physical-regions") || compare, compare);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

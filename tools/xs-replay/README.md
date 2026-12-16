@@ -1007,6 +1007,14 @@ and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
 
+Run `xs-descriptor-watch --paged-staged-share` with `XS_COALESCE_MS=0`
+and `XS_DESC_WATCH_SCAN_UNMAPPED=1`. The unbound heap covers 64 scattered
+pages. Four views at two bases have overlapping prefixes and different
+lengths. Each submission rewrites the data and moves the views. After
+each fence the test checks the slot addresses and the complete mirror
+contents. Repeat with `XS_DESC_PAR_SCAN=0` for a serial control. Software
+drivers with smaller descriptor sets can use `VKD3D_CONFIG=virtual_heaps`.
+
 Run `xs-descriptor-watch --paged-scattered` with `XS_COALESCE_MS=0` to
 check publication across disjoint heap ranges. The final submission dirties
 seven 4 KiB blocks. Splitting the list every two blocks would separate both

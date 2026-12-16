@@ -6046,8 +6046,9 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         WARN("UPLOAD_LARGE f=%I64u allocated=%I64u freed=%I64u idle=%I64u hits=%I64u\n",
                 q->present_count, __atomic_load_n(&q->dev->indirect_upload_large_allocated, __ATOMIC_RELAXED),
                 __atomic_load_n(&q->dev->indirect_upload_large_freed, __ATOMIC_RELAXED), idle, hits);
-        WARN("DESC_DIAG f=%I64u stale_gen=%ld raw_ovf=%ld tex_hold=%ld/%ld/%ld\n",
-                q->present_count, (long)stale, (long)ovf, (long)held, (long)pub, (long)cur);
+        WARN("DESC_DIAG f=%I64u stale_gen=%ld raw_ovf=%ld tex_hold=%ld/%ld/%ld revoked=%ld unmapped=%ld\n",
+                q->present_count, (long)stale, (long)ovf, (long)held, (long)pub, (long)cur,
+                (long)ReadAcquire(&q->dev->retired_texture_slots), (long)ReadAcquire(&q->dev->retired_texture_unmapped));
     }
     if (xs_draw_prof_enabled() && q->dev->in_3d_world >= 2 && (q->present_count % 15) == 0)
     {

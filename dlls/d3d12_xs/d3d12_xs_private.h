@@ -356,6 +356,7 @@ struct xs_desc_entry
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
     UINT8               uav_twin_kind; /* 0=none, 1=depth twin, 2=stencil twin */
+    bool                explicit_texture; /* copies name a guest-owned image, not the raw cache */
     UINT64              staged_host_va;  /* transient_buf VA currently installed in host descriptor */
     UINT32              staged_host_sz;  /* byte size currently installed in host descriptor */
     UINT32              staged_host_idx; /* host_idx where staged_host_va was written */
@@ -1138,6 +1139,7 @@ struct xs_device
     volatile LONG              pending_tex_held_stat;
     volatile LONG              pending_tex_pub_stat;
     volatile LONG              stale_gen_stat;
+    volatile LONG              retired_texture_slots, retired_texture_unmapped;
     volatile LONG              raw_dirty_overflow_stat;
     UINT64                     pool0_video_free_bytes;
 
@@ -1525,10 +1527,10 @@ struct xs_desc_heap
     UINT32                      watch_pages_used;
     struct xs_desc_table_cache *table_cache;
     UINT64                     *raw_copy_slots; /* raw SRV and UAV copies, protected by desc_lock */
+    struct xs_texture_index    *texture_index; /* explicit texture copies, separate from copied entry data */
     UINT16                     *watch_page_map; /* guest watch block to retained page, one-based */
     UINT32                      watch_replace_seed;
-    UINT64                      pool_populating[(XS_DESC_POOL_PAGES + 63u) / 64u]; /* host pages pinned while publishing */
-    UINT32                      pool_populating_count;
+    UINT16                      pool_pins[XS_DESC_POOL_PAGES]; /* page population and retirement may overlap */
     UINT16                      pending_head;     /* newest queued host pool index, one-based */
     struct xs_desc_eviction    *eviction;
     struct xs_raw_srv_snapshot *raw_srv_snapshots;

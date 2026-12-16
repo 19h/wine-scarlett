@@ -1261,6 +1261,17 @@ the same token. Build it like the detile fixture and run with `0` for immediate
 behavior or `0 --hold` for the guard. The lifecycle test does not replace
 image-content validation or occupied-creation coverage.
 
+Run the same fixture with `0 --revoke` to check a final texture release
+without another descriptor table bind. It covers SRV and UAV copies, a
+replacement in the same heap, and new guest bytes awaiting publication.
+`0 --revoke-paged` also forces host page recycling before the release.
+Use `VKD3D_CONFIG=virtual_heaps` for the large heap on software devices
+whose native descriptor capacity is too small. The release must leave the
+new owner intact and must not map the evicted page. In `DESC_DIAG`,
+`revoked` counts cleared shader-visible slots and `unmapped` counts
+discarded off-page entries since device creation. Neither counter includes
+hidden source tokens or the separate raw image sweep.
+
 `xs-texture-srv-cache-parity.c` creates SRVs through the Scarlett device
 and verifies the resulting host descriptors through fenced shader readback.
 Its arguments are whether to expect cached views, the number of recording

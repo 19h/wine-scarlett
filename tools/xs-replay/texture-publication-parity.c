@@ -17,6 +17,7 @@ typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *uav_fn)(void *, void *, void *, const D3D12_UNORDERED_ACCESS_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *copy_desc_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
         D3D12_DESCRIPTOR_HEAP_TYPE);
 typedef void (WINAPI *set_table_fn)(void *, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
@@ -63,6 +64,77 @@ static void *host_view(const struct xs_desc_heap *heap)
     return view;
 }
 
+static int check_revocation(HMODULE dll, struct xs_device *device, bool paged)
+{
+    const UINT32 step = 1u << XS_DESC_PAGE_SHIFT, base = XS_DESC_STATIC_END;
+    const D3D12_DESCRIPTOR_HEAP_DESC visible = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            paged ? base + (XS_DESC_POOL_PAGES + 1) * step : 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_DESCRIPTOR_HEAP_DESC cpu = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
+    const D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    const D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = desc.Format, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+    struct xs_desc_heap *heap, *source;
+    struct xs_resource *first, *second;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst, src;
+    copy_desc_fn copy = METHOD(device, 24, copy_desc_fn);
+    UINT32 i, page = 0, pending, last = base + XS_DESC_POOL_PAGES * step;
+    void *old, *replacement = NULL, *current;
+
+    CHECK(METHOD(device, 14, heap_fn)(device, &visible, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    CHECK(METHOD(device, 14, heap_fn)(device, &cpu, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&source));
+    CHECK(METHOD(device, 27, committed_fn)(device, &props, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
+    CHECK(METHOD(device, 27, committed_fn)(device, &props, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+    src.ptr = (UINT_PTR)source->shadow_cpu;
+    dst.ptr = (UINT_PTR)heap->shadow_cpu;
+    METHOD(device, 18, srv_fn)(device, first, NULL, src);
+    METHOD(device, 19, uav_fn)(device, first, NULL, &uav, (D3D12_CPU_DESCRIPTOR_HANDLE){src.ptr + source->xbox_inc});
+    copy(device, 2, dst, src, visible.Type);
+    copy(device, 2, (D3D12_CPU_DESCRIPTOR_HANDLE){dst.ptr + 2 * heap->xbox_inc}, src, visible.Type);
+    EXPECT(heap->entries[0].res == first && heap->entries[1].res == first && heap->entries[1].kind == XS_DESC_UAV);
+    old = host_view(heap);
+    if (paged)
+    {
+        copy(device, 2, (D3D12_CPU_DESCRIPTOR_HANDLE){dst.ptr + (SIZE_T)base * heap->xbox_inc}, src, visible.Type);
+        EXPECT(heap->ring_pt && (page = heap->ring_pt[base >> XS_DESC_PAGE_SHIFT]));
+        device->dbg_present_count += 64;
+        device->submit_epoch += 2;
+    }
+    METHOD(device, 18, srv_fn)(device, second, NULL, src);
+    METHOD(device, 18, srv_fn)(device, second, NULL, (D3D12_CPU_DESCRIPTOR_HANDLE){src.ptr + source->xbox_inc});
+    copy(device, 2, (D3D12_CPU_DESCRIPTOR_HANDLE){dst.ptr + 2 * heap->xbox_inc}, src, visible.Type);
+    if (paged)
+    {
+        for (i = base + step; i <= last; i += step)
+            copy(device, 2, (D3D12_CPU_DESCRIPTOR_HANDLE){dst.ptr + (SIZE_T)i * heap->xbox_inc}, src, visible.Type);
+        EXPECT(!heap->ring_pt[base >> XS_DESC_PAGE_SHIFT] && heap->ring_pt[last >> XS_DESC_PAGE_SHIFT] == page);
+        memcpy(&replacement, (void *)(heap->host_cpu_start.ptr + (SIZE_T)page * step * heap->host_inc), sizeof(replacement));
+        EXPECT(replacement && replacement != old);
+    }
+    /* A fresh guest write need not have reached the host at the time of Release. */
+    memcpy(heap->shadow_cpu, source->shadow_cpu, source->xbox_inc);
+    pending = heap->pending_count;
+    EXPECT(!IUnknown_Release((IUnknown *)first));
+    EXPECT(old && old != host_view(heap) && !heap->entries[0].res && !heap->entries[1].res);
+    EXPECT(heap->entries[2].res == second && heap->entries[3].res == second);
+    EXPECT(!memcmp(heap->shadow_cpu, source->shadow_cpu, source->xbox_inc));
+    if (paged)
+    {
+        EXPECT(!heap->ring_pt[base >> XS_DESC_PAGE_SHIFT] && heap->pending_count == pending);
+        EXPECT(!heap->entries[base].res && !heap->entries[base + 1].res);
+        memcpy(&current, (void *)(heap->host_cpu_start.ptr + (SIZE_T)page * step * heap->host_inc), sizeof(current));
+        EXPECT(current == replacement && heap->entries[last].res == second);
+    }
+    EXPECT(!IUnknown_Release((IUnknown *)second));
+    EXPECT(!heap->entries[2].res && !source->entries[0].res);
+    IUnknown_Release((IUnknown *)source);
+    IUnknown_Release((IUnknown *)heap);
+    puts("Released texture copies revoked without a rebind. Replacement views and guest bytes survived.");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -70,6 +142,8 @@ int main(int argc, char **argv)
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_DESCRIPTOR_HEAP_DESC source_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, 0, 0};
     const BOOL hold = argc == 2 && !strcmp(argv[1], "--hold");
+    const BOOL paged = argc == 2 && !strcmp(argv[1], "--revoke-paged");
+    const BOOL revoke = paged || (argc == 2 && !strcmp(argv[1], "--revoke"));
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     struct xs_device *device;
     struct xs_cmd_queue *queue;
@@ -89,9 +163,15 @@ int main(int argc, char **argv)
     void *old_view;
     UINT i;
 
-    EXPECT((argc == 1 || hold) && dll);
+    EXPECT((argc == 1 || hold || revoke) && dll);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    if (revoke)
+    {
+        int status = check_revocation(dll, device, paged);
+        IUnknown_Release((IUnknown *)device);
+        return status;
+    }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&allocator));
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));

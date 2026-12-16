@@ -722,7 +722,7 @@ struct d3d12_resource
     struct vkd3d_buffer_view_owner *buffer_view_owner;
     unsigned int buffer_view_cache_misses;
     struct vkd3d_retained_buffer_views *retained_buffer_views;
-    struct vkd3d_texture_srv_cache *texture_srv_cache;
+    struct vkd3d_texture_view_cache *texture_view_cache;
     struct vkd3d_transient_srv_cache *transient_srv_cache;
 
     unsigned int map_count;

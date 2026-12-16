@@ -1332,6 +1332,22 @@ threads from one to four, and an optional `--churn` to cycle through six
 slice views or `--raw` to create the texture views by guest address. Build
 it like the detile fixture and link with `-ld3d12` and `-ld3dcompiler`.
 
+`texture-view-lifetime.c` checks the native view handles behind one
+shader-visible slot. It alternates seven mip levels of SRVs and UAVs,
+revisits them through prepared and ordinary writes, clears the slot and
+releases the heap. Each distinct view stays alive until image release.
+Run with the same isolated software Vulkan setup as the checkpoint test.
+Wake the descriptor worker on every write so the fixture can observe each
+publication independently.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
+    -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
+    -I"$src/libs/vkd3d/include" -I"$src/libs/vkd3d/include/vulkan" \
+    -o texture-view-lifetime.exe "$src/tools/xs-replay/texture-view-lifetime.c" -lucrt -luuid
+VKD3D_DESC_WORKER_BATCH=1 "$build/wine" texture-view-lifetime.exe
+```
+
 The frame event fixture checks the requested display cadence at pipeline
 depth three, independent event deadlines, timeouts, origin tokens, and
 changing the interval. Use the same native XS DLL as the title run.

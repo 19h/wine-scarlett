@@ -1059,6 +1059,14 @@ descriptor on each of 144 heap pages. A GPU copy followed by a fence checks
 every buffer byte. The test also checks each descriptor's resolved host
 address. Repeat with `XS_WATCH_PARALLEL=0` for the serial path.
 
+Run `xs-descriptor-watch --upload-idle-slot` with `XS_COALESCE_MS=0`.
+An idle slot should skip the fence wait until the first changed bytes.
+The test then blocks allocator reset after write watch was consumed, first
+for one range and then for 128 disjoint pages. It rewrites the endpoints
+of alternating ranges before retry and checks the entire fenced readback,
+including unchanged GPU data. Repeat with `XS_WATCH_PARALLEL=0` for the
+serial path.
+
 Run `xs-descriptor-watch --upload-fullscan-batch-wide` with
 `XS_COALESCE_MS=0 XS_NO_UAV_WW=1` to exercise large placed buffers without
 a write watch. The fixture seeds five 6 MiB buffers on the GPU. It writes

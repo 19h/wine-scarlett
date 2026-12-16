@@ -346,12 +346,13 @@ static int idle_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_c
 
 static int retry_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         ID3D12Fence *fence, HANDLE done, struct xs_resource *placed, BYTE *data, const BYTE *actual, BYTE *expected,
-        UINT bytes)
+        UINT bytes, UINT64 value, UINT stride)
 {
     const UINT slot = queue->upload_slot;
     const UINT64 saved_value = queue->upload_slot_fence_val[slot];
     ID3D12GraphicsCommandList *blocker, *saved_list = queue->upload_cl[slot];
     ID3D12CommandAllocator *blocked, *saved_allocator = queue->upload_alloc[slot];
+    UINT offset;
     int status;
     bool retry;
 
@@ -363,8 +364,12 @@ static int retry_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_
     queue->upload_alloc[slot] = blocked;
     queue->upload_cl[slot] = blocker;
     queue->upload_slot_fence_val[slot] = 0;
-    memset(data + 128, 0x61, 64);
-    status = submit(queue, list, fence, done, 4);
+    for (offset = 128; offset + 64 <= bytes; offset += stride)
+    {
+        memset(data + offset, 0x61, 64);
+        data[offset] = data[offset + 63] = 0xff;
+    }
+    status = submit(queue, list, fence, done, value);
     retry = placed->uav_watch_initial;
     queue->upload_slot_fence_val[slot] = saved_value;
     queue->upload_cl[slot] = saved_list;
@@ -374,10 +379,18 @@ static int retry_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_
     ID3D12CommandAllocator_Release(blocked);
     EXPECT(!status && retry && queue->upload_slot == slot && !memcmp(actual, expected, bytes));
 
-    memset(expected + 128, 0x61, 64);
-    if (submit(queue, list, fence, done, 5)) return 2;
+    /* Leave some dirty runs untouched after the reset. Rewrite both ends
+     * of the others to the inverse of the failed snapshot. A retry must
+     * not compare against that snapshot or a modified version of it. */
+    for (offset = 128; offset + 64 <= bytes; offset += stride)
+    {
+        if ((offset / stride) & 1)
+            data[offset] = data[offset + 63] = 0;
+        memcpy(expected + offset, data + offset, 64);
+    }
+    if (submit(queue, list, fence, done, value + 1)) return 2;
     EXPECT(!memcmp(actual, expected, bytes));
-    puts("A reset failure after write watch was consumed preserved the upload for the next submit.");
+    printf("Fenced upload retry matched after a failed reset (stride %u bytes).\n", stride);
     return 0;
 }
 
@@ -456,7 +469,8 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     if (idle_slot)
     {
         status = idle_upload_slot(dll, queue, list, fence, done, data, actual, expected, bytes);
-        if (!status) status = retry_upload_slot(dll, queue, list, fence, done, placed, data, actual, expected, bytes);
+        if (!status) status = retry_upload_slot(dll, queue, list, fence, done, placed, data, actual, expected, bytes, 4, bytes);
+        if (!status) status = retry_upload_slot(dll, queue, list, fence, done, placed, data, actual, expected, bytes, 6, 2 * PAGE);
     }
     else for (pass = 1; pass <= PASSES + 2; ++pass)
     {

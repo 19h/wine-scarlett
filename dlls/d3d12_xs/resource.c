@@ -7570,7 +7570,6 @@ struct xs_ww_diff_slice
     UINT8  wid;
     bool   faulted;
     bool   overflow;
-    bool   shadow_updated;
     UINT32 snap_base;
     UINT32 snap_bytes;
     UINT32 run_first;
@@ -7587,10 +7586,8 @@ struct xs_ww_diff_worker
 
 struct xs_ww_copy_job
 {
-    BYTE       *dst;
-    const BYTE *src;
-    UINT32      bytes;
-    const struct xs_ww_diff_slice *commit;
+    BYTE *dst;
+    const struct xs_ww_diff_slice *slice;
 };
 
 #define XS_UAV_SCAN_SLICES 2048u
@@ -8184,7 +8181,6 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
         sl->wid = (UINT8)wid;
         sl->faulted = false;
         sl->overflow = false;
-        sl->shadow_updated = false;
         sl->run_first = 0;
         sl->run_count = 0;
         sl->snap_bytes = 0;
@@ -8224,11 +8220,6 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
         else if (!sl->faulted)
         {
             sl->run_count = w->run_used - run_first;
-            if (!ctx->full_scans)
-            {
-                xs_ww_commit_shadow(w, sl);
-                sl->shadow_updated = true;
-            }
             sl->snap_bytes = slice_snap;
             w->snap_used = snap_base + slice_snap;
         }
@@ -8294,8 +8285,14 @@ static void __attribute__((target("avx2"))) xs_memcpy_wc_avx2(BYTE *dst, const B
 
 static void xs_ww_copy_snapshot(const struct xs_ww_diff_ctx *ctx, const struct xs_ww_copy_job *job)
 {
-    xs_memcpy_wc_avx2(job->dst, job->src, job->bytes);
-    if (job->commit) xs_ww_commit_shadow(&ctx->workers[job->commit->wid], job->commit);
+    const struct xs_ww_diff_slice *slice = job->slice;
+    const struct xs_ww_diff_worker *worker = &ctx->workers[slice->wid];
+
+    /* Only a reserved upload can advance the shadow. Leave the last
+     * accepted bytes intact if the list or reservation failed. The owner
+     * holds upload_lock until all copies and shadow updates have joined. */
+    xs_memcpy_wc_avx2(job->dst, worker->snap + slice->snap_base, slice->snap_bytes);
+    xs_ww_commit_shadow(worker, slice);
 }
 
 static void CALLBACK xs_ww_copy_worker_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
@@ -8442,25 +8439,6 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                 if (!host_cl || !(chunk = xs_reserve_upload(dev, grp_bytes, 16, &aligned)))
                 {
                     if (wctx->full_scans) wctx->full_scans[sl->buf_idx].tile_count = 0;
-                    /* Roll back shadow mismatch markers so the next pass re-uploads cleanly. */
-                    for (k = s; k < grp_end; ++k)
-                    {
-                        const struct xs_ww_diff_slice *ksl = &wctx->slices[k];
-                        const struct xs_ww_diff_worker *wk = &wctx->workers[ksl->wid];
-                        UINT32 r;
-
-                        if (!ksl->shadow_updated) continue;
-                        for (r = 0; r < ksl->run_count; ++r)
-                        {
-                            const struct xs_uav_upload_run *rn = &wk->runs[ksl->run_first + r];
-                            UINT64 off;
-                            xs_uav_invalidate_tiles(res, rn->start, rn->size);
-                            for (off = 0; off < rn->size; off += 64)
-                                res->uav_buf_shadow[rn->start + off] ^= 0xffu;
-                            if (rn->size > 1)
-                                res->uav_buf_shadow[rn->start + rn->size - 1] ^= 0xffu;
-                        }
-                    }
                     res->uav_watch_initial = true;
                     xs_invalidate_watch_items(dev);
                     s = grp_end;
@@ -8470,8 +8448,7 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                 {
                     const struct xs_ww_diff_slice *ksl = &wctx->slices[k];
                     const struct xs_ww_diff_worker *wk = &wctx->workers[ksl->wid];
-                    struct xs_ww_copy_job copy = {chunk->ptr + aligned + dst_off, wk->snap + ksl->snap_base,
-                            ksl->snap_bytes, ksl->shadow_updated ? NULL : ksl};
+                    struct xs_ww_copy_job copy = {chunk->ptr + aligned + dst_off, ksl};
                     UINT32 r;
 
                     if (xs_ww_append_copy_job(wctx, &copy))

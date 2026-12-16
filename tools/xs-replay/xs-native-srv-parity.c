@@ -989,7 +989,7 @@ static int check_mirror_holes(HMODULE dll, struct xs_cmd_list *list, struct xs_d
     DWORD protect;
     UINT64 offsets[2];
     HANDLE done;
-    UINT i, pass, count = mode == 2 ? 4 : mode == 4 ? 6 : 1;
+    UINT i, pass, count = mode == 2 ? 4 : mode == 4 ? 6 : mode == 5 ? 13 : 1;
     UINT bytes = mode == 1 ? 4 * SPAN : 2 * SPAN;
 
     EXPECT((done = CreateEventW(NULL, FALSE, FALSE, NULL)));
@@ -997,7 +997,8 @@ static int check_mirror_holes(HMODULE dll, struct xs_cmd_list *list, struct xs_d
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &props, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
-    EXPECT((data = VirtualAlloc(NULL, 2 * SPAN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((data = VirtualAlloc(NULL, 2 * SPAN,
+            MEM_RESERVE | MEM_COMMIT | (mode == 5 ? MEM_WRITE_WATCH : 0), PAGE_READWRITE)));
     EXPECT((expected = calloc(1, bytes)));
 
     /* An unrelated upload immediately after the reserved zero range must
@@ -1011,7 +1012,7 @@ static int check_mirror_holes(HMODULE dll, struct xs_cmd_list *list, struct xs_d
         memset(expected + SPAN + PAGE, 0, PAGE);
         EXPECT(VirtualProtect(data + SPAN + PAGE, PAGE, PAGE_NOACCESS, &protect));
     }
-    else if (mode == 4) memcpy(expected + SPAN, data + SPAN, SPAN);
+    else if (mode >= 4) memcpy(expected + SPAN, data + SPAN, SPAN);
     else EXPECT(VirtualProtect(data + SPAN, SPAN, PAGE_NOACCESS, &protect));
     for (i = 0; i < 2; ++i)
         write_srv(heap, i, (UINT_PTR)(data + i * SPAN), SPAN);
@@ -1078,6 +1079,33 @@ static int check_mirror_holes(HMODULE dll, struct xs_cmd_list *list, struct xs_d
                 memcpy(out, view, SPAN);
             }
         }
+        if (mode == 5)
+        {
+            /* Replay one closed list. Another consumer can collect some
+             * or all writes before these same addresses are checked again. */
+            if (pass == 1) EXPECT(!ResetWriteWatch(data, bytes));
+            if (pass >= 3 && pass <= 10)
+            {
+                UINT at = (pass - 3) * (SPAN / 4) + (pass & 1 ? 65535 : 0);
+                BYTE *page = data + (at & ~(PAGE - 1));
+
+                expected[at] = data[at] = pass;
+                expected[at + 1] = data[at + 1] = 2 * pass;
+                if (pass & 1) EXPECT(!ResetWriteWatch(page, PAGE));
+            }
+            if (pass == 11)
+            {
+                expected[0] = data[0] = 7;
+                expected[bytes - 1] = data[bytes - 1] = 8;
+                EXPECT(!ResetWriteWatch(data, bytes));
+            }
+            if (pass == 12)
+            {
+                EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+                EXPECT(VirtualAlloc(data, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) == data);
+                memset(expected, 0, bytes);
+            }
+        }
         if (submit_descriptor_list(queue, list, fence, done, pass)) return 2;
         if (mode == 4 && pass <= 2)
         {
@@ -1092,7 +1120,8 @@ static int check_mirror_holes(HMODULE dll, struct xs_cmd_list *list, struct xs_d
         ID3D12Resource_Unmap(result, 0, NULL);
         EXPECT(i == bytes);
     }
-    printf("Fenced views with inaccessible memory matched all bytes on %u submission(s).\n", pass - 1);
+    if (mode == 5) printf("Fenced private views matched all bytes on %u submission(s).\n", pass - 1);
+    else printf("Fenced views with inaccessible memory matched all bytes on %u submission(s).\n", pass - 1);
     free(expected);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     CloseHandle(done);
@@ -1798,7 +1827,8 @@ int main(int argc, char **argv)
     const UINT mirror_holes = argc == 2 && !strcmp(argv[1], "--mirror-unreadable") ? 1
             : argc == 2 && !strcmp(argv[1], "--mirror-restore") ? 2
             : argc == 2 && !strcmp(argv[1], "--mirror-pieces") ? 3
-            : argc == 2 && !strcmp(argv[1], "--mirror-remap") ? 4 : 0;
+            : argc == 2 && !strcmp(argv[1], "--mirror-remap") ? 4
+            : argc == 2 && !strcmp(argv[1], "--mirror-private") ? 5 : 0;
     const UINT32 handoff = argc == 2 && !strcmp(argv[1], "--mirror-handoff") ? 256
             : argc == 2 && !strcmp(argv[1], "--mirror-handoff-large") ? 5 * (1u << 19) : 0;
     const bool snapshots = snapshot_fence || (argc == 2 && !strcmp(argv[1], "--snapshot-pressure"));

@@ -410,6 +410,44 @@ static void dump_mem_areas(void)
 }
 
 #ifdef USE_UFFD_WRITEWATCH
+/* A descriptor mirror and placed buffers may observe the same private
+ * pages at different times. Record destructive resets independently of
+ * the ordinary watch consumer. Hash collisions only enlarge the next read.
+ * Unobserved regions do not need a serial or an atomic update. */
+static UINT64 private_serial, private_all;
+static UINT64 private_resets[65536];
+
+static inline UINT64 *private_region( UINT_PTR page )
+{
+    return &private_resets[(page ^ (page >> 16)) % ARRAY_SIZE(private_resets)];
+}
+
+static void private_reset_stamp( UINT64 *stamp )
+{
+    UINT64 old = __atomic_load_n( stamp, __ATOMIC_RELAXED );
+    UINT64 serial = __atomic_add_fetch( &private_serial, 1, __ATOMIC_SEQ_CST );
+
+    while (old < serial && !__atomic_compare_exchange_n( stamp, &old, serial, FALSE,
+            __ATOMIC_RELEASE, __ATOMIC_RELAXED )) {}
+}
+
+static void private_note_reset( UINT_PTR start, UINT_PTR end )
+{
+    UINT_PTR i;
+
+    if (!__atomic_load_n( &private_serial, __ATOMIC_ACQUIRE ) || end <= start) return;
+    if (end - start > (256u << 20))
+    {
+        private_reset_stamp( &private_all );
+        return;
+    }
+    for (i = start >> 16; i <= (end - 1) >> 16; ++i)
+    {
+        UINT64 *stamp = private_region( i );
+        if (__atomic_load_n( stamp, __ATOMIC_RELAXED )) private_reset_stamp( stamp );
+    }
+}
+
 static void kernel_writewatch_init(void)
 {
     struct uffdio_api uffdio_api;
@@ -449,6 +487,7 @@ static void kernel_writewatch_reset( void *start, SIZE_T len )
     arg.size = sizeof(arg);
     arg.start = (UINT_PTR)start;
     arg.end = arg.start + len;
+    private_note_reset( arg.start, arg.end );
     arg.flags = PM_SCAN_WP_MATCHING;
     arg.category_mask = PAGE_IS_WRITTEN;
     arg.return_mask = PAGE_IS_WRITTEN;
@@ -489,6 +528,7 @@ static BOOL kernel_writewatch_register_range( struct file_view *view, void *base
     if (!initially_clean) return TRUE;
     wp.range.start = (UINT_PTR)base;
     wp.range.len = size;
+    private_note_reset( (UINT_PTR)base, (UINT_PTR)base + size );
     wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
 
     if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) == -1)
@@ -555,6 +595,7 @@ static NTSTATUS kernel_get_write_watches( void *base, SIZE_T size, void **buffer
 
         if ((rgn_count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg )) < 0)
         {
+            if (reset) private_note_reset( arg.start, arg.end );
             WARN( "ioctl( PAGEMAP_SCAN ) failed for %p-%p, error %s.\n", addr, (void *)(UINT_PTR)arg.end,
                   strerror(errno) );
             return STATUS_UNSUCCESSFUL;
@@ -566,6 +607,7 @@ static NTSTATUS kernel_get_write_watches( void *base, SIZE_T size, void **buffer
         {
             size_t c_addr = max( rgns[i].start, (size_t)base );
 
+            if (reset) private_note_reset( rgns[i].start, rgns[i].end );
             rgns[i].end = min( rgns[i].end, end );
             assert( rgns[i].categories == PAGE_IS_WRITTEN );
             while (buffer_len && c_addr < rgns[i].end)
@@ -585,6 +627,10 @@ static NTSTATUS kernel_get_write_watches( void *base, SIZE_T size, void **buffer
     return STATUS_SUCCESS;
 }
 #else
+static inline void private_note_reset( UINT_PTR start, UINT_PTR end )
+{
+}
+
 static void kernel_writewatch_init(void)
 {
 }
@@ -1057,6 +1103,7 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
 {
     unsigned int slot;
 
+    private_note_reset( start, end );
     mirror_invalidate_range_locked( start, end );
     if (!watch_layout_gen) return;
     if (private_watch_count) invalidate_private_watches( start, end );
@@ -10697,6 +10744,96 @@ NTSTATUS gameos_query_physical_mirrors( const struct gameos_watch_range *ranges,
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
+}
+
+/* The kernel probe observes writes still pending. The reset journal covers
+ * writes that another consumer has already collected. Take the new ticket
+ * before probing, and only accept the result after any overlapping
+ * lock-free reset has published its journal entries. A later reset cannot
+ * hide a write from the completed probe. */
+NTSTATUS gameos_query_private_delta( struct gameos_private_delta *delta )
+{
+#ifdef USE_UFFD_WRITEWATCH
+    UINT64 address = delta->address, size = delta->size, previous = delta->sequence, serial;
+    UINT_PTR base, end, pos, i, first, last;
+    struct page_region regions[128];
+    struct pm_scan_arg arg = { .size = sizeof(arg), .vec = (UINT_PTR)regions, .vec_len = ARRAY_SIZE(regions),
+            .category_mask = PAGE_IS_WPALLOWED, .return_mask = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN };
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    struct file_view *view;
+    sigset_t sigset;
+    BYTE vprot;
+    int count;
+
+    if (!use_kernel_writewatch || enable_write_exceptions || sizeof(void *) != sizeof(UINT64)
+            || host_page_size != 4096 || page_size != 4096) return STATUS_NOT_SUPPORTED;
+    if (!address || !size || size > (8u << 20) || address >= (UINT_PTR)address_space_limit
+            || size > (UINT_PTR)address_space_limit - address) return STATUS_INVALID_PARAMETER;
+    base = address & ~page_mask;
+    end = (address + size + page_mask) & ~page_mask;
+    if (process_exiting || pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset )) return STATUS_RETRY;
+    if (pthread_mutex_trylock( &virtual_mutex ))
+    {
+        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+        return STATUS_RETRY;
+    }
+    if (!(view = find_view( (void *)base, end - base )) || !gameos_private_watch_view( view )
+            || !(view->protect & VPROT_WRITEWATCH) || (view->protect & VPROT_PHYSICAL)
+            || get_vprot_range_size( (void *)base, end - base, ~VPROT_WRITEWATCH, &vprot ) != end - base
+            || !(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)
+            || !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY))) goto done;
+
+    if (!__atomic_load_n( &private_serial, __ATOMIC_RELAXED ))
+        __atomic_store_n( &private_serial, 1, __ATOMIC_SEQ_CST );
+    for (i = base >> 16; i <= (end - 1) >> 16; ++i)
+    {
+        UINT64 *stamp = private_region( i );
+        if (!__atomic_load_n( stamp, __ATOMIC_RELAXED )) __atomic_store_n( stamp, 1, __ATOMIC_RELEASE );
+    }
+    serial = __atomic_load_n( &private_serial, __ATOMIC_SEQ_CST );
+    arg.start = pos = base;
+    arg.end = first = end;
+    last = base;
+    count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg );
+    if (count < 0 || arg.walk_end != end) goto done;
+    if (__atomic_load_n( &phys_watch_batches, __ATOMIC_SEQ_CST ))
+    {
+        status = STATUS_RETRY;
+        goto done;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (regions[i].start != pos) goto done;
+        pos = regions[i].end;
+        if (!(regions[i].categories & PAGE_IS_WRITTEN)) continue;
+        first = min( first, regions[i].start );
+        last = pos;
+    }
+    if (pos != end) goto done;
+    if (!previous || previous > serial || __atomic_load_n( &private_all, __ATOMIC_ACQUIRE ) > previous)
+    {
+        first = base;
+        last = end;
+    }
+    else
+    {
+        for (i = base >> 16; i <= (end - 1) >> 16; ++i)
+        {
+            if (__atomic_load_n( private_region( i ), __ATOMIC_ACQUIRE ) <= previous) continue;
+            first = min( first, i << 16 );
+            last = max( last, (i + 1) << 16 );
+        }
+    }
+    delta->first = first < last ? max( first, address ) - address : 0;
+    delta->end = first < last ? min( last, address + size ) - address : 0;
+    delta->sequence = serial;
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
 }
 
 NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only )

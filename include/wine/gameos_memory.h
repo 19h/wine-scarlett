@@ -45,6 +45,20 @@
  * Output is one gameos_read_epoch per range followed by gameos_watch_slice
  * entries. A scan describes readable memory regardless of write-watch. */
 #define GAMEOS_QUERY_SCAN_SLICES       0x58530022u
+/* Query an already watched private allocation without resetting anyone's
+ * write watch. Sequence zero starts an observation. Reread [first,end)
+ * relative to the original address before keeping the returned sequence.
+ * A sequence is only valid for that same address, length and copy. */
+#define GAMEOS_QUERY_PRIVATE_DELTA     0x58530023u
+struct gameos_private_delta
+{
+    UINT64 address;
+    UINT64 size;
+    UINT64 sequence;
+    UINT32 first;
+    UINT32 end;
+};
+
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_TEX_EVENT_UNMAP         3u

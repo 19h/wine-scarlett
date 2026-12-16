@@ -2471,12 +2471,102 @@ static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs
     return ok;
 }
 
+/* A large transient SRV often covers a small working set in a much
+ * larger allocation. Keep the digest of each part so a write at one end
+ * need not reread the rest. The cache describes guest memory only. Ring
+ * ownership, pending GPU copies and publication still use the full key.
+ * A real copy always reads and hashes every byte it stores. */
+#define XS_STAGE_DIGEST_PARTS 64u
+struct xs_stage_digest
+{
+    const BYTE *src;
+    UINT32 size;
+    UINT64 sequence;
+    struct xs_h128 parts[XS_STAGE_DIGEST_PARTS];
+};
+
+static void xs_stage_note_comparison(UINT32 size, UINT32 scanned, bool watched)
+{
+    static __thread UINT64 checks, proven, bytes, compared;
+
+    ++checks;
+    proven += watched;
+    bytes += size;
+    compared += scanned;
+    if (checks <= 8 || !(checks % 256))
+        WARN("STAGE_PRIVATE checks=%I64u watched=%I64u bytes=%I64u compared=%I64u\n",
+                checks, proven, bytes, compared);
+}
+
+static struct xs_h128 xs_stage_large_content(BYTE *dst, const BYTE *src, UINT32 len)
+{
+    static __thread struct xs_stage_digest cache[16];
+    static __thread UINT32 victim;
+    struct gameos_private_delta delta = {(UINT_PTR)src, len};
+    struct xs_h128 parts[XS_STAGE_DIGEST_PARTS];
+    UINT32 stride = len > XS_STAGE_DIGEST_PARTS * 65536u ? 131072u : 65536u;
+    UINT32 i, n = (len + stride - 1) / stride, first = 0, end = n;
+    struct xs_stage_digest *entry = NULL;
+    xs_direct_graphics_call call;
+
+    if (!dst && (call = xs_watch_graphics_call()))
+    {
+        /* Adjacent equal-sized views can have identical bucket indices.
+         * Probe the small working set before admitting another range. */
+        for (i = 0; i < ARRAY_SIZE(cache); ++i)
+            if (cache[i].src == src && cache[i].size == len)
+            {
+                delta.sequence = cache[i].sequence;
+                break;
+            }
+        if (!call(GAMEOS_QUERY_PRIVATE_DELTA, &delta, sizeof(delta), NULL, 0) && delta.sequence)
+        {
+            if (i == ARRAY_SIZE(cache))
+                entry = &cache[victim++ % ARRAY_SIZE(cache)];
+            else
+            {
+                entry = &cache[i];
+                if (!delta.end)
+                {
+                    if (XS_GETENV("XS_WATCH_TIMING")) xs_stage_note_comparison(len, 0, true);
+                    return xs_hash128(NULL, entry->parts, n * sizeof(*parts));
+                }
+                first = delta.first / stride;
+                end = (delta.end + stride - 1) / stride;
+                if (first || end < n) memcpy(parts, entry->parts, n * sizeof(*parts));
+            }
+        }
+    }
+    for (i = first; i < end; ++i)
+    {
+        UINT32 off = i * stride;
+
+        parts[i] = xs_hash128(dst ? dst + off : NULL, src + off, min(stride, len - off));
+    }
+    /* No cache mutation before all guarded guest reads have succeeded. */
+    if (entry)
+    {
+        memcpy(entry->parts, parts, n * sizeof(*parts));
+        entry->src = src;
+        entry->size = len;
+        entry->sequence = delta.sequence;
+    }
+    if (!dst && XS_GETENV("XS_WATCH_TIMING"))
+        xs_stage_note_comparison(len, min(len, end * stride) - first * stride, !!entry);
+    return xs_hash128(NULL, parts, n * sizeof(*parts));
+}
+
 /* Mirror comparisons already require matching readable lengths. Keep the
  * exact bytes when they fit in the entry's 128-bit comparison value. */
 static struct xs_h128 xs_stage_content(void *dst, const void *src, UINT64 len)
 {
     struct xs_h128 content = {0};
 
+    if (len >= 256u * 1024 && len <= XS_STAGE_MAX_BYTES)
+    {
+        const char *watch = XS_GETENV("XS_STAGE_PRIVATE_WATCH");
+        if (!watch || strcmp(watch, "0")) return xs_stage_large_content(dst, src, len);
+    }
     if (len == sizeof(content))
         memcpy(&content, src, sizeof(content));
     else if (len < sizeof(content))

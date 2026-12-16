@@ -551,6 +551,15 @@ certifies a prefix only if no other readable run follows within the
 reservation. The proof covers the layout. Write detection still samples
 the bytes at submission.
 
+Run `physical-write-watch-parity.exe --private-delta` to check two readers
+of the same private memory across a pending write, an explicit reset, a
+batch collection, loss of access and replacement at the same address.
+`xs-native-srv-parity.exe --mirror-private` replays a closed command list
+13 times and compares both complete 4 MiB readbacks after each fence. It
+also writes across digest boundaries and resets a subset of the dirty
+pages before submission. Repeat with `XS_STAGE_PRIVATE_WATCH=0` and
+`XS_COALESCE_MS=0` for the whole-buffer comparison.
+
 Use `XS_COALESCE_MS=0` for `--mirror-unreadable`, `--mirror-restore`,
 `--mirror-pieces` and `--mirror-remap`. These compare fenced readbacks
 of adjacent 4 MiB views with the expected contents, including the full
@@ -967,6 +976,7 @@ pointing at the cache this wrote, and leave `XS_CORPUS_DIR` unset while measurin
 | `XS_RAW_WINDOW_SRV=1` | Share 256 KiB texel views of eligible fully backed buffers on Vulkan heaps with robust texel reads. Formatted loads and indexed raw loads that already read slot metadata preserve the original bounds. Combine with `XS_WIDE_BUFFER_SRV=1` for aligned four-dword compute reads through a wide view. Exact primary views also serve transient uploads, offset-only raw loads and descriptor copies. | `VK_FORMAT_R32_UINT` and `VK_FORMAT_R32G32B32A32_UINT` window views and bit 20 of the shader corpus options |
 | `XS_RAW_WINDOW_VECTOR_META=1` | Fetch a raw window and its exact bounds together through a 16-byte texel view of the metadata buffer. Requires `XS_RAW_WINDOW_SRV=1` and host support for the vector view. | `VK_FORMAT_R32G32B32A32_UINT` metadata view and bit 19 of the shader corpus options |
 | `XS_BUFFER_EXEC_GUARD=1` | Guard grouped scalar SRV fetches in ordinary and batched compute shaders with guest EXEC. Three consecutive indexed four-dword SRV reads followed by at least eight lane-local float instructions can share one guard for the reads and arithmetic, including with wide SRVs. Inactive lanes retain their previous registers. The option remains opt-in because software timings depend on mask density. | The compute corpus records bit 23 of the shader options |
+| `XS_STAGE_PRIVATE_WATCH=1` | Reuse unchanged portions of large transient buffer comparisons on watched private allocations. Missing proof falls back to checking all bytes. Actual copies still cover the whole readable range. | With `XS_WATCH_TIMING=1`, `STAGE_PRIVATE` samples each thread's cumulative comparisons, successful queries, eligible bytes and bytes read for comparison. |
 | `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
 | `XS_STATIC_PHYSICAL_WATCH=1` | Reuse static buffer and inactive linear plane uploads while their layout and the write protection of every physical alias still hold. Enabled by default on supported GameOS hosts. Set to `0` to compare all readable bytes on every scan. | `XS_WATCH_TIMING=1` samples `STATIC_VIEW_UPLOAD` bytes compared and reused. Use `all` for every scan. `STATIC_WIDE` records the size and initial tracking mode of views over 2 MiB. `LINEAR_UPLOAD_REUSE` samples whole planes that avoided a scan every 100 presents. |
 | `XS_SPARSE_SCATTER=1` | Apply fragmented CPU writes to shared physical buffer backing in a masked compute dispatch per bank and batch. Requires `XS_SPARSE_BUFFERS=1` and host texel views spanning the bank. | `Scattered … upload runs` with `WINEDEBUG=+d3d12_xs` |

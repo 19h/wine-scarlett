@@ -613,6 +613,59 @@ static int test_physical_mirrors(graphics_call call)
     return 0;
 }
 
+static int test_texture_events(graphics_call call)
+{
+    const UINT32 storage = GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_STORAGE);
+    const UINT32 map = GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_MAP);
+    const UINT32 unmap = GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_UNMAP);
+    struct gameos_texture_event_batch *batch;
+    ULONG size = sizeof(*batch) + GAMEOS_TEX_EVENT_CAPACITY * sizeof(batch->events[0]);
+    ULONG_PTR pfn, count = 1;
+    UINT64 notice[3] = {0, 1, 0};
+    UINT32 i;
+    BYTE *data;
+
+    CHECK((batch = HeapAlloc(GetProcessHeap(), 0, size)));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, &pfn) && count == 1);
+    CHECK((data = VirtualAlloc(NULL, FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK(!call(GAMEOS_DRAIN_TEXTURE_EVENTS, NULL, 0, batch, size));
+
+    /* Return just a prefix. Report only kinds missing from that prefix. */
+    notice[0] = (UINT_PTR)data;
+    CHECK(MapUserPhysicalPages(data, 1, &pfn));
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    CHECK(MapUserPhysicalPages(data, 1, NULL));
+    CHECK(!call(GAMEOS_DRAIN_TEXTURE_EVENTS, NULL, 0, batch, sizeof(*batch) + sizeof(batch->events[0])));
+    CHECK(batch->count == 1 && batch->events[0].kind == GAMEOS_TEX_EVENT_MAP);
+    CHECK(batch->overflow == (storage | unmap));
+    CHECK(MapUserPhysicalPages(data, 1, &pfn));
+    CHECK(!call(GAMEOS_DRAIN_TEXTURE_EVENTS, NULL, 0, batch, sizeof(*batch)));
+    CHECK(!batch->count && batch->overflow == map);
+
+    /* A full producer must still merge an adjacent write. A subsequent
+     * gap and an unmap have to survive as distinct loss flags. */
+    CHECK(2 * GAMEOS_TEX_EVENT_CAPACITY <= FRAME);
+    for (i = 0; i < GAMEOS_TEX_EVENT_CAPACITY; ++i)
+    {
+        notice[0] = (UINT_PTR)data + 2 * i;
+        CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    }
+    ++notice[0];
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    notice[0] = (UINT_PTR)data;
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    CHECK(MapUserPhysicalPages(data, 1, NULL));
+    CHECK(!call(GAMEOS_DRAIN_TEXTURE_EVENTS, NULL, 0, batch, size));
+    CHECK(batch->count == GAMEOS_TEX_EVENT_CAPACITY && batch->overflow == (storage | unmap));
+    CHECK(batch->events[batch->count - 1].end == (UINT_PTR)data + 2 * GAMEOS_TEX_EVENT_CAPACITY);
+    CHECK(!call(GAMEOS_DRAIN_TEXTURE_EVENTS, NULL, 0, batch, size));
+    CHECK(!batch->count && !batch->overflow);
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, &pfn));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE) && HeapFree(GetProcessHeap(), 0, batch));
+    puts("Texture notification loss masks, coalescing and drain reset passed");
+    return 0;
+}
+
 static int test_storage_pages(graphics_call call)
 {
     struct gameos_storage_write write = {.offset = FRAME - 2, .size = 4}, old, second;
@@ -731,6 +784,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     if (argc == 2 && !strcmp(argv[1], "--watch-observation")) return test_watch_observation(call);
     if (argc == 2 && !strcmp(argv[1], "--physical-mirrors")) return test_physical_mirrors(call);
+    if (argc == 2 && !strcmp(argv[1], "--texture-events")) return test_texture_events(call);
     if (argc == 2 && !strcmp(argv[1], "--storage-pages")) return test_storage_pages(call);
     if (argc == 2 && !strcmp(argv[1], "--private-delta")) return test_private_delta(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);

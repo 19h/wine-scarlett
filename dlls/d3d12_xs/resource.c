@@ -5155,7 +5155,7 @@ void xs_device_drain_texture_events(struct xs_device *dev)
     struct
     {
         struct gameos_texture_event_batch hdr;
-        struct gameos_texture_event events[4096];
+        struct gameos_texture_event events[GAMEOS_TEX_EVENT_CAPACITY];
     } *buf;
     xs_direct_graphics_call call;
     UINT32 e, i;
@@ -5202,16 +5202,27 @@ void xs_device_drain_texture_events(struct xs_device *dev)
             }
         }
     }
-    if (buf->hdr.overflow && dev->raw_placed_count)
+    if (buf->hdr.overflow)
     {
-        UINT32 rn = dev->raw_placed_count;
-        UINT32 rstart = dev->raw_cold_cursor % rn;
-        UINT32 burst = rn < 512u ? rn : 512u;
-        for (i = 0; i < burst; ++i)
+        UINT32 lost = buf->hdr.overflow;
+        UINT32 kind;
+
+        /* A storage write through an alias can leave every watched PTE
+         * clean. Once its address is lost, repair both registries before
+         * the next submission. Use the normal ownership and idle checks.
+         * Storage subsumes map, but an unmap also invalidates watch epochs.
+         * A legacy producer only reports that some events were dropped. */
+        if (lost & 1u)
+            lost |= GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_STORAGE) | GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_UNMAP);
+        if (lost & GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_STORAGE))
+            lost &= ~GAMEOS_TEX_EVENT_LOST(GAMEOS_TEX_EVENT_MAP);
+        for (kind = GAMEOS_TEX_EVENT_STORAGE; kind <= GAMEOS_TEX_EVENT_UNMAP; ++kind)
         {
-            struct xs_resource *res = dev->raw_placed_res[(rstart + i) % rn];
-            if (res && !res->sparse && !xs_tex_is_gpu_owned(res))
-                xs_raw_enqueue_dirty_locked(dev, res);
+            if (!(lost & GAMEOS_TEX_EVENT_LOST(kind))) continue;
+            for (i = 0; i < dev->va_count; ++i)
+                xs_mark_stream_dirty_resource_locked(dev, dev->va_nodes[i].res, kind);
+            for (i = 0; i < dev->raw_placed_count; ++i)
+                xs_mark_stream_dirty_resource_locked(dev, dev->raw_placed_res[i], kind);
         }
     }
     LeaveCriticalSection(&dev->lock);

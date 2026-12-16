@@ -76,6 +76,11 @@ struct gameos_storage_write
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_TEX_EVENT_UNMAP         3u
+
+/* Keep the producer and the XS drain in step. On overflow, each lost
+ * kind needs its own visibility repair. Older producers set bit 0. */
+#define GAMEOS_TEX_EVENT_CAPACITY      16384u
+#define GAMEOS_TEX_EVENT_LOST(kind)    (1u << (kind))
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */

@@ -1194,7 +1194,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool changing_count = !strcmp(mode, "--placed-changing-count");
     const bool storage_wrap = !strcmp(mode, "--placed-storage-wrap");
     const bool storage_residency = storage_wrap || !strcmp(mode, "--placed-storage-residency");
-    const bool storage = storage_residency || !strcmp(mode, "--placed-storage");
+    const bool storage_overflow = !strcmp(mode, "--placed-storage-overflow");
+    const bool storage = storage_residency || storage_overflow || !strcmp(mode, "--placed-storage");
     const bool churn = !strcmp(mode, "--placed-publish-churn");
     const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
     const bool layout_burst = layout_overlap || !strcmp(mode, "--placed-layout-burst");
@@ -1473,6 +1474,21 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             {
                 EXPECT(device->watch_plan && resources[count - 1]->uav_watch_active);
                 EXPECT(!ResetWriteWatch(last, stride));
+                if (storage_overflow && i < FIRST + 4)
+                {
+                    /* Leave a byte gap between notices to defeat adjacent
+                     * range coalescing. Keep the final buffer out of the
+                     * retained prefix, on either side of both limits. */
+                    static const UINT32 sizes[] = {4095, 4096, GAMEOS_TEX_EVENT_CAPACITY - 1, GAMEOS_TEX_EVENT_CAPACITY};
+                    UINT32 k;
+
+                    for (k = 0; k < sizes[i - FIRST]; ++k)
+                    {
+                        UINT64 filler[] = {(UINT_PTR)data + 2 * k, 1, 0};
+
+                        EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, filler, sizeof(filler), NULL, 0));
+                    }
+                }
                 EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
                 /* A partial final group can share a mask bit with the first
                  * group. Exercise both notifications and ordinary writes. */
@@ -2031,7 +2047,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
             || !strcmp(argv[1], "--placed-changing-count")
             || !strcmp(argv[1], "--placed-storage") || !strcmp(argv[1], "--placed-storage-residency")
-            || !strcmp(argv[1], "--placed-storage-wrap")
+            || !strcmp(argv[1], "--placed-storage-wrap") || !strcmp(argv[1], "--placed-storage-overflow")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")

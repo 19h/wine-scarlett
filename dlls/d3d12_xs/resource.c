@@ -2234,17 +2234,34 @@ struct xs_stage_sync_stats
     bool queued_copy;
 };
 
+/* One watch pass can dispatch multiple heap scans. Helpers share only
+ * completed large mirrors, for which a second comparison can cost more
+ * than the rest of the page scan. Entries are immutable until all callbacks
+ * have joined. A collision or concurrent fill follows the normal path. */
+struct xs_stage_watch_entry
+{
+    struct xs_stage_ref ref;
+    struct gameos_read_epoch epoch;
+    UINT32 gen;
+};
+
+#define XS_STAGE_WATCH_BITS 7u
+#define XS_STAGE_SHARE_MIN_BYTES 8192u
+enum xs_stage_watch_state { XS_STAGE_EMPTY, XS_STAGE_FILLING, XS_STAGE_READY };
+
+struct xs_stage_watch_group
+{
+    BYTE state[1u << XS_STAGE_WATCH_BITS];
+    struct xs_stage_watch_entry entries[1u << XS_STAGE_WATCH_BITS];
+};
+
 struct xs_stage_watch_cache
 {
     struct xs_device *device;
     struct xs_stage_sync_stats stats;
+    struct xs_stage_watch_group *group;
     UINT32 pass_gen;
-    struct xs_stage_watch_entry
-    {
-        struct xs_stage_ref ref;
-        struct gameos_read_epoch epoch;
-        UINT32 gen;
-    } entries[4096];
+    struct xs_stage_watch_entry entries[4096];
     UINT64 lookup_hint; /* low VA bits and next mirror entry */
 };
 
@@ -3114,13 +3131,27 @@ found:
     return out_va;
 }
 
+static bool xs_stage_watch_hit(struct xs_device *dev, const struct xs_stage_watch_entry *entry,
+        UINT64 key_va, const void *src, UINT32 size)
+{
+    const struct xs_stage_ref *ref = &entry->ref;
+
+    if (ref->key_va != key_va || ref->src != src || ref->size != size
+            || !xs_read_epoch_current(&entry->epoch)
+            || ref->q_gen != __atomic_load_n(&dev->transient_q_gen[ref->quarter], __ATOMIC_RELAXED))
+        return false;
+    xs_transient_touch(dev, ref->quarter);
+    return ref->q_gen == __atomic_load_n(&dev->transient_q_gen[ref->quarter], __ATOMIC_RELAXED);
+}
+
 /* Host address of the mirror slot of byte_size bytes of title memory at src_ptr, used through Xbox address key_va.
  * A descriptor table bind notes the slot in its list; other callers bring it up to date before returning. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_for_list(struct xs_device *dev, struct xs_cmd_list *cl,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
     struct xs_stage_ref *ref = NULL, *cached = NULL;
-    struct xs_stage_watch_entry *watched = NULL;
+    struct xs_stage_watch_entry *watched = NULL, *publish = NULL;
+    BYTE *shared_state = NULL;
     struct xs_stage_context *context;
     struct xs_stage_watch_cache *watch = NULL;
     BYTE *image = NULL;
@@ -3176,23 +3207,45 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_for_list(struct xs_device *dev,
     else if ((watch = context->watch) && watch->device == dev)
     {
         UINT32 slot = xs_sref_slot(key_va, size) & (ARRAY_SIZE(watch->entries) - 1);
-        const struct xs_stage_ref *saved = &watch->entries[slot].ref;
-
+        /* The first complete snapshot is pinned through the next submit
+         * signal. Reuse it only within this pass and the same VA layout. */
         watched = &watch->entries[slot];
-        /* Lists already handed to the queue share the first complete
-         * snapshot. A new watch pass starts with an empty cache. */
-        if (watched->gen == watch->pass_gen
-                && saved->key_va == key_va && saved->src == src_ptr && saved->size == size
-                && xs_read_epoch_current(&watched->epoch)
-                && saved->q_gen == __atomic_load_n(&dev->transient_q_gen[saved->quarter], __ATOMIC_RELAXED))
+        if (watched->gen == watch->pass_gen && xs_stage_watch_hit(dev, watched, key_va, src_ptr, size))
+            return dev->transient_gpu_va + watched->ref.ring_off;
+        if (size >= XS_STAGE_SHARE_MIN_BYTES && watch->group)
         {
-            xs_transient_touch(dev, saved->quarter);
-            if (saved->q_gen == __atomic_load_n(&dev->transient_q_gen[saved->quarter], __ATOMIC_RELAXED))
-                return dev->transient_gpu_va + saved->ring_off;
+            UINT32 index = xs_stage_bucket(key_va, size, XS_STAGE_WATCH_BITS);
+            BYTE state = __atomic_load_n(&watch->group->state[index], __ATOMIC_ACQUIRE);
+
+            if (state == XS_STAGE_EMPTY)
+            {
+                publish = &watch->group->entries[index];
+                shared_state = &watch->group->state[index];
+            }
+            else if (state == XS_STAGE_READY
+                    && xs_stage_watch_hit(dev, &watch->group->entries[index], key_va, src_ptr, size))
+            {
+                *watched = watch->group->entries[index];
+                watched->gen = watch->pass_gen;
+                return dev->transient_gpu_va + watched->ref.ring_off;
+            }
         }
     }
     ft0 = xs_stage_timing_begin();
     r = xs_stage_mirror_slow(dev, cl, cached, watched, watched ? watch : NULL, key_va, src_ptr, size, &image);
+    if (publish && r && watched->gen == watch->pass_gen && watched->epoch.sequence
+            && watched->ref.key_va == key_va && watched->ref.src == src_ptr && watched->ref.size == size
+            && r == dev->transient_gpu_va + watched->ref.ring_off)
+    {
+        BYTE empty = XS_STAGE_EMPTY;
+
+        if (__atomic_compare_exchange_n(shared_state, &empty, XS_STAGE_FILLING, false,
+                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        {
+            *publish = *watched;
+            __atomic_store_n(shared_state, XS_STAGE_READY, __ATOMIC_RELEASE);
+        }
+    }
     if (image) HeapFree(GetProcessHeap(), 0, image);
     xs_ft_sample_end(XS_FT_STAGE, ft0);
     return r;
@@ -7574,6 +7627,9 @@ struct xs_stage_watch_cache *xs_stage_watch_get_worker(struct xs_device *dev, UI
         w->device = dev;
         dev->desc_worker_watches[worker_idx] = w;
     }
+    /* The submitter installs the group before launching any helpers
+     * and joins them all before starting the next pass. */
+    w->group = dev->stage_watch_cache ? dev->stage_watch_cache->group : NULL;
     w->lookup_hint = 0;
     if (!++w->pass_gen)
     {
@@ -10838,11 +10894,15 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                             if (!have_stage_watch)
                             {
                                 if (!dev->stage_watch_cache)
-                                    dev->stage_watch_cache = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*stage_watch));
+                                    dev->stage_watch_cache = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                            sizeof(*stage_watch) + sizeof(*stage_watch->group));
                                 stage_watch = dev->stage_watch_cache;
                                 if (stage_watch)
                                 {
                                     stage_watch->device = dev;
+                                    /* Only the submitter's cache owns the trailing group. */
+                                    stage_watch->group = (struct xs_stage_watch_group *)(stage_watch + 1);
+                                    memset(stage_watch->group->state, 0, sizeof(stage_watch->group->state));
                                     memset(&stage_watch->stats, 0, sizeof(stage_watch->stats));
                                     stage_watch->lookup_hint = 0;
                                     if (!++stage_watch->pass_gen)
@@ -11012,7 +11072,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 query_ranges(GAMEOS_PRIME_WATCH_SPANS, pre.iv, pre.n * sizeof(*pre.iv), NULL, 0);
             xs_ww_collect_free(&pre);
         }
-        if (have_stage_watch && stage_watch) xs_stage_add_sync_stats(dev, &stage_watch->stats);
+        if (have_stage_watch && stage_watch)
+        {
+            stage_watch->group = NULL;
+            xs_stage_add_sync_stats(dev, &stage_watch->stats);
+        }
         if (profile == 2)
         {
             xs_ft_add_ticks(XS_FT_WW_QUERY, query_ticks);

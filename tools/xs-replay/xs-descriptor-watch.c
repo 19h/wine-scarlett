@@ -5,6 +5,7 @@
  * the backend's flush of a bound heap in the fenced submit timing.
  * Use --rewrite for hosts whose descriptor limit is below the XS paged heap size.
  * Append --write-payload to --paged-staged-distinct to refresh distinct mirrors.
+ * --paged-staged-share checks overlapping mirrors across workers and submissions.
  * --paged-staged-wrap forces ring reuse between watched views in one submit.
  * Pass a byte width and watched page count after --write-payload,
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
@@ -102,6 +103,67 @@ static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fe
     CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
     EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+/* Repeated page-local and cross-worker references must see the same
+ * complete image, including a rewrite between two uses of the same key. */
+static int shared_mirrors(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        struct xs_desc_heap *heap, ID3D12Fence *fence, HANDLE done, unsigned int first)
+{
+    enum { BLOCKS = 64, VIEWS = 4, LARGE = 40 * WIDTH };
+    const UINT32 sizes[VIEWS] = {LARGE, 2 * WIDTH, LARGE - PAGE, 2 * PAGE};
+    UINT64 offsets[VIEWS], addresses[VIEWS];
+    LARGE_INTEGER before, after, freq;
+    unsigned int pass, block, i;
+    BYTE *data;
+    LONGLONG ticks = 0;
+
+    EXPECT((data = VirtualAlloc(NULL, 2 * LARGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT(QueryPerformanceFrequency(&freq));
+    for (i = 0; i < VIEWS; ++i)
+        addresses[i] = (UINT_PTR)(data + (i / 2) * LARGE);
+    for (pass = 0; pass < PASSES; ++pass)
+    {
+        memset(data, pass + 1, LARGE);
+        memset(data + LARGE, 0x80 + pass, LARGE);
+        /* The two extents at each base share a prefix. Change the
+         * suffix separately so a short copy cannot satisfy both. */
+        data[LARGE - 1] = 0x40 + pass;
+        data[2 * LARGE - PAGE - 1] = 0xc0 + pass;
+        for (block = 0; block < BLOCKS; ++block)
+            for (i = 0; i < VIEWS; ++i)
+            {
+                unsigned int slot = first + 2 * block * PAGE_SLOTS + (i ^ (pass & 3));
+
+                write_view_sized(heap, slot, addresses[i], false, sizes[i]);
+            }
+        QueryPerformanceCounter(&before);
+        if (submit(queue, list, fence, done, pass + 1)) return 2;
+        QueryPerformanceCounter(&after);
+        if (pass >= WARMUP) ticks += after.QuadPart - before.QuadPart;
+
+        for (block = 0; block < BLOCKS; ++block)
+            for (i = 0; i < VIEWS; ++i)
+            {
+                unsigned int slot = first + 2 * block * PAGE_SLOTS + (i ^ (pass & 3));
+                const struct xs_desc_entry *entry = &heap->entries[slot];
+                UINT64 offset = entry->staged_host_va - device->transient_gpu_va;
+
+                EXPECT(entry->gpu_va == addresses[i] && entry->staged_host_sz == sizes[i]);
+                EXPECT(offset < device->transient_size && sizes[i] <= device->transient_size - offset);
+                if (!block)
+                {
+                    offsets[i] = offset;
+                    EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset,
+                            (const void *)(UINT_PTR)addresses[i], sizes[i]));
+                }
+                else EXPECT(offsets[i] == offset);
+            }
+    }
+    VirtualFree(data, 0, MEM_RELEASE);
+    printf("Shared mirrors matched across %u scattered pages and %u submits, %.3f ms warm\n",
+            BLOCKS, PASSES, ticks * 1000.0 / freq.QuadPart / (PASSES - WARMUP));
     return 0;
 }
 
@@ -1907,6 +1969,7 @@ int main(int argc, char **argv)
             || (argc == 4 && api_distinct && !strcmp(argv[3], "--copy-records")));
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
+    const bool staged_share = argc == 2 && !strcmp(argv[1], "--paged-staged-share");
     const bool staged_wrap = argc == 2 && !strcmp(argv[1], "--paged-staged-wrap");
     const bool staged_distinct = staged_wrap || (argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct"));
     const bool revoke_payload = staged_distinct && argc == 5 && !strcmp(argv[2], "--revoke-payload");
@@ -1927,7 +1990,7 @@ int main(int argc, char **argv)
     const UINT32 region_size = 1u << XS_VA_REGION_SHIFT;
     const UINT32 churn_offset = va_gap || va_burst || va_partial_burst || (va_dense && !va_dense_local) ? region_size : WIDTH;
     const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
-    const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
+    const bool staged = staged_share || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
     const bool history_stream = argc == 2 && !strcmp(argv[1], "--paged-history-stream");
     const bool at_history_limit = history_stream || (argc == 2 && !strcmp(argv[1], "--paged-history-limit"));
@@ -2075,6 +2138,12 @@ int main(int argc, char **argv)
         METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
     }
     CHECK(METHOD(list, 9, close_fn)(list));
+
+    if (staged_share)
+    {
+        ret = shared_mirrors(device, queue, list, heap, fence, done, first_slot);
+        goto cleanup;
+    }
 
     if (staged_wrap)
     {

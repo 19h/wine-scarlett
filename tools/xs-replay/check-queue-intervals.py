@@ -42,6 +42,18 @@ def trace():
     return log + calibration("a", 1100) + calibration("b", 1100)
 
 
+def tagged_trace():
+    log = trace().replace("signal=1", "signal=1 up=0 prefix=0 extra=0")
+    # Two leading uploads on a, then a 15 ms all-upload submission
+    # on b overlapping 7 ms of ordinary work on a.
+    for q, seq, sent, begin, end, count, prefix, mid in (
+            ("a", 1, -10, 0, 20, 3, 2, 8), ("b", 1, 10, 45, 60, 1, 1, 60)):
+        old = span(q, seq, sent, begin, end).rstrip() + " up=0 prefix=0 extra=0"
+        new = old.replace("n=1 ", f"n={count} ").replace("up=0 prefix=0", f"up={GPU + mid * 1000000} prefix={prefix}")
+        log = log.replace(old, new)
+    return log
+
+
 def report(log):
     queues = QueueTrace()
     records, spans = budget["read"](queues.observe(log.encode().splitlines(True)), 1, 10, None)
@@ -55,6 +67,7 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(result["frames"]["over_budget"], 1)
         self.assertEqual(result["windows"]["over_budget"], 1)
         self.assertEqual(q["queues"], 2)
+        self.assertNotIn("tagged_uploads", q["all"])
         self.assertEqual(q["all"], q["worst_window"])
         self.assertEqual(q["all"]["upload_zone_ms"], 11)
         self.assertEqual(q["all"]["uncovered_upload_ms"], 6)
@@ -65,6 +78,39 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(first["pending_only_ms"], 16)
         self.assertEqual(first["uncovered_upload_ms"], 55)
         self.assertEqual(first["uncovered_phases_ms"], {"ww_desc": 11, "up_tex": 24})
+
+    def test_tagged(self):
+        q = report(tagged_trace())["queue_overlap"]
+        self.assertEqual(q["slowest_percent"]["tagged_uploads"], {
+            "prefix_ms": 23, "prefix_only_ms": 16, "other_timed_ms": 33,
+            "late_without_uncovered_and_prefix_only": 0})
+        self.assertEqual(q["all"]["tagged_uploads"]["prefix_only_ms"], 1.6)
+        # With less CPU exposure the first frame misses its 100 ms
+        # budget, but would fit after excluding the tagged prefix.
+        log = tagged_trace().replace(f" {cpu(90)}\n", f" {cpu(75)}\n")
+        log = log.replace(f" {cpu(125)}\n", f" {cpu(80)}\n")
+        first = report(log)["queue_overlap"]["slowest_percent"]
+        self.assertEqual(first["late_without_uncovered_upload"], 1)
+        self.assertEqual(first["tagged_uploads"]["late_without_uncovered_and_prefix_only"], 0)
+
+    def test_bad_prefix(self):
+        for old, new in (("prefix=2", "prefix=4"), ("extra=0", "extra=1"),
+                         ("up=0 prefix=0", "up=1 prefix=0"), ("prefix=1", "prefix=0"),
+                         (str(GPU + 8_000_000), str(GPU - 1)), (str(GPU + 8_000_000), str(GPU + 20_000_001)),
+                         (f"up={GPU + 60_000_000}", f"up={GPU + 59_000_000}"),
+                         (" up=0 prefix=0 extra=0", ""), (" prefix=2", "")):
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                report(tagged_trace().replace(old, new, 1))
+
+    def test_interleaved_prefix(self):
+        log = tagged_trace()
+        record = next(line for line in log.splitlines() if "prefix=2" in line)
+        debug = "4000.003:00ac:warn:xs:submit CPUZONE XS_FT_UP_TEX 11 22\n"
+        for i in range(record.index(" up="), len(record)):
+            with self.subTest(split=i):
+                q = report(log.replace(record, record[:i] + debug + record[i:]))["queue_overlap"]
+                self.assertEqual(q["rejoined"], 1)
+                self.assertEqual(q["all"]["tagged_uploads"]["prefix_ms"], 2.3)
 
     def test_interleaved(self):
         record = span("a", 1, -10, 0, 20)

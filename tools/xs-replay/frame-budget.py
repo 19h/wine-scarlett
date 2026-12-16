@@ -110,7 +110,7 @@ def upload_summary(uploads, indices, names):
     return result
 
 
-def summarize(records, spans, first, fps, zone, uploads=None):
+def summarize(records, spans, first, fps, zone, uploads=None, queue=None):
     hz = records[0][2]
     rate = hz or 10000
     ticks = [b - a for a, b, _ in records]
@@ -147,6 +147,9 @@ def summarize(records, spans, first, fps, zone, uploads=None):
         "slowest_frames": [{"frame": first + i, "ms": ms(ticks[i])} for i in slow[:5]],
         "slowest_percent": {"count": len(tail), "mean_ms": ms(sum(ticks[i] for i in tail) / len(tail))},
     }
+    if queue is not None:
+        result["queue_overlap"] = queue.report(records, fps, overlap, {
+            "all": range(n), "slowest_percent": tail, "worst_window": range(worst, worst + fps)})
     if zone:
         covered = overlap(records, spans)
         result["zone"] = {"name": zone.decode(), "total_ms": ms(sum(covered)),
@@ -171,6 +174,8 @@ def main():
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--zone", help="Intersect CPUZONE NAME START END records in the same QPC domain")
     parser.add_argument("--uploads", action="store_true", help="Report nested upload counters by wall-time cohort")
+    parser.add_argument("--queue-overlap", action="store_true",
+                        help="Intersect upload zones with calibrated VKCAL/VKSPAN queue coverage")
     parser.add_argument("--check", action="store_true", help="Exit 1 on any missed or ambiguous deadline")
     args = parser.parse_args()
     first, last = args.frames
@@ -179,8 +184,14 @@ def main():
     zone = args.zone.encode() if args.zone else None
     try:
         uploads = [] if args.uploads else None
-        records, spans = read(args.log, first, last, zone, uploads)
-        result = summarize(records, spans, first, args.fps, zone, uploads)
+        queue = None
+        lines = args.log
+        if args.queue_overlap:
+            from queue_intervals import QueueTrace
+            queue = QueueTrace()
+            lines = queue.observe(lines)
+        records, spans = read(lines, first, last, zone, uploads)
+        result = summarize(records, spans, first, args.fps, zone, uploads, queue)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

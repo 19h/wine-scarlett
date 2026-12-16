@@ -1473,6 +1473,35 @@ overlapping spans before clipping them to each frame. Overlap measures
 concurrency only. It cannot establish how much faster a frame would be
 without that work.
 
+For a diagnostic capture with `CPUZONE XS_FT_UPLOADS`, `VKCAL` and
+`VKSPAN` records, use `--queue-overlap` to separate upload preparation
+that overlaps outstanding submissions from time with no measured queue
+work. The CPU and queue probes must cover the same process, clock and
+entire interval. An ordinary frame log alone cannot supply this breakdown.
+
+```sh
+python3 tools/xs-replay/frame-budget.py "$log" --frames 850 1209 --uploads --queue-overlap
+python3 tools/xs-replay/check-queue-intervals.py
+```
+
+The report converts device timestamps between adjacent calibration points
+using integer differences. It requires a contiguous sequence from the start
+of each queue, including an enqueue at or beyond the last frame boundary.
+Results collected on slot reuse can leave several final frames uncovered.
+Keep recording after the intended interval. A missing slot, an ambiguous
+interruption in a record or an uncovered tail makes analysis fail.
+
+Four mean durations partition the frame. `timed_ms` is the union of measured
+device intervals. `pending_only_ms` covers submitted work outside that
+union. `uncovered_upload_ms` and `uncovered_other_ms` divide the remaining
+time. `upload_zone_ms` includes the overlapping portion. Nested phases can
+overlap one another and omit short spans. The count
+`late_without_uncovered_upload` subtracts only the uncovered upload time
+from each recorded frame with all other timings fixed. It is an arithmetic
+check on the proposed saving. The queue marks can include waits and omit
+other work on the device. Inspect calibration brackets, clock corrections
+and actual frame times in a matched run before attributing a speedup.
+
 The queue coalescing fixture holds a producer behind a CPU fence, queues a
 dependent copy on another Scarlett queue, then releases the producer. It
 checks both the GPU readback and the CPU-visible label. Run both scheduler

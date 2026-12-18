@@ -163,7 +163,9 @@ int main(int argc, char **argv)
         EXPECT(WaitForSingleObject(done, 1000) == WAIT_OBJECT_0);
         EXPECT(METHOD(device, 37, removed_fn)(device) == DXGI_ERROR_DEVICE_REMOVED);
         EXPECT(ID3D12Fence_GetCompletedValue((ID3D12Fence *)fence) == ~(UINT64)0);
-        EXPECT(*fence->gpu_va_mem == 7);
+        /* On Scarlett (xgs12_10.dll), GetCompletedValue() reads *GetGpuAddressX();
+         * both must transition to UINT64_MAX so CPU mwaitx pollers exit on loss. */
+        EXPECT(*fence->gpu_va_mem == ~(UINT64)0);
         EXPECT(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL) == DXGI_ERROR_DEVICE_REMOVED);
         IUnknown_Release((IUnknown *)fence);
         ID3D12Device5_Release(host);
@@ -171,7 +173,7 @@ int main(int argc, char **argv)
         IUnknown_Release((IUnknown *)device);
         DestroyWindow(hwnd);
         CloseHandle(done);
-        puts("Device removal woke the guest fence without publishing a label and stopped PresentX.");
+        puts("Device removal woke the guest fence, poisoned GPU-VA memory to UINT64_MAX, and stopped PresentX.");
         return 0;
     }
     CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&gate));

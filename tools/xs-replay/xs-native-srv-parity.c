@@ -596,7 +596,7 @@ static int paged_texture_tables(HMODULE dll, struct xs_cmd_list *list, struct xs
     struct xs_resource *textures[2];
     UINT32 tokens[2][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     struct xs_desc_entry *entries = heap->entries + base;
-    set_table_fn set_table = METHOD(list, 35, set_table_fn);
+    set_table_fn set_table = bind_and_consume;
     copy_fn copy = METHOD(device, 24, copy_fn);
     LARGE_INTEGER before, after, frequency;
     UINT32 i, page;
@@ -626,6 +626,10 @@ static int paged_texture_tables(HMODULE dll, struct xs_cmd_list *list, struct xs
     EXPECT((host_views[1] = paged_host_view(heap, base)) && host_views[1] != host_views[0]);
     set_table(list, 0, table);
     IUnknown_Release((IUnknown *)textures[0]);
+    /* Bindless reads can reach the resident page without another table bind. */
+    EXPECT(entries[0].res == textures[1] && paged_host_view(heap, base) == host_views[1]);
+    for (i = 1; i < count; ++i)
+        EXPECT(!entries[i].res && paged_host_view(heap, base + i) != host_views[0]);
     set_table(list, 0, table);
     EXPECT(entries[0].kind == XS_DESC_SRV && entries[0].res == textures[1]);
     for (i = 1; i < count; ++i)
@@ -644,7 +648,7 @@ static int paged_texture_tables(HMODULE dll, struct xs_cmd_list *list, struct xs
 
         copy(device, 1, dst, empty, heap->desc.Type);
     }
-    EXPECT(!heap->ring_pt[first_page] && !heap->ring_pt[last_page]);
+    EXPECT(!!heap->ring_pt[first_page] == identity && !!heap->ring_pt[last_page] == identity);
     device->dbg_present_count += 64;
     ++device->submit_epoch;
     set_table(list, 0, table);
@@ -1882,8 +1886,9 @@ int main(int argc, char **argv)
     /* The first guest page must be evictable for the recycle check. The
      * start of the paged heap still belongs to the static bindless area. */
     const UINT32 base = recycle || scratch_paged || paged_submit ? XS_DESC_STATIC_END + (1u << XS_DESC_PAGE_SHIFT) - 1
-            : sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2 : paged ? XS_DESC_RING_BASE
-            + ((paged_textures && !texture_identity ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
+            : sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2
+            : paged ? (paged_textures && !texture_identity ? XS_DESC_STATIC_END : XS_DESC_RING_BASE)
+            + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
     const UINT32 slots = rebind ? 3 : submit_split ? SUBMIT_LIST_MIRRORS
             : paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
             : mirror_overflow ? SLOTS + 1 : SLOTS;

@@ -13,21 +13,70 @@
 enum { LEVELS = 7, VIEWS = LEVELS * 2, SLOT = 7 };
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 static PFN_vkGetDeviceProcAddr get_device_proc;
+static PFN_vkCreateImage create_image_fn;
+static PFN_vkDestroyImage destroy_image_fn;
+static PFN_vkAllocateMemory allocate_memory_fn;
+static PFN_vkFreeMemory free_memory_fn;
 static PFN_vkCreateImageView create_view;
 static PFN_vkDestroyImageView destroy_view;
 static PFN_vkUpdateDescriptorSets update_sets;
 
-static VkImageView views[VIEWS], current;
-static volatile LONG tracking, created, destroyed, early, published, errors;
+static VkImageView views[VIEWS], current, sampled_current, placed_vk_view;
+static VkImage placed_vk_image;
+static VkDeviceMemory placed_vk_memory;
+static VkBufferView texel_current;
+static VkDescriptorSet sampled_set;
+static volatile LONG tracking, creating_heap, created, destroyed, early, published, errors;
+static volatile LONG creating_placed, placed_tracking, placed_seq;
+static volatile LONG placed_view_destroy_seq, placed_image_destroy_seq, placed_mem_free_seq;
 static HANDLE changed;
+
+static VkResult WINAPI create_image(VkDevice device, const VkImageCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkImage *out)
+{
+    VkResult vr = create_image_fn(device, info, allocator, out);
+
+    if (vr == VK_SUCCESS && InterlockedCompareExchange(&creating_placed, 0, 0) == 1)
+        placed_vk_image = *out;
+    return vr;
+}
+
+static void WINAPI destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
+{
+    if (image && InterlockedCompareExchange(&placed_tracking, 0, 0) && image == placed_vk_image)
+        placed_image_destroy_seq = InterlockedIncrement(&placed_seq);
+    destroy_image_fn(device, image, allocator);
+}
+
+static VkResult WINAPI allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
+        const VkAllocationCallbacks *allocator, VkDeviceMemory *out)
+{
+    VkResult vr = allocate_memory_fn(device, info, allocator, out);
+
+    if (vr == VK_SUCCESS && InterlockedCompareExchange(&creating_placed, 0, 0) == 1)
+        placed_vk_memory = *out;
+    return vr;
+}
+
+static void WINAPI free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *allocator)
+{
+    if (memory && InterlockedCompareExchange(&placed_tracking, 0, 0) && memory == placed_vk_memory)
+        placed_mem_free_seq = InterlockedIncrement(&placed_seq);
+    free_memory_fn(device, memory, allocator);
+}
 
 static VkResult WINAPI create_image_view(VkDevice device, const VkImageViewCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkImageView *out)
 {
     VkResult vr = create_view(device, info, allocator, out);
 
-    if (vr == VK_SUCCESS && InterlockedCompareExchange(&tracking, 0, 0))
-        InterlockedIncrement(&created);
+    if (vr == VK_SUCCESS)
+    {
+        if (InterlockedCompareExchange(&tracking, 0, 0))
+            InterlockedIncrement(&created);
+        if (InterlockedCompareExchange(&creating_placed, 0, 0) == 2)
+            placed_vk_view = *out;
+    }
     return vr;
 }
 
@@ -35,6 +84,8 @@ static void WINAPI destroy_image_view(VkDevice device, VkImageView view, const V
 {
     unsigned int i;
 
+    if (view && InterlockedCompareExchange(&placed_tracking, 0, 0) && view == placed_vk_view)
+        placed_view_destroy_seq = InterlockedIncrement(&placed_seq);
     if (view && InterlockedCompareExchange(&tracking, 0, 0))
     {
         for (i = 0; i < VIEWS; ++i)
@@ -53,14 +104,56 @@ static void WINAPI update_descriptors(VkDevice device, uint32_t count, const VkW
         uint32_t copy_count, const VkCopyDescriptorSet *copies)
 {
     unsigned int i;
-    BOOL found = FALSE;
+    BOOL found = FALSE, sampled_found = FALSE;
 
     update_sets(device, count, writes, copy_count, copies);
+    if (InterlockedCompareExchange(&creating_heap, 0, 0))
+    {
+        if (count && writes[0].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+            sampled_set = writes[0].dstSet;
+        return;
+    }
+    if (!InterlockedCompareExchange(&tracking, 0, 0))
+        return;
     for (i = 0; i < count; ++i)
     {
         const VkWriteDescriptorSet *w = &writes[i];
 
         if (w->dstArrayElement > SLOT || SLOT - w->dstArrayElement >= w->descriptorCount) continue;
+        if (sampled_set && w->dstSet == sampled_set)
+        {
+            if (sampled_found)
+                InterlockedIncrement(&errors);
+            else if (w->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                    || w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            {
+                sampled_current = w->pImageInfo[SLOT - w->dstArrayElement].imageView;
+                texel_current = VK_NULL_HANDLE;
+                sampled_found = TRUE;
+            }
+            else if (w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                    || w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+            {
+                texel_current = w->pTexelBufferView[SLOT - w->dstArrayElement];
+                sampled_current = VK_NULL_HANDLE;
+                sampled_found = TRUE;
+            }
+            else
+            {
+                InterlockedIncrement(&errors);
+            }
+            continue;
+        }
+        if (w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                || w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                || w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                || w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+        {
+            if (found) InterlockedIncrement(&errors);
+            current = VK_NULL_HANDLE;
+            found = TRUE;
+            continue;
+        }
         if (w->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && w->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
             continue;
         if (found) InterlockedIncrement(&errors);
@@ -78,6 +171,26 @@ static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
 
+    if (!strcmp(name, "vkCreateImage"))
+    {
+        create_image_fn = (void *)orig;
+        return (PFN_vkVoidFunction)create_image;
+    }
+    if (!strcmp(name, "vkDestroyImage"))
+    {
+        destroy_image_fn = (void *)orig;
+        return (PFN_vkVoidFunction)destroy_image;
+    }
+    if (!strcmp(name, "vkAllocateMemory"))
+    {
+        allocate_memory_fn = (void *)orig;
+        return (PFN_vkVoidFunction)allocate_memory;
+    }
+    if (!strcmp(name, "vkFreeMemory"))
+    {
+        free_memory_fn = (void *)orig;
+        return (PFN_vkVoidFunction)free_memory;
+    }
     if (!strcmp(name, "vkCreateImageView"))
     {
         create_view = (void *)orig;
@@ -154,7 +267,9 @@ int main(void)
             &set_table, sizeof(set_table))) && set_table);
     CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &hp, 0, &rd, D3D12_RESOURCE_STATE_COMMON,
             NULL, &IID_ID3D12Resource, (void **)&image)));
+    InterlockedExchange(&creating_heap, 1);
     CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap)));
+    InterlockedExchange(&creating_heap, 0);
     dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
     dst.ptr += SLOT * ID3D12Device_GetDescriptorHandleIncrementSize(device, hd.Type);
 
@@ -183,6 +298,7 @@ int main(void)
             }
             CHECK(WaitForSingleObject(changed, 2000) == WAIT_OBJECT_0);
             CHECK(current && !errors);
+            if (sampled_set) CHECK(sampled_current == current && !texel_current);
             if (pass) CHECK(views[i] == current);
             else
             {
@@ -192,17 +308,93 @@ int main(void)
             CHECK(!early);
         }
     }
+    if (sampled_set)
+    {
+        D3D12_RESOURCE_DESC bd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 256,
+                .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+                .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        D3D12_SHADER_RESOURCE_VIEW_DESC bsrv = {.Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
+                .ViewDimension = D3D12_SRV_DIMENSION_BUFFER,
+                .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                .Buffer = {.NumElements = 4}};
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {.SizeInBytes = 256};
+        ID3D12Resource *buf;
+
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &hp, 0, &bd,
+                D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&buf)));
+        cbv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(buf);
+        ID3D12Device_CreateShaderResourceView(device, buf, &bsrv, dst);
+        CHECK(WaitForSingleObject(changed, 2000) == WAIT_OBJECT_0);
+        CHECK(texel_current != VK_NULL_HANDLE && !sampled_current && !errors);
+        ID3D12Device_CreateConstantBufferView(device, &cbv, dst);
+        CHECK(WaitForSingleObject(changed, 2000) == WAIT_OBJECT_0);
+        CHECK(!texel_current && !sampled_current && !errors);
+        CHECK(!ID3D12Resource_Release(buf));
+        published -= 2;
+    }
     ID3D12Device_CreateShaderResourceView(device, NULL, &srv, dst);
     CHECK(WaitForSingleObject(changed, 2000) == WAIT_OBJECT_0);
-    CHECK(!current && published == VIEWS * 3 + 1 && created == VIEWS && !early);
+    CHECK(!current && (!sampled_set || !sampled_current) && published == VIEWS * 3 + 1 && created == VIEWS && !early);
     CHECK(!ID3D12DescriptorHeap_Release(heap));
     CHECK(!destroyed);
     InterlockedExchange(&tracking, 2);
     CHECK(!ID3D12Resource_Release(image));
     CHECK(destroyed == VIEWS);
     InterlockedExchange(&tracking, 0);
+
+    /* A placed texture view surviving in a shader-visible descriptor heap past
+     * both ID3D12Resource::Release and ID3D12Heap::Release must retain the
+     * underlying VkImage and VkDeviceMemory until the view itself is destroyed,
+     * then tear down in strict Vulkan order: view -> image -> memory. */
+    {
+        D3D12_HEAP_DESC phd = {.SizeInBytes = 1u << 20, .Properties = hp,
+                .Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+                .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
+        D3D12_RESOURCE_DESC prd = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 64,
+                .Height = 64, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+                .Format = DXGI_FORMAT_R8G8B8A8_UNORM};
+        D3D12_SHADER_RESOURCE_VIEW_DESC psrv = {.Format = prd.Format,
+                .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+                .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                .Texture2D = {.MipLevels = 1}};
+        ID3D12DescriptorHeap *placed_dh;
+        ID3D12Resource *placed_image;
+        ID3D12Heap *placed_heap;
+
+        InterlockedExchange(&creating_heap, 1);
+        CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap,
+                (void **)&placed_dh)));
+        InterlockedExchange(&creating_heap, 0);
+
+        InterlockedExchange(&placed_tracking, 1);
+        InterlockedExchange(&creating_placed, 1);
+        CHECK(SUCCEEDED(ID3D12Device_CreateHeap(device, &phd, &IID_ID3D12Heap, (void **)&placed_heap)));
+        CHECK(SUCCEEDED(ID3D12Device_CreatePlacedResource(device, placed_heap, 0, &prd,
+                D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&placed_image)));
+        InterlockedExchange(&creating_placed, 2);
+        dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(placed_dh);
+        dst.ptr += SLOT * ID3D12Device_GetDescriptorHandleIncrementSize(device, hd.Type);
+        InterlockedExchange(&tracking, 2);
+        ID3D12Device_CreateShaderResourceView(device, placed_image, &psrv, dst);
+        InterlockedExchange(&creating_placed, 0);
+        CHECK(WaitForSingleObject(changed, 2000) == WAIT_OBJECT_0);
+        InterlockedExchange(&tracking, 0);
+
+        CHECK(placed_vk_memory && placed_vk_image && placed_vk_view);
+        CHECK(current == placed_vk_view && (!sampled_set || sampled_current == placed_vk_view));
+
+        CHECK(!ID3D12Resource_Release(placed_image));
+        CHECK(!ID3D12Heap_Release(placed_heap));
+        CHECK(!placed_view_destroy_seq && !placed_image_destroy_seq && !placed_mem_free_seq);
+
+        CHECK(!ID3D12DescriptorHeap_Release(placed_dh));
+        CHECK(placed_view_destroy_seq == 1 && placed_image_destroy_seq == 2 && placed_mem_free_seq == 3);
+        InterlockedExchange(&placed_tracking, 0);
+    }
+
     CHECK(!ID3D12Device_Release(device));
     CloseHandle(changed);
-    printf("%ld texture view publications, %ld distinct views, %ld released with image.\n", published, created, destroyed);
+    printf("%ld texture view publications, %ld distinct views, %ld released with image, placed order %ld->%ld->%ld.\n",
+            published, created, destroyed, placed_view_destroy_seq, placed_image_destroy_seq, placed_mem_free_seq);
     return 0;
 }

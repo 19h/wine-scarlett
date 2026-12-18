@@ -259,8 +259,9 @@ The watchdog probes before the failure must leave the device healthy.
 
 Run `xs-present-parity.exe --removed` on the same isolated software stack
 with `XS_LINEAR_READBACK=0` and `1`. The test removes the host device through
-ID3D12Device5. The guest fence must wake with UINT64_MAX, its memory label
-must retain the prior value, and PresentX must report device removal.
+ID3D12Device5. The guest fence must wake with UINT64_MAX, its GetGpuAddressX()
+word must poison to UINT64_MAX to wake CPU mwaitx pollers, and PresentX must
+report device removal.
 
 In the enabled run expect two timeout reports and two loss reports. The
 first loss has one direct match. The second has an ambiguous direct queue
@@ -1448,8 +1449,17 @@ hidden source tokens or the separate raw image sweep.
 Run `0 --parallel-revoke` to exercise eight concurrent descriptor publishers
 on separate pages of one heap. The test forces owner hash collisions, then
 releases every other resource while the workers keep copying live views.
-It checks both heaps after each phase and after final release. Repeat with
+It checks both heaps after each phase and after final release. Run
+`0 --parallel-wrap` to cover all destination stripes and reuse the first
+eight on pages assigned to another worker. Repeat with
 `XS_DESC_STRIPE_LOCK=0` for the global locking path.
+
+Run `0 --watch-moves` to rewrite 72 pages directly after closing a command
+list. The test switches every slot between two owners, distributes the slots
+over 128 textures, then repeats the same bytes. It submits the list after
+each rewrite and waits for a fence before checking every owner and source
+generation. Final release must clear the views and preserve the guest bytes.
+Repeat with `XS_DESC_PAR_SCAN=0` to check the serial scan.
 
 `xs-texture-srv-cache-parity.c` creates SRVs through the Scarlett device
 and verifies the resulting host descriptors through fenced shader readback.

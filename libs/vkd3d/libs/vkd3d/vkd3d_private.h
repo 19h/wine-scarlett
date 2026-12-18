@@ -720,6 +720,7 @@ struct d3d12_resource
     unsigned int flags;
     uint64_t view_serial;   /* Unique from the first view of this buffer. */
     struct vkd3d_buffer_view_owner *buffer_view_owner;
+    struct vkd3d_image_view_owner *image_view_owner;
     unsigned int buffer_view_cache_misses;
     struct vkd3d_retained_buffer_views *retained_buffer_views;
     struct vkd3d_texture_view_cache *texture_view_cache;
@@ -843,6 +844,7 @@ struct vkd3d_resource_view
             unsigned int layer_idx;
             unsigned int layer_count;
             bool packed_b5;
+            struct vkd3d_image_view_owner *owner;
         } texture;
     } info;
 };
@@ -902,6 +904,7 @@ struct vkd3d_cbuffer_desc
     VkDescriptorBufferInfo vk_cbv_info;
     uint8_t ssbo_pad;
     uint64_t serial;
+    struct vkd3d_buffer_view_owner *owner;
 };
 
 void vkd3d_begin_cbuffer_batch(struct d3d12_device *device);
@@ -1139,11 +1142,19 @@ struct d3d12_descriptor_heap
 
     VkDescriptorPool vk_descriptor_pool;
     struct d3d12_descriptor_heap_vk_set vk_descriptor_sets[VKD3D_SET_INDEX_COUNT];
+    VkDescriptorSet sampled_set;
+    uint8_t *sampled_active;
+    uint32_t sampled_count;
     struct vkd3d_mutex vk_sets_mutex;
 
     unsigned int volatile dirty_list_head; /* group index when dirty_groups is allocated */
     struct d3d12_descriptor_dirty_group *dirty_groups;
     struct vkd3d_mutex dirty_group_mutex;
+
+    struct vkd3d_mutex displaced_views_mutex;
+    void **displaced_views;
+    size_t displaced_views_count;
+    size_t displaced_views_size;
 
     uint8_t DECLSPEC_ALIGN(sizeof(void *)) descriptors[];
 };
@@ -1273,6 +1284,7 @@ struct d3d12_root_signature
     bool ssbo_root_srv;
     VkDescriptorSetLayout mesh_batch_layout;
     unsigned int mesh_batch_set_index;
+    unsigned int sampled_set_index;
     unsigned int mesh_batch_address_offset;
     unsigned int quad_mask_offset;
 
@@ -1577,6 +1589,7 @@ struct d3d12_command_allocator
     struct d3d12_command_list *current_command_list;
     struct d3d12_command_allocator_state *state;
     struct d3d12_device *device;
+    struct vkd3d_mutex mutex;
 
     struct vkd3d_private_store private_store;
 };
@@ -1743,6 +1756,13 @@ struct vkd3d_queue
     uint64_t sparse_timeline_value;
     bool sparse_wait_pending, sparse_execute_signaled, sparse_failed;
 
+    VkSemaphore retire_timeline;
+    uint64_t retire_next_seq;
+    uint64_t retire_inflight_seq;
+    uint64_t retire_completed_seq;
+    uint64_t retire_enqueued_execs;
+    uint64_t retire_submitted_execs;
+
     uint64_t completed_sequence_number;
     uint64_t submitted_sequence_number;
 
@@ -1796,6 +1816,7 @@ struct vkd3d_cs_execute
     VkCommandBuffer *buffers;
     unsigned int buffer_count, signal_count;
     unsigned int upload_prefix, extra_uploads;
+    struct vkd3d_queue *target_vq;
 };
 
 struct vkd3d_cs_update_mappings
@@ -2017,6 +2038,7 @@ struct d3d12_device
 
     unsigned int vk_pool_limits[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];
     struct vkd3d_vk_descriptor_heap_layout vk_descriptor_heap_layouts[VKD3D_SET_INDEX_COUNT];
+    VkDescriptorSetLayout sampled_layout;
     bool use_vk_heaps;
     bool scarlett_descriptor_tables;
     bool scarlett_can_require_wave32_compute;
@@ -2120,7 +2142,31 @@ struct d3d12_device
     struct vkd3d_fb_cache_entry *dev_fb_cache;
     struct vkd3d_clear_rp_entry *clear_rp_cache;
     uint32_t dev_fb_cache_live;
+
+    struct vkd3d_mutex retired_views_mutex;
+    struct vkd3d_retired_view_batch *retired_view_batches;
+    size_t retired_view_batch_count;
+    size_t retired_view_batches_size;
+    struct vkd3d_retired_gpu_backing *retired_gpu_backings;
+    size_t retired_gpu_backing_count;
+    size_t retired_gpu_backings_size;
+    void **retired_views_spare;
+    size_t retired_views_spare_size;
 };
+
+#define VKD3D_MAX_RETIRE_QUEUES 7u
+
+static inline bool d3d12_device_has_pending_retirements(const struct d3d12_device *device)
+{
+    return __atomic_load_n(&device->retired_view_batch_count, __ATOMIC_ACQUIRE) != 0
+            || __atomic_load_n(&device->retired_gpu_backing_count, __ATOMIC_ACQUIRE) != 0;
+}
+
+void d3d12_device_retire_flushed_views(struct d3d12_device *device, void **views, size_t view_count);
+void d3d12_device_retire_gpu_backing(struct d3d12_device *device,
+        VkImage vk_image, VkBuffer vk_buffer, VkDeviceMemory vk_memory, bool unmap);
+void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force);
+void d3d12_device_retired_views_cleanup(struct d3d12_device *device);
 
 void d3d12_device_invalidate_fb_cache_view(struct d3d12_device *device, VkImageView view);
 

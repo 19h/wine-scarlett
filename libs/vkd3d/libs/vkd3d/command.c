@@ -494,7 +494,7 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
     struct vkd3d_queue *object;
     const char *intervals = getenv("VKD3D_QUEUE_INTERVALS");
 
-    if (!(object = vkd3d_malloc(sizeof(*object))))
+    if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
     vkd3d_mutex_init(&object->mutex);
@@ -518,6 +518,16 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
     object->sparse_wait_pending = false;
     object->sparse_execute_signaled = false;
     object->sparse_failed = false;
+
+    object->retire_timeline = VK_NULL_HANDLE;
+    object->retire_next_seq = 0;
+    object->retire_inflight_seq = 0;
+    object->retire_completed_seq = 0;
+    object->retire_enqueued_execs = 0;
+    object->retire_submitted_execs = 0;
+    if (device->vk_info.KHR_timeline_semaphore
+            && vkd3d_create_timeline_semaphore(device, 0, &object->retire_timeline) < 0)
+        object->retire_timeline = VK_NULL_HANDLE;
 
     object->vk_family_index = family_index;
     object->vk_queue_flags = properties->queueFlags;
@@ -557,6 +567,16 @@ void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
                 && (vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait, UINT64_MAX))) < 0)
             WARN("Failed to retire sparse binds, vr %d.\n", vr);
         VK_CALL(vkDestroySemaphore(device->vk_device, queue->sparse_timeline, NULL));
+    }
+    if (queue->retire_timeline)
+    {
+        const VkSemaphoreWaitInfoKHR wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
+                NULL, 0, 1, &queue->retire_timeline, &queue->retire_next_seq};
+
+        if (queue->retire_next_seq && d3d12_device_removed_reason(device) == S_OK)
+            VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait, UINT64_MAX));
+        VK_CALL(vkDestroySemaphore(device->vk_device, queue->retire_timeline, NULL));
+        queue->retire_timeline = VK_NULL_HANDLE;
     }
 
     for (i = 0; i < queue->semaphore_count; ++i)
@@ -823,6 +843,9 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
     VkSemaphoreWaitInfoKHR wait_info;
     VkResult vr;
 
+    if (d3d12_device_removed_reason(device) != S_OK)
+        return;
+
     wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR;
     wait_info.pNext = NULL;
     wait_info.flags = 0;
@@ -862,6 +885,12 @@ static void vkd3d_wait_for_gpu_fence(struct vkd3d_fence_worker *worker,
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     HRESULT hr;
     int vr;
+
+    if (d3d12_device_removed_reason(device) != S_OK)
+    {
+        VK_CALL(vkDestroyFence(device->vk_device, waiting_fence->u.vk_fence, NULL));
+        return;
+    }
 
     vr = VK_CALL(vkWaitForFences(device->vk_device, 1, &waiting_fence->u.vk_fence, VK_FALSE, ~(uint64_t)0));
     if (vr == VK_TIMEOUT)
@@ -2053,18 +2082,22 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
 {
     struct d3d12_device *device = allocator->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    size_t index = allocator->recorded_command_buffer_count;
     VkCommandBuffer buffer;
+    size_t index;
     HRESULT hr;
 
     TRACE("allocator %p, list %p.\n", allocator, list);
 
+    vkd3d_mutex_lock(&allocator->mutex);
+
     if (allocator->current_command_list)
     {
+        vkd3d_mutex_unlock(&allocator->mutex);
         WARN("Command allocator is already in use.\n");
         return E_INVALIDARG;
     }
 
+    index = allocator->recorded_command_buffer_count;
     if (index == allocator->command_buffer_count)
     {
         VkCommandBufferAllocateInfo command_buffer_info;
@@ -2072,7 +2105,10 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
 
         if (!vkd3d_array_reserve((void **)&allocator->command_buffers, &allocator->command_buffers_size,
                 index + 1, sizeof(*allocator->command_buffers)))
+        {
+            vkd3d_mutex_unlock(&allocator->mutex);
             return E_OUTOFMEMORY;
+        }
 
         command_buffer_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         command_buffer_info.pNext = NULL;
@@ -2083,6 +2119,7 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
         if ((vr = VK_CALL(vkAllocateCommandBuffers(device->vk_device, &command_buffer_info,
                 &allocator->command_buffers[index]))) < 0)
         {
+            vkd3d_mutex_unlock(&allocator->mutex);
             WARN("Failed to allocate Vulkan command buffer, vr %d.\n", vr);
             return hresult_from_vk_result(vr);
         }
@@ -2095,13 +2132,23 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
         VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->vk_command_pool, 1, &buffer));
         --allocator->command_buffer_count;
         allocator->command_buffers[index] = allocator->command_buffers[allocator->command_buffer_count];
+        vkd3d_mutex_unlock(&allocator->mutex);
         return hr;
     }
 
     ++allocator->recorded_command_buffer_count;
     list->vk_queue_flags = allocator->vk_queue_flags;
     allocator->current_command_list = list;
+    list->allocator = allocator;
+    if (list->allocator_state != allocator->state)
+    {
+        d3d12_command_allocator_state_release(list->allocator_state);
+        list->allocator_state = allocator->state;
+        vkd3d_atomic_increment_u32(&list->allocator_state->refcount);
+    }
+    list->allocator_generation = __atomic_load_n(&allocator->state->generation, __ATOMIC_ACQUIRE);
 
+    vkd3d_mutex_unlock(&allocator->mutex);
     return S_OK;
 }
 
@@ -2351,10 +2398,7 @@ static void d3d12_command_list_allocator_destroyed(struct d3d12_command_list *li
 
 static void vkd3d_buffer_destroy(struct vkd3d_buffer *buffer, struct d3d12_device *device)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-
-    VK_CALL(vkFreeMemory(device->vk_device, buffer->vk_memory, NULL));
-    VK_CALL(vkDestroyBuffer(device->vk_device, buffer->vk_buffer, NULL));
+    d3d12_device_retire_gpu_backing(device, VK_NULL_HANDLE, buffer->vk_buffer, buffer->vk_memory, false);
 }
 
 static void d3d12_command_allocator_reset_descriptor_pool_array(struct d3d12_command_allocator *allocator,
@@ -2530,8 +2574,10 @@ static ULONG STDMETHODCALLTYPE d3d12_command_allocator_Release(ID3D12CommandAllo
 
         vkd3d_private_store_destroy(&allocator->private_store);
 
+        vkd3d_mutex_lock(&allocator->mutex);
         if (allocator->current_command_list)
             d3d12_command_list_allocator_destroyed(allocator->current_command_list);
+        vkd3d_mutex_unlock(&allocator->mutex);
 
         vkd3d_atomic_increment_u64(&allocator->state->generation);
         d3d12_command_allocator_state_release(allocator->state);
@@ -2555,6 +2601,7 @@ static ULONG STDMETHODCALLTYPE d3d12_command_allocator_Release(ID3D12CommandAllo
         /* All command buffers are implicitly freed when a pool is destroyed. */
         vkd3d_free(allocator->command_buffers);
         VK_CALL(vkDestroyCommandPool(device->vk_device, allocator->vk_command_pool, NULL));
+        vkd3d_mutex_destroy(&allocator->mutex);
 
         vkd3d_free(allocator);
 
@@ -2624,10 +2671,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllo
 
     TRACE("iface %p.\n", iface);
 
+    vkd3d_mutex_lock(&allocator->mutex);
+
     if ((list = allocator->current_command_list))
     {
         if (list->is_recording)
         {
+            vkd3d_mutex_unlock(&allocator->mutex);
             WARN("A command list using this allocator is in the recording state.\n");
             return E_FAIL;
         }
@@ -2641,6 +2691,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllo
     /* The intent here is to recycle memory, so do not use RELEASE_RESOURCES_BIT here. */
     if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, allocator->vk_command_pool, 0))))
     {
+        vkd3d_mutex_unlock(&allocator->mutex);
         WARN("Resetting command pool failed, vr %d.\n", vr);
         return hresult_from_vk_result(vr);
     }
@@ -2656,6 +2707,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllo
     }
     d3d12_command_allocator_free_resources(allocator, true);
 
+    vkd3d_mutex_unlock(&allocator->mutex);
     return S_OK;
 }
 
@@ -2729,6 +2781,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
 
     allocator->type = type;
     allocator->vk_queue_flags = queue->vk_queue_flags;
+    vkd3d_mutex_init(&allocator->mutex);
 
     command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     command_pool_info.pNext = NULL;
@@ -2742,6 +2795,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
             &allocator->vk_command_pool))) < 0)
     {
         WARN("Failed to create Vulkan command pool, vr %d.\n", vr);
+        vkd3d_mutex_destroy(&allocator->mutex);
         d3d12_command_allocator_state_release(allocator->state);
         vkd3d_private_store_destroy(&allocator->private_store);
         return hresult_from_vk_result(vr);
@@ -3411,7 +3465,14 @@ static ULONG STDMETHODCALLTYPE d3d12_command_list_Release(ID3D12GraphicsCommandL
 
         /* When command pool is destroyed, all command buffers are implicitly freed. */
         if (list->allocator)
-            d3d12_command_allocator_remove_command_list(list->allocator, list);
+        {
+            struct d3d12_command_allocator *allocator = list->allocator;
+
+            vkd3d_mutex_lock(&allocator->mutex);
+            d3d12_command_allocator_remove_command_list(allocator, list);
+            list->allocator = NULL;
+            vkd3d_mutex_unlock(&allocator->mutex);
+        }
         d3d12_command_allocator_state_release(list->allocator_state);
 
         vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE]);
@@ -3510,22 +3571,31 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(ID3D12GraphicsCommandL
 
     if (list->device->queue_checkpoints)
         VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)(list->checkpoint_id | 1)));
-    if ((vr = VK_CALL(vkEndCommandBuffer(list->vk_command_buffer))) < 0)
     {
-        WARN("Failed to end command buffer, vr %d.\n", vr);
-        return hresult_from_vk_result(vr);
+        struct d3d12_command_allocator *allocator = list->allocator;
+
+        if (allocator)
+            vkd3d_mutex_lock(&allocator->mutex);
+        if ((vr = VK_CALL(vkEndCommandBuffer(list->vk_command_buffer))) < 0)
+        {
+            if (allocator)
+                vkd3d_mutex_unlock(&allocator->mutex);
+            WARN("Failed to end command buffer, vr %d.\n", vr);
+            return hresult_from_vk_result(vr);
+        }
+
+        if (list->mesh_batch.set)
+            d3d12_command_list_publish_mesh_batch(list);
+
+        if (allocator)
+        {
+            d3d12_command_allocator_remove_command_list(allocator, list);
+            list->allocator = NULL;
+        }
+        list->is_recording = false;
+        if (allocator)
+            vkd3d_mutex_unlock(&allocator->mutex);
     }
-
-    if (list->mesh_batch.set)
-        d3d12_command_list_publish_mesh_batch(list);
-
-    if (list->allocator)
-    {
-        d3d12_command_allocator_remove_command_list(list->allocator, list);
-        list->allocator = NULL;
-    }
-
-    list->is_recording = false;
     list->has_depth_bounds = false;
 
     if (!list->is_valid)
@@ -4438,6 +4508,10 @@ static void d3d12_command_list_bind_descriptor_heap(struct d3d12_command_list *l
         VK_CALL(vkCmdBindDescriptorSets(list->vk_command_buffer, bindings->vk_bind_point, rs->vk_pipeline_layout,
                 rs->vk_set_count + set, 1, &vk_descriptor_set, 0, NULL));
     }
+
+    if (heap->sampled_set && rs->sampled_set_index)
+        VK_CALL(vkCmdBindDescriptorSets(list->vk_command_buffer, bindings->vk_bind_point, rs->vk_pipeline_layout,
+                rs->sampled_set_index, 1, &heap->sampled_set, 0, NULL));
 
     if (!list->device->vk_info.EXT_descriptor_indexing)
         vkd3d_mutex_unlock(&heap->vk_sets_mutex);
@@ -10865,17 +10939,7 @@ HRESULT d3d12_command_list_reset(struct d3d12_command_list *list, ID3D12CommandA
     }
 
     if (SUCCEEDED(hr = d3d12_command_allocator_allocate_command_buffer(allocator, list)))
-    {
-        list->allocator = allocator;
-        if (list->allocator_state != allocator->state)
-        {
-            d3d12_command_allocator_state_release(list->allocator_state);
-            list->allocator_state = allocator->state;
-            vkd3d_atomic_increment_u32(&list->allocator_state->refcount);
-        }
-        list->allocator_generation = __atomic_load_n(&allocator->state->generation, __ATOMIC_ACQUIRE);
         d3d12_command_list_reset_state(list, initial_pipeline_state);
-    }
 
     return hr;
 }
@@ -11010,6 +11074,8 @@ static void d3d12_command_queue_destroy_op(struct vkd3d_cs_op_data *op)
             break;
 
         case VKD3D_CS_OP_EXECUTE:
+            if (op->u.execute.target_vq)
+                __atomic_add_fetch(&op->u.execute.target_vq->retire_submitted_execs, 1, __ATOMIC_RELEASE);
             vkd3d_free(op->u.execute.buffers);
             break;
 
@@ -11050,6 +11116,16 @@ static ULONG STDMETHODCALLTYPE d3d12_command_queue_Release(ID3D12CommandQueue *i
         vkd3d_mutex_destroy(&command_queue->op_mutex);
         d3d12_command_queue_op_array_destroy(&command_queue->op_queue);
         d3d12_command_queue_op_array_destroy(&command_queue->aux_op_queue);
+        if (d3d12_device_has_pending_retirements(device) && command_queue->vkd3d_queue)
+        {
+            const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+            VkQueue vk_queue = vkd3d_queue_acquire(command_queue->vkd3d_queue);
+
+            if (d3d12_device_removed_reason(device) == S_OK)
+                VK_CALL(vkQueueWaitIdle(vk_queue));
+            vkd3d_queue_release(command_queue->vkd3d_queue);
+            d3d12_device_drain_retired_views(device, false);
+        }
 
         vkd3d_private_store_destroy(&command_queue->private_store);
 
@@ -11328,9 +11404,10 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
     struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
     VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     VkSubmitInfo submit_desc = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    VkSemaphore semaphores[VKD3D_MAX_EXECUTE_SIGNALS];
-    uint64_t values[VKD3D_MAX_EXECUTE_SIGNALS];
-    unsigned int i, count;
+    VkSemaphore semaphores[VKD3D_MAX_EXECUTE_SIGNALS + 1];
+    uint64_t values[VKD3D_MAX_EXECUTE_SIGNALS + 1];
+    unsigned int i, count, vk_signal_count;
+    uint64_t retire_seq = 0;
     bool sparse_wait;
     VkQueue vk_queue;
     VkResult vr;
@@ -11363,6 +11440,15 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
             break; /* Submit the commands and let the standalone path retry the remaining signals. */
         semaphores[count] = signal->fence->timeline_semaphore;
     }
+    vk_signal_count = count;
+    if (execute->buffer_count && vkd3d_queue->retire_timeline && vkd3d_queue->retire_next_seq < UINT64_MAX - 1)
+    {
+        retire_seq = vkd3d_queue->retire_next_seq + 1;
+        __atomic_store_n(&vkd3d_queue->retire_inflight_seq, retire_seq, __ATOMIC_RELEASE);
+        semaphores[vk_signal_count] = vkd3d_queue->retire_timeline;
+        values[vk_signal_count] = retire_seq;
+        ++vk_signal_count;
+    }
     submit_desc.commandBufferCount = execute->buffer_count;
     submit_desc.pCommandBuffers = execute->buffers;
     if (wait_count)
@@ -11374,12 +11460,12 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         submit_desc.pWaitSemaphores = wait_semaphores;
         submit_desc.pWaitDstStageMask = wait_stages;
     }
-    if (count)
+    if (vk_signal_count)
     {
-        timeline.signalSemaphoreValueCount = count;
+        timeline.signalSemaphoreValueCount = vk_signal_count;
         timeline.pSignalSemaphoreValues = values;
         submit_desc.pNext = &timeline;
-        submit_desc.signalSemaphoreCount = count;
+        submit_desc.signalSemaphoreCount = vk_signal_count;
         submit_desc.pSignalSemaphores = semaphores;
     }
     vkd3d_queue_record_checkpoints(vkd3d_queue, execute);
@@ -11394,6 +11480,8 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE));
     if (vr < 0)
     {
+        if (retire_seq)
+            __atomic_store_n(&vkd3d_queue->retire_inflight_seq, vkd3d_queue->retire_next_seq, __ATOMIC_RELEASE);
         for (i = 0; i < count; ++i)
             d3d12_fence_discard_timeline_signal(signals[i].u.signal.fence, values[i]);
         if (sparse_wait) vkd3d_queue->sparse_failed = true;
@@ -11406,6 +11494,8 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         return execute->signal_count;
     }
 
+    if (retire_seq)
+        vkd3d_queue->retire_next_seq = retire_seq;
     if (!sparse_wait && vkd3d_queue->sparse_execute_signaled)
         vkd3d_queue->sparse_execute_signaled = false;
     vkd3d_queue_release(vkd3d_queue);
@@ -11444,6 +11534,7 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
     struct d3d12_descriptor_heap *flushed_heaps[8];
     unsigned int flushed_heap_count = 0, j;
     unsigned int upload_prefix = 0, extra_uploads = 0;
+    struct vkd3d_queue *target_vq = queue->vkd3d_queue;
     struct d3d12_command_list *cmd_list;
     VkCommandBuffer *buffers;
     bool start, flushed = false;
@@ -11457,12 +11548,17 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
         return E_OUTOFMEMORY;
     }
 
+    if (target_vq)
+        __atomic_add_fetch(&target_vq->retire_enqueued_execs, 1, __ATOMIC_ACQ_REL);
+
     for (i = 0; i < command_list_count; ++i)
     {
         cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
 
         if (cmd_list->is_recording)
         {
+            if (target_vq)
+                __atomic_add_fetch(&target_vq->retire_submitted_execs, 1, __ATOMIC_RELEASE);
             d3d12_device_mark_as_removed(queue->device, DXGI_ERROR_INVALID_CALL,
                     "Command list %p is in recording state.", command_lists[i]);
             vkd3d_free(buffers);
@@ -11471,6 +11567,8 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
         if (cmd_list->allocator_state && cmd_list->allocator_generation
                 != __atomic_load_n(&cmd_list->allocator_state->generation, __ATOMIC_ACQUIRE))
         {
+            if (target_vq)
+                __atomic_add_fetch(&target_vq->retire_submitted_execs, 1, __ATOMIC_RELEASE);
             d3d12_device_mark_as_removed(queue->device, DXGI_ERROR_INVALID_CALL,
                     "Command list %p was invalidated by its allocator.", command_lists[i]);
             vkd3d_free(buffers);
@@ -11509,6 +11607,8 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
                     (uintptr_t)command_lists[i], cmd_list->checkpoint_operations};
         }
     }
+    if (!flushed_heap_count && d3d12_device_has_pending_retirements(queue->device))
+        d3d12_device_drain_retired_views(queue->device, false);
 
     for (i = 0; i < wait_count; ++i)
     {
@@ -11517,7 +11617,7 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
     }
     ops[wait_count].opcode = VKD3D_CS_OP_EXECUTE;
     ops[wait_count].u.execute = (struct vkd3d_cs_execute){buffers, command_list_count, signal_count,
-            upload_prefix, extra_uploads};
+            upload_prefix, extra_uploads, target_vq};
     for (i = 0; i < signal_count; ++i)
     {
         ops[wait_count + 1 + i].opcode = VKD3D_CS_OP_SIGNAL;
@@ -11529,6 +11629,8 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
     if (!d3d12_command_queue_op_array_append(&queue->op_queue, total_ops, ops))
     {
         vkd3d_mutex_unlock(&queue->op_mutex);
+        if (target_vq)
+            __atomic_add_fetch(&target_vq->retire_submitted_execs, 1, __ATOMIC_RELEASE);
         vkd3d_free(buffers);
         ERR("Failed to add op.\n");
         return E_OUTOFMEMORY;

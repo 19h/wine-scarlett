@@ -1955,6 +1955,17 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     else if (mesh_batch == VKD3D_MESH_BATCH_ADDRESS
             && FAILED(hr = d3d12_root_signature_init_mesh_address_batch(root_signature)))
         goto fail;
+    root_signature->sampled_set_index = 0;
+    if (device->sampled_layout && device->scarlett_descriptor_tables && !root_signature->internal_compute_only)
+    {
+        if (i >= ARRAY_SIZE(vk_layouts) || i >= vk_info->device_limits.maxBoundDescriptorSets)
+        {
+            hr = E_NOTIMPL;
+            goto fail;
+        }
+        root_signature->sampled_set_index = i;
+        vk_layouts[i++] = device->sampled_layout;
+    }
     root_signature->quad_mask_offset = quad_offset;
     if (quad_offset)
     {
@@ -2850,10 +2861,74 @@ static const VkSpecializationMapEntry scarlett_table_base_entry =
 static const VkSpecializationInfo scarlett_table_base_specialization =
         {1, &scarlett_table_base_entry, sizeof(scarlett_host_table_base), &scarlett_host_table_base};
 
+/* Relocate all TIC-backed image and texel-buffer descriptor arrays emitted by
+ * the XS translator (sampled/storage images and uniform/storage texel buffers)
+ * to root->sampled_set_index without mutating cached SPIR-V words, root
+ * descriptors, CBV/SSBO buffer sets, static samplers or mesh batch sets. */
+static HRESULT remap_sampled_heap(const struct d3d12_root_signature *root, const uint32_t *words,
+        size_t count, uint32_t **copy)
+{
+    uint32_t bound, op, n;
+    uint8_t *sampled;
+    size_t i, end;
+
+    if (!root || !root->sampled_set_index || count < 5 || (words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR
+            && words[2] != WINE_D3D12_SCARLETT_HOST_ONLY_SPIRV_GENERATOR))
+        return S_OK;
+    bound = words[3];
+    if (!bound || bound > 0x3fffffu) return E_INVALIDARG;
+    if (!(sampled = vkd3d_calloc(bound, 1))) return E_OUTOFMEMORY;
+    for (i = 5; i < count; i += n)
+    {
+        const uint32_t *p = words + i;
+
+        n = *p >> 16;
+        op = *p & 0xffff;
+        if (!n || n > count - i)
+        {
+            vkd3d_free(sampled);
+            return E_INVALIDARG;
+        }
+        if (op == SpvOpFunction) break;
+        if (op == SpvOpTypeImage && n >= 9 && p[1] < bound && (p[7] == 1 || p[7] == 2))
+            sampled[p[1]] = 1;
+        else if ((op == SpvOpTypeRuntimeArray || op == SpvOpTypeArray)
+                && n >= 3 && p[1] < bound && p[2] < bound && sampled[p[2]] == 1)
+            sampled[p[1]] = 2;
+        else if (op == SpvOpTypePointer && n == 4 && p[1] < bound && p[3] < bound
+                && p[2] == SpvStorageClassUniformConstant && sampled[p[3]] == 2)
+            sampled[p[1]] = 3;
+        else if (op == SpvOpVariable && n >= 4 && p[1] < bound && p[2] < bound && sampled[p[1]] == 3)
+            sampled[p[2]] = 4;
+    }
+    end = i;
+    for (i = 5; i < end; i += words[i] >> 16)
+    {
+        const uint32_t *p = words + i;
+
+        if (*p != ((4u << 16) | SpvOpDecorate) || p[2] != SpvDecorationDescriptorSet
+                || p[3] != root->vk_set_count + VKD3D_SET_INDEX_MUTABLE
+                || p[1] >= bound || sampled[p[1]] != 4)
+            continue;
+        if (!*copy)
+        {
+            if (!(*copy = vkd3d_malloc(count * sizeof(*words))))
+            {
+                vkd3d_free(sampled);
+                return E_OUTOFMEMORY;
+            }
+            memcpy(*copy, words, count * sizeof(*words));
+        }
+        (*copy)[i + 3] = root->sampled_set_index;
+    }
+    vkd3d_free(sampled);
+    return S_OK;
+}
+
 static HRESULT create_shader_stage(struct d3d12_device *device,
         struct VkPipelineShaderStageCreateInfo *stage_desc, enum VkShaderStageFlagBits stage,
         const D3D12_SHADER_BYTECODE *code, const struct vkd3d_shader_interface_info *shader_interface,
-        const struct compile_option_overrides *overrides)
+        const struct compile_option_overrides *overrides, const struct d3d12_root_signature *root)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_shader_compile_info compile_info;
@@ -2890,11 +2965,17 @@ static HRESULT create_shader_stage(struct d3d12_device *device,
 
     if (is_spirv_bytecode(code))
     {
+        uint32_t *copy = NULL;
+        HRESULT hr;
+
         TRACE("Passing through raw SPIR-V shader (%zu bytes) for stage %#x.\n",
                 code->BytecodeLength, stage);
         shader_desc.codeSize = code->BytecodeLength;
-        shader_desc.pCode = code->pShaderBytecode;
+        if (FAILED(hr = remap_sampled_heap(root, code->pShaderBytecode, code->BytecodeLength / sizeof(uint32_t), &copy)))
+            return hr;
+        shader_desc.pCode = copy ? copy : code->pShaderBytecode;
         vr = VK_CALL(vkCreateShaderModule(device->vk_device, &shader_desc, NULL, &stage_desc->module));
+        vkd3d_free(copy);
         if (vr < 0)
         {
             WARN("Failed to create Vulkan shader module from raw SPIR-V, vr %d.\n", vr);
@@ -3001,7 +3082,8 @@ static int vkd3d_scan_dxbc(const struct d3d12_device *device, const D3D12_SHADER
 static HRESULT vkd3d_create_compute_pipeline(struct d3d12_device *device,
         const D3D12_SHADER_BYTECODE *code, const struct vkd3d_shader_interface_info *shader_interface,
         VkPipelineLayout vk_pipeline_layout, VkPipeline *vk_pipeline,
-        const struct compile_option_overrides *overrides, bool scarlett_descriptor_tables)
+        const struct compile_option_overrides *overrides, bool scarlett_descriptor_tables,
+        const struct d3d12_root_signature *root)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup_size;
@@ -3021,7 +3103,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_device *device,
     pipeline_info.pNext = NULL;
     pipeline_info.flags = 0;
     if (FAILED(hr = create_shader_stage(device, &pipeline_info.stage,
-            VK_SHADER_STAGE_COMPUTE_BIT, code, shader_interface, overrides)))
+            VK_SHADER_STAGE_COMPUTE_BIT, code, shader_interface, overrides, root)))
         return hr;
     if (scarlett_descriptor_tables)
         pipeline_info.stage.pSpecializationInfo = &scarlett_table_base_specialization;
@@ -3348,7 +3430,8 @@ static HRESULT d3d12_pipeline_state_init_compute(struct d3d12_pipeline_state *st
             ? state->uav_counters.vk_pipeline_layout : root_signature->vk_pipeline_layout;
     state->scarlett_descriptor_tables = device->scarlett_descriptor_tables && uses_scarlett_descriptor_tables(&desc->cs);
     if (FAILED(hr = vkd3d_create_compute_pipeline(device, &desc->cs, &shader_interface,
-            vk_pipeline_layout, &state->u.compute.vk_pipeline, &overrides, state->scarlett_descriptor_tables)))
+            vk_pipeline_layout, &state->u.compute.vk_pipeline, &overrides,
+            state->scarlett_descriptor_tables, root_signature)))
     {
         WARN("Failed to create Vulkan compute pipeline, hr %s.\n", debugstr_hresult(hr));
         d3d12_pipeline_uav_counter_state_cleanup(&state->uav_counters, device);
@@ -4225,7 +4308,7 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
             vkd3d_prepend_struct(&shader_interface, &signature_info);
 
         if (FAILED(hr = create_shader_stage(device, &graphics->stages[graphics->stage_count],
-                shader_stages[i].stage, b, &shader_interface, &overrides)))
+                shader_stages[i].stage, b, &shader_interface, &overrides, root_signature)))
             goto fail;
         if (state->scarlett_descriptor_tables)
             graphics->stages[graphics->stage_count].pSpecializationInfo = &scarlett_table_base_specialization;
@@ -5106,7 +5189,7 @@ HRESULT vkd3d_uav_clear_state_init(struct vkd3d_uav_clear_state *state, struct d
             binding.flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
 
         hr = vkd3d_create_compute_pipeline(device, &(D3D12_SHADER_BYTECODE){dxbc.code, dxbc.size},
-                &shader_interface, *pipelines[i].pipeline_layout, pipelines[i].pipeline, &overrides, false);
+                &shader_interface, *pipelines[i].pipeline_layout, pipelines[i].pipeline, &overrides, false, NULL);
         vkd3d_shader_free_shader_code(&dxbc);
         if (FAILED(hr))
         {

@@ -225,6 +225,8 @@ static void vkd3d_vk_descriptor_heap_layouts_cleanup(struct d3d12_device *device
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     enum vkd3d_vk_descriptor_set_index set;
 
+    VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, device->sampled_layout, NULL));
+    device->sampled_layout = VK_NULL_HANDLE;
     for (set = 0; set < ARRAY_SIZE(device->vk_descriptor_heap_layouts); ++set)
         VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, device->vk_descriptor_heap_layouts[set].vk_set_layout,
                 NULL));
@@ -251,8 +253,10 @@ static HRESULT vkd3d_vk_descriptor_heap_layouts_init(struct d3d12_device *device
     };
     const struct vkd3d_device_descriptor_limits *limits = &device->vk_info.descriptor_limits;
     enum vkd3d_vk_descriptor_set_index set;
+    const char *split_env;
     HRESULT hr;
 
+    device->sampled_layout = VK_NULL_HANDLE;
     for (set = 0; set < ARRAY_SIZE(device->vk_descriptor_heap_layouts); ++set)
         device->vk_descriptor_heap_layouts[set] = vk_descriptor_heap_layouts[set];
 
@@ -287,6 +291,43 @@ static HRESULT vkd3d_vk_descriptor_heap_layouts_init(struct d3d12_device *device
             vkd3d_vk_descriptor_heap_layouts_cleanup(device);
             return hr;
         }
+    }
+
+    split_env = getenv("VKD3D_SPLIT_IMAGES");
+    if (device->vk_info.EXT_mutable_descriptor_type && device->vk_info.EXT_robustness2
+            && (!split_env || strcmp(split_env, "0"))
+            && max(limits->max_srv_descriptor_count, limits->max_uav_descriptor_count) > 0
+            && device->vk_info.device_limits.maxBoundDescriptorSets >= 7)
+    {
+        static const VkDescriptorType view_types[] =
+        {
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        };
+        const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+        const uint32_t max_views = max(limits->max_srv_descriptor_count, limits->max_uav_descriptor_count);
+        const VkMutableDescriptorTypeListEXT list = {ARRAY_SIZE(view_types), view_types};
+        const VkMutableDescriptorTypeCreateInfoEXT mutable_info =
+                {VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 1, &list};
+        const VkDescriptorBindingFlagsEXT flags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT_EXT
+                | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT
+                | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT;
+        const VkDescriptorSetLayoutBindingFlagsCreateInfoEXT fi =
+                {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT, &mutable_info, 1, &flags};
+        const VkDescriptorSetLayoutBinding binding =
+                {0, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, max_views, VK_SHADER_STAGE_ALL, NULL};
+        const VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                &fi, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT, 1, &binding};
+        VkResult vr;
+
+        if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device, &info, NULL, &device->sampled_layout))) < 0)
+        {
+            vkd3d_vk_descriptor_heap_layouts_cleanup(device);
+            return hresult_from_vk_result(vr);
+        }
+        TRACE("Separate TIC view heap layout enabled (max %u).\n", max_views);
     }
 
     return S_OK;
@@ -1067,7 +1108,7 @@ HRESULT vkd3d_create_instance(const struct vkd3d_instance_create_info *create_in
         return E_INVALIDARG;
     }
 
-    if (!(object = vkd3d_malloc(sizeof(*object))))
+    if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
     if (FAILED(hr = vkd3d_instance_init(object, create_info)))
@@ -4782,6 +4823,7 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         vkd3d_image_allocation_cache_cleanup(device);
         vkd3d_vk_descriptor_heap_layouts_cleanup(device);
         vkd3d_uav_clear_state_cleanup(&device->uav_clear_state, device);
+        d3d12_device_retired_views_cleanup(device);
         /* kept views can name the null resources' buffers */
         vkd3d_buffer_view_cache_cleanup(device);
         vkd3d_destroy_null_resources(&device->null_resources, device);
@@ -7360,7 +7402,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateShaderCacheSession(ID3D12Dev
     }
     *session = NULL;
 
-    if (!(object = vkd3d_malloc(sizeof(*object))))
+    if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
     if (FAILED(hr = d3d12_cache_session_init(object, device, desc)))
@@ -7550,13 +7592,16 @@ static void *device_worker_main(void *arg)
             /* Move publication ahead of the synchronous flush at submission,
              * without blocking on vk_sets_mutex if the submit thread is already flushing. */
             heap = device->heaps[i];
-            if (heap->dirty_list_head == UINT_MAX)
+            if (heap->dirty_list_head == UINT_MAX
+                    && !__atomic_load_n(&heap->displaced_views_count, __ATOMIC_ACQUIRE))
                 continue;
             if (!vkd3d_mutex_trylock(&heap->vk_sets_mutex))
                 continue;
             d3d12_desc_flush_vk_heap_updates_locked(heap, device);
             vkd3d_mutex_unlock(&heap->vk_sets_mutex);
         }
+        if (d3d12_device_has_pending_retirements(device))
+            d3d12_device_drain_retired_views(device, false);
 
         vkd3d_mutex_unlock(&device->worker_mutex);
         vkd3d_mutex_lock(&device->worker_wake_mutex);
@@ -7675,6 +7720,16 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->clear_rp_cache = vkd3d_calloc(VKD3D_CLEAR_RP_CACHE_SIZE, sizeof(*device->clear_rp_cache));
     device->dev_fb_cache_live = 0;
 
+    vkd3d_mutex_init(&device->retired_views_mutex);
+    device->retired_view_batches = NULL;
+    device->retired_view_batch_count = 0;
+    device->retired_view_batches_size = 0;
+    device->retired_gpu_backings = NULL;
+    device->retired_gpu_backing_count = 0;
+    device->retired_gpu_backings_size = 0;
+    device->retired_views_spare = NULL;
+    device->retired_views_spare_size = 0;
+
     vkd3d_mutex_init(&device->buffer_view_cache_mutex);
     device->buffer_view_cache = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->buffer_view_cache));
     device->live_buffer_views = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->live_buffer_views));
@@ -7729,7 +7784,7 @@ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
     struct d3d12_device *object;
     HRESULT hr;
 
-    if (!(object = vkd3d_malloc(sizeof(*object))))
+    if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
     if (FAILED(hr = d3d12_device_init(object, instance, create_info)))

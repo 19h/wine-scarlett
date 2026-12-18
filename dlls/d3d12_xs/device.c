@@ -230,11 +230,44 @@ static HRESULT WINAPI xs_fence_QI(struct xs_fence *f, REFIID riid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI xs_fence_AddRef(struct xs_fence *f) { return (ULONG)InterlockedIncrement(&f->hdr.m_RefCount); }
+void xs_device_poison_fences_on_removal(struct xs_device *dev)
+{
+    struct xs_fence *f;
+    UINT32 count = 0;
+
+    if (!dev || InterlockedCompareExchange(&dev->fences_poisoned, 1, 0) != 0)
+        return;
+    AcquireSRWLockShared(&dev->fence_list_lock);
+    for (f = dev->fences_head; f; f = f->list_next)
+    {
+        if (f->gpu_va_mem)
+        {
+            __atomic_store_n(f->gpu_va_mem, ~(UINT64)0, __ATOMIC_RELEASE);
+            ++count;
+        }
+    }
+    ReleaseSRWLockShared(&dev->fence_list_lock);
+    WARN("Device %p removed: poisoned %u live xs_fence GPU-VA word(s) to UINT64_MAX.\n", dev, count);
+}
+
 static ULONG WINAPI xs_fence_Release(struct xs_fence *f)
 {
     ULONG r = (ULONG)InterlockedDecrement(&f->hdr.m_RefCount);
     if (!r)
     {
+        if (f->dev)
+        {
+            AcquireSRWLockExclusive(&f->dev->fence_list_lock);
+            if (f->in_device_list)
+            {
+                if (f->list_prev) f->list_prev->list_next = f->list_next;
+                else f->dev->fences_head = f->list_next;
+                if (f->list_next) f->list_next->list_prev = f->list_prev;
+                f->list_prev = f->list_next = NULL;
+                f->in_device_list = false;
+            }
+            ReleaseSRWLockExclusive(&f->dev->fence_list_lock);
+        }
         if (f->host_fence) ID3D12Fence_Release(f->host_fence);
         if (f->published_fence) ID3D12Fence_Release(f->published_fence);
         if (f->gpu_va_mem) VirtualFree(f->gpu_va_mem, 0, MEM_RELEASE);
@@ -253,12 +286,18 @@ static UINT64 WINAPI xs_fence_GetCompletedValue(struct xs_fence *f)
 {
     ID3D12Fence *fence = f->published_fence ? f->published_fence : f->host_fence;
     UINT64 v = fence ? ID3D12Fence_GetCompletedValue(fence) : f->shadow_val;
-    /* A removed device wakes every waiter. It did not write the guest label. */
+    /* On Scarlett (xgs12_10.dll), GetCompletedValue() reads *GetGpuAddressX().
+     * On device removal both MUST become UINT64_MAX so CPU mwaitx pollers exit. */
     if (v == ~(UINT64)0 && f->dev && f->dev->host_dev
             && FAILED(ID3D12Device2_GetDeviceRemovedReason(f->dev->host_dev)))
+    {
+        xs_device_poison_fences_on_removal(f->dev);
+        if (f->gpu_va_mem) __atomic_store_n(f->gpu_va_mem, ~(UINT64)0, __ATOMIC_RELEASE);
         return v;
+    }
     /* never move the GPU-address copy backwards: a queue signal may have published a value still in flight */
-    if (f->gpu_va_mem && *f->gpu_va_mem < v) *f->gpu_va_mem = v;
+    if (f->gpu_va_mem && __atomic_load_n(f->gpu_va_mem, __ATOMIC_RELAXED) < v)
+        __atomic_store_n(f->gpu_va_mem, v, __ATOMIC_RELEASE);
     return v;
 }
 static HRESULT WINAPI xs_fence_SetEventOnCompletion(struct xs_fence *f, UINT64 val, HANDLE ev)
@@ -274,8 +313,10 @@ static HRESULT WINAPI xs_fence_SetEventOnCompletion(struct xs_fence *f, UINT64 v
 }
 static HRESULT WINAPI xs_fence_Signal(struct xs_fence *f, UINT64 val)
 {
+    if (f->dev && ReadAcquire(&f->dev->fences_poisoned))
+        return DXGI_ERROR_DEVICE_REMOVED;
     f->shadow_val = val;
-    if (f->gpu_va_mem) *f->gpu_va_mem = val;
+    if (f->gpu_va_mem) __atomic_store_n(f->gpu_va_mem, val, __ATOMIC_RELEASE);
     if (f->published_fence) ID3D12Fence_Signal(f->published_fence, val);
     return f->host_fence ? ID3D12Fence_Signal(f->host_fence, val) : S_OK;
 }
@@ -316,6 +357,16 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
         xs_fence_Release(f);
         return hr;
     }
+    AcquireSRWLockExclusive(&dev->fence_list_lock);
+    f->list_prev = NULL;
+    f->list_next = dev->fences_head;
+    if (dev->fences_head) dev->fences_head->list_prev = f;
+    dev->fences_head = f;
+    f->in_device_list = true;
+    if (f->gpu_va_mem && (ReadAcquire(&dev->fences_poisoned)
+            || (dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(dev->host_dev)))))
+        __atomic_store_n(f->gpu_va_mem, ~(UINT64)0, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&dev->fence_list_lock);
     *out = f;
     return S_OK;
 }
@@ -524,15 +575,15 @@ static void xs_device_recycle_indirect_upload_page(struct xs_device *dev, struct
 
 /* Return all snapshots at the allocator boundary. Per-allocator high water
  * marks otherwise accumulate even when recording peaks never overlap. */
-static void xs_reset_indirect_upload_pages(struct xs_cmd_alloc *alloc)
+void xs_device_release_indirect_upload_list(struct xs_device *dev, struct xs_indirect_upload *uploads)
 {
     struct xs_indirect_upload *first = NULL, **tail = &first, **link, *page;
-    struct xs_device *dev = alloc->dev;
     UINT64 bytes = 0;
 
-    while ((page = alloc->indirect_uploads))
+    if (!dev) return;
+    while ((page = uploads))
     {
-        alloc->indirect_uploads = page->next;
+        uploads = page->next;
         if (page->size <= XS_INDIRECT_UPLOAD_POOL_PAGE)
         {
             xs_device_recycle_indirect_upload_page(dev, page);
@@ -563,23 +614,41 @@ static void xs_reset_indirect_upload_pages(struct xs_cmd_alloc *alloc)
     xs_free_indirect_upload_pages(dev, page);
 }
 
+static void xs_reset_indirect_upload_pages(struct xs_cmd_alloc *alloc)
+{
+    struct xs_indirect_upload *uploads = alloc->indirect_uploads;
+
+    alloc->indirect_uploads = NULL;
+    alloc->indirect_upload = NULL;
+    alloc->indirect_upload_offset = 0;
+    xs_device_release_indirect_upload_list(alloc->dev, uploads);
+}
+
 /* Closed lists and their replay keep using these pages until the allocator
  * is reset. Resetting a command list alone cannot reclaim its uploads. */
 void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT page_size, UINT64 *va,
         ID3D12Resource **resource, UINT *resource_offset)
 {
-    struct xs_indirect_upload *page = alloc->indirect_upload;
-    UINT32 offset = alloc->indirect_upload_offset;
+    struct xs_indirect_upload *page;
+    UINT32 offset;
+    void *ret;
 
-    if (!size || size > UINT_MAX - 255u) return NULL;
+    if (!alloc || !size || size > UINT_MAX - 255u) return NULL;
     size = (size + 255) & ~255u;
+
+    AcquireSRWLockExclusive(&alloc->alloc_lock);
+    page = alloc->indirect_upload;
+    offset = alloc->indirect_upload_offset;
     if (!page || offset > page->size || size > page->size - offset)
     {
         struct xs_indirect_upload **next = page ? &page->next : &alloc->indirect_uploads;
         UINT alloc_size = max(XS_INDIRECT_UPLOAD_SIZE, max(size, page_size));
 
         if (!(page = xs_device_alloc_indirect_upload_page(alloc->dev, alloc_size)))
+        {
+            ReleaseSRWLockExclusive(&alloc->alloc_lock);
             return NULL;
+        }
         *next = page;
         offset = 0;
         alloc->indirect_upload = page;
@@ -589,19 +658,30 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
     *va = page->va + offset;
     if (resource) *resource = page->resource;
     if (resource_offset) *resource_offset = offset;
-    return page->data + offset;
+    ret = page->data + offset;
+    ReleaseSRWLockExclusive(&alloc->alloc_lock);
+    return ret;
 }
 
 /* Sizes include the allocator's alignment. A recorded address stays
  * fixed, so only the current tail can grow. */
 bool xs_cmd_grow_indirect_upload(struct xs_cmd_alloc *alloc, const void *data, UINT size, UINT grown_size)
 {
-    const struct xs_indirect_upload *page = alloc->indirect_upload;
-    UINT offset = alloc->indirect_upload_offset;
+    const struct xs_indirect_upload *page;
+    UINT offset;
 
+    if (!alloc) return false;
+    AcquireSRWLockExclusive(&alloc->alloc_lock);
+    page = alloc->indirect_upload;
+    offset = alloc->indirect_upload_offset;
     if (!page || offset < size || page->data + (offset - size) != data
-            || grown_size - size > page->size - offset) return false;
+            || grown_size - size > page->size - offset)
+    {
+        ReleaseSRWLockExclusive(&alloc->alloc_lock);
+        return false;
+    }
     alloc->indirect_upload_offset += grown_size - size;
+    ReleaseSRWLockExclusive(&alloc->alloc_lock);
     return true;
 }
 
@@ -617,8 +697,16 @@ bool xs_cmd_alloc_keep_indirect_source(struct xs_cmd_alloc *alloc, struct xs_res
 {
     UINT32 i;
 
+    if (!alloc) return false;
+    AcquireSRWLockExclusive(&alloc->alloc_lock);
     for (i = 0; i < alloc->indirect_source_count; ++i)
-        if (alloc->indirect_sources[i] == source) return true;
+    {
+        if (alloc->indirect_sources[i] == source)
+        {
+            ReleaseSRWLockExclusive(&alloc->alloc_lock);
+            return true;
+        }
+    }
     if (i == alloc->indirect_source_capacity)
     {
         UINT32 capacity = max(8u, i * 2u);
@@ -626,12 +714,17 @@ bool xs_cmd_alloc_keep_indirect_source(struct xs_cmd_alloc *alloc, struct xs_res
                 ? HeapReAlloc(GetProcessHeap(), 0, alloc->indirect_sources, capacity * sizeof(*alloc->indirect_sources))
                 : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*alloc->indirect_sources));
 
-        if (!sources) return false;
+        if (!sources)
+        {
+            ReleaseSRWLockExclusive(&alloc->alloc_lock);
+            return false;
+        }
         alloc->indirect_sources = sources;
         alloc->indirect_source_capacity = capacity;
     }
     IUnknown_AddRef((IUnknown *)source);
     alloc->indirect_sources[alloc->indirect_source_count++] = source;
+    ReleaseSRWLockExclusive(&alloc->alloc_lock);
     return true;
 }
 
@@ -658,6 +751,7 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
     ULONG r = (ULONG)InterlockedDecrement(&a->hdr.m_RefCount);
     if (!r)
     {
+        xs_cmd_alloc_release_host(a);
         xs_mirror_pages_reset(a);
         while (a->indirect_uploads)
         {
@@ -666,7 +760,6 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
             a->indirect_uploads = page->next;
             xs_device_recycle_indirect_upload_page(a->dev, page);
         }
-        if (a->host_alloc) ID3D12CommandAllocator_Release(a->host_alloc);
         xs_cmd_alloc_release_indirect_sources(a);
         if (a->indirect_sources) HeapFree(GetProcessHeap(), 0, a->indirect_sources);
         if (a->ia_snapshot.data) HeapFree(GetProcessHeap(), 0, a->ia_snapshot.data);
@@ -680,21 +773,21 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
 static HRESULT WINAPI xs_ca_GetPrivateData(struct xs_cmd_alloc *a, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&a->priv, g, sz, d); }
 static HRESULT WINAPI xs_ca_SetPrivateData(struct xs_cmd_alloc *a, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&a->priv, g, sz, d); }
 static HRESULT WINAPI xs_ca_SetPrivateDataInterface(struct xs_cmd_alloc *a, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&a->priv, g, d); }
-static HRESULT WINAPI xs_ca_SetName(struct xs_cmd_alloc *a, LPCWSTR n) { if (a->host_alloc && n) ID3D12CommandAllocator_SetName(a->host_alloc, n); return S_OK; }
+static HRESULT WINAPI xs_ca_SetName(struct xs_cmd_alloc *a, LPCWSTR n) { xs_cmd_alloc_set_host_name(a, n); return S_OK; }
 static void WINAPI xs_ca_GetDevice(struct xs_cmd_alloc *a, REFIID riid, void **out) { if (out) { xs_device_addref(a->dev); *out = a->dev; } }
 static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
 {
-    HRESULT hr = a->host_alloc ? ID3D12CommandAllocator_Reset(a->host_alloc) : S_OK;
+    HRESULT hr = xs_cmd_alloc_reset_host(a);
 
-    a->scratch_used = 0;
     if (SUCCEEDED(hr))
     {
         xs_mirror_pages_reset(a);
+        AcquireSRWLockExclusive(&a->alloc_lock);
+        a->scratch_used = 0;
         xs_reset_indirect_upload_pages(a);
-        a->indirect_upload = a->indirect_uploads;
-        a->indirect_upload_offset = 0;
         a->ia_snapshot.size = 0;
         xs_cmd_alloc_release_indirect_sources(a);
+        ReleaseSRWLockExclusive(&a->alloc_lock);
     }
     return hr;
 }
@@ -725,8 +818,9 @@ HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type,
     a->dev = dev;
     xs_device_addref(dev);
     a->type = type;
-    hr = ID3D12Device2_CreateCommandAllocator(dev->host_dev, host_type,
-            &IID_ID3D12CommandAllocator, (void **)&a->host_alloc);
+    a->host_type = host_type;
+    InitializeSRWLock(&a->alloc_lock);
+    hr = xs_device_acquire_initial_host_alloc(dev, host_type, a);
     if (FAILED(hr))
     {
         xs_ca_Release(a);
@@ -4551,6 +4645,7 @@ void xs_device_release(struct xs_device *dev)
             dev->pending_zero_count = 0;
             dev->pending_zero_cap = 0;
         }
+        xs_device_destroy_host_list_pool(dev);
         if (dev->transient_buf)
         {
             if (dev->transient_ptr) ID3D12Resource_Unmap(dev->transient_buf, 0, NULL);
@@ -4568,8 +4663,9 @@ void xs_device_release(struct xs_device *dev)
             xs_unlink_upload_slab(slab);
             xs_destroy_upload_slab(slab);
         }
-        xs_device_destroy_host_list_pool(dev);
         xs_linear_pool_release(dev->linear_pool);
+        if (dev->removal_fence) ID3D12Fence_Release(dev->removal_fence);
+        if (dev->removal_event) CloseHandle(dev->removal_event);
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
         if (dev->host_dev0) ID3D12Device_Release(dev->host_dev0);
         if (dev->va_nodes) HeapFree(GetProcessHeap(), 0, dev->va_nodes);
@@ -5080,7 +5176,9 @@ static HRESULT WINAPI xs_dev_CreateFence(struct xs_device *dev, UINT64 val, D3D1
 }
 static HRESULT WINAPI xs_dev_GetDeviceRemovedReason(struct xs_device *dev)
 {
-    return dev->host_dev ? ID3D12Device2_GetDeviceRemovedReason(dev->host_dev) : S_OK;
+    HRESULT hr = dev->host_dev ? ID3D12Device2_GetDeviceRemovedReason(dev->host_dev) : S_OK;
+    if (FAILED(hr)) xs_device_poison_fences_on_removal(dev);
+    return hr;
 }
 static void WINAPI xs_dev_GetCopyableFootprints(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
         UINT first, UINT num, UINT64 base_off, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
@@ -5764,6 +5862,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeSRWLock(&dev->desc_global_lock);
     InitializeSRWLock(&dev->raw_va_lock);
     InitializeSRWLock(&dev->raw_mirror_lock);
+    InitializeSRWLock(&dev->fence_list_lock);
     {
         UINT si;
         const char *stripe_env = XS_GETENV("XS_DESC_STRIPE_LOCK");
@@ -5801,6 +5900,13 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
+    if (SUCCEEDED(ID3D12Device2_CreateFence(host_dev, 0, D3D12_FENCE_FLAG_NONE,
+            &IID_ID3D12Fence, (void **)&dev->removal_fence)))
+    {
+        dev->removal_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (dev->removal_event)
+            ID3D12Fence_SetEventOnCompletion(dev->removal_fence, 1, dev->removal_event);
+    }
     if (dev->dlssg)
         xs_dlssg_post_device_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,

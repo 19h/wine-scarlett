@@ -2712,8 +2712,9 @@ static void xs_apply_dwrite(struct xs_device *dev, const struct xs_dwrite *d)
     {
         if (d->fence)
         {
-            if (d->fence->gpu_va_mem && *d->fence->gpu_va_mem < val)
-                *d->fence->gpu_va_mem = val;
+            if (d->fence->gpu_va_mem && !ReadAcquire(&dev->fences_poisoned)
+                    && __atomic_load_n(d->fence->gpu_va_mem, __ATOMIC_RELAXED) < val)
+                __atomic_store_n(d->fence->gpu_va_mem, val, __ATOMIC_RELEASE);
             if (d->fence->published_fence)
                 ID3D12Fence_Signal(d->fence->published_fence, val);
             IUnknown_Release((IUnknown *)d->fence);
@@ -2780,7 +2781,16 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
 
             LeaveCriticalSection(&dw->lock);
             if (stopping) break;
-            WaitForSingleObject(dw->work_event, INFINITE);
+            if (dw->dev->removal_event && !ReadAcquire(&dw->dev->fences_poisoned))
+            {
+                HANDLE hs[2] = {dw->work_event, dw->dev->removal_event};
+                DWORD wr = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+                if (wr == WAIT_OBJECT_0 + 1 && dw->dev->host_dev
+                        && FAILED(ID3D12Device2_GetDeviceRemovedReason(dw->dev->host_dev)))
+                    xs_device_poison_fences_on_removal(dw->dev);
+            }
+            else
+                WaitForSingleObject(dw->work_event, INFINITE);
             continue;
         }
         LeaveCriticalSection(&dw->lock);
@@ -2793,9 +2803,12 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
                 while (ID3D12Fence_GetCompletedValue(fence) < b->fence_value) Sleep(1);
         }
         /* Removal wakes the relay without completing the queued copies. Drop
-         * their references without publishing data, labels or timestamps. */
+         * their references without publishing data, labels or timestamps,
+         * while poisoning Scarlett fence GPU-VA memory to UINT64_MAX. */
         removed = ID3D12Fence_GetCompletedValue(fence) == ~(UINT64)0 && dw->dev->host_dev
                 && FAILED(ID3D12Device2_GetDeviceRemovedReason(dw->dev->host_dev));
+        if (removed)
+            xs_device_poison_fences_on_removal(dw->dev);
         if (!removed)
             for (i = 0; i < b->rb_n; ++i)
                 xs_apply_readback(dw->dev, &b->rb[i]);
@@ -3021,22 +3034,444 @@ bool xs_waits_enabled(void)
 }
 
 static SRWLOCK s_cl_pool_lock = SRWLOCK_INIT;
+static SRWLOCK s_host_alloc_lock = SRWLOCK_INIT;
+
+struct xs_host_alloc
+{
+    struct xs_device *dev;
+    ID3D12CommandAllocator *alloc;
+    struct xs_host_alloc *next;
+    struct xs_host_alloc *chained;
+    D3D12_COMMAND_LIST_TYPE type;
+    volatile LONG leases;
+    volatile LONG recording;
+    volatile LONG64 last_submit_epoch;
+    volatile LONG dirty;
+    struct xs_indirect_upload *indirect_uploads;
+    struct xs_resource **indirect_sources;
+    UINT32 indirect_source_count;
+    bool has_mirror_handoff;
+    UINT64 mirror_pages[192];
+    struct xs_mirror_spill_ref *mirror_spills;
+};
 
 static UINT xs_cl_pool_index(D3D12_COMMAND_LIST_TYPE t)
 {
-    return t == D3D12_COMMAND_LIST_TYPE_DIRECT ? 0u : t == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1u : 2u;
+    return t == D3D12_COMMAND_LIST_TYPE_DIRECT ? 0u
+            : t == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1u
+            : t == D3D12_COMMAND_LIST_TYPE_BUNDLE ? 3u
+            : 2u;
+}
+
+static void xs_host_alloc_release_lease(struct xs_host_alloc *ha);
+
+static void xs_host_alloc_clear_handoff(struct xs_host_alloc *ha)
+{
+    struct xs_host_alloc *chained;
+
+    if (!ha) return;
+    if (ha->indirect_uploads)
+    {
+        struct xs_indirect_upload *u = ha->indirect_uploads;
+        ha->indirect_uploads = NULL;
+        xs_device_release_indirect_upload_list(ha->dev, u);
+    }
+    if (ha->indirect_sources)
+    {
+        while (ha->indirect_source_count)
+        {
+            struct xs_resource *src = ha->indirect_sources[--ha->indirect_source_count];
+            IUnknown_Release((IUnknown *)src);
+        }
+        HeapFree(GetProcessHeap(), 0, ha->indirect_sources);
+        ha->indirect_sources = NULL;
+    }
+    if (ha->has_mirror_handoff)
+    {
+        ha->has_mirror_handoff = false;
+        xs_mirror_pages_release(ha->dev, ha->mirror_pages, &ha->mirror_spills);
+    }
+    if ((chained = ha->chained))
+    {
+        ha->chained = NULL;
+        xs_host_alloc_release_lease(chained);
+    }
+}
+
+static void xs_host_alloc_destroy(struct xs_host_alloc *ha)
+{
+    if (!ha) return;
+    xs_host_alloc_clear_handoff(ha);
+    if (ha->alloc) ID3D12CommandAllocator_Release(ha->alloc);
+    HeapFree(GetProcessHeap(), 0, ha);
+}
+
+static bool xs_host_alloc_ready(const struct xs_host_alloc *ha, UINT64 safe_epoch)
+{
+    const struct xs_host_alloc *c;
+
+    if (ReadAcquire(&ha->recording) || (UINT64)__atomic_load_n(&ha->last_submit_epoch, __ATOMIC_ACQUIRE) > safe_epoch)
+        return false;
+    for (c = ha->chained; c; c = c->chained)
+    {
+        if (ReadAcquire(&c->recording) || ReadAcquire(&c->leases) > 1
+                || (UINT64)__atomic_load_n(&c->last_submit_epoch, __ATOMIC_ACQUIRE) > safe_epoch)
+            return false;
+    }
+    return true;
+}
+
+static void xs_host_alloc_release_lease(struct xs_host_alloc *ha)
+{
+    struct xs_device *dev;
+    UINT t;
+    bool clean;
+
+    if (!ha || InterlockedDecrement(&ha->leases) > 0) return;
+    dev = ha->dev;
+    if (!dev)
+    {
+        xs_host_alloc_destroy(ha);
+        return;
+    }
+    t = xs_cl_pool_index(ha->type);
+    clean = !ReadAcquire(&ha->dirty) && !__atomic_load_n(&ha->last_submit_epoch, __ATOMIC_ACQUIRE)
+            && !ha->indirect_uploads && !ha->indirect_sources && !ha->has_mirror_handoff && !ha->chained;
+    AcquireSRWLockExclusive(&s_host_alloc_lock);
+    ha->next = NULL;
+    if (clean)
+    {
+        ha->next = dev->host_alloc_free[t];
+        dev->host_alloc_free[t] = ha;
+    }
+    else
+    {
+        if (dev->host_alloc_retire_tail[t]) dev->host_alloc_retire_tail[t]->next = ha;
+        else dev->host_alloc_retire_head[t] = ha;
+        dev->host_alloc_retire_tail[t] = ha;
+    }
+    ReleaseSRWLockExclusive(&s_host_alloc_lock);
+}
+
+static HRESULT xs_device_obtain_clean_host_alloc(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_host_alloc **out)
+{
+    UINT t = xs_cl_pool_index(host_type);
+    struct xs_host_alloc *ha = NULL;
+    UINT64 safe_epoch = 0;
+    HRESULT hr;
+
+    *out = NULL;
+    if (dev->host_alloc_retire_head[t])
+        safe_epoch = xs_device_gpu_safe_epoch(dev);
+
+    AcquireSRWLockExclusive(&s_host_alloc_lock);
+    if ((ha = dev->host_alloc_free[t]))
+    {
+        dev->host_alloc_free[t] = ha->next;
+        ha->next = NULL;
+        ha->leases = 1;
+        ha->recording = 0;
+        ha->dirty = 0;
+        ha->last_submit_epoch = 0;
+        ReleaseSRWLockExclusive(&s_host_alloc_lock);
+        *out = ha;
+        return S_OK;
+    }
+    if (dev->host_alloc_retire_head[t])
+    {
+        struct xs_host_alloc **link, *prev = NULL, *cur;
+
+        for (link = &dev->host_alloc_retire_head[t]; (cur = *link); prev = cur, link = &cur->next)
+        {
+            if (!xs_host_alloc_ready(cur, safe_epoch)) continue;
+            *link = cur->next;
+            if (!cur->next) dev->host_alloc_retire_tail[t] = prev;
+            cur->next = NULL;
+            ha = cur;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_host_alloc_lock);
+
+    if (ha)
+    {
+        xs_host_alloc_clear_handoff(ha);
+        hr = S_OK;
+        if (InterlockedExchange(&ha->dirty, 0))
+            hr = ID3D12CommandAllocator_Reset(ha->alloc);
+        if (SUCCEEDED(hr))
+        {
+            ha->leases = 1;
+            ha->recording = 0;
+            ha->last_submit_epoch = 0;
+            *out = ha;
+            return S_OK;
+        }
+        xs_host_alloc_destroy(ha);
+        ha = NULL;
+    }
+
+    if (!(ha = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ha))))
+        return E_OUTOFMEMORY;
+    hr = ID3D12Device2_CreateCommandAllocator(dev->host_dev, host_type,
+            &IID_ID3D12CommandAllocator, (void **)&ha->alloc);
+    if (FAILED(hr))
+    {
+        HeapFree(GetProcessHeap(), 0, ha);
+        return hr;
+    }
+    ha->dev = dev;
+    ha->type = host_type;
+    ha->leases = 1;
+    *out = ha;
+    return S_OK;
+}
+
+static void xs_cmd_alloc_handoff_to_host_alloc(struct xs_cmd_alloc *a, struct xs_host_alloc *ha)
+{
+    if (!a || !ha) return;
+    if (a->dev && a->dev->mirror_map)
+    {
+        xs_mirror_pages_handoff(a->dev, a, ha->mirror_pages, &ha->mirror_spills);
+        ha->has_mirror_handoff = true;
+    }
+    if (a->indirect_uploads)
+    {
+        ha->indirect_uploads = a->indirect_uploads;
+        a->indirect_uploads = NULL;
+        a->indirect_upload = NULL;
+        a->indirect_upload_offset = 0;
+    }
+    if (a->indirect_source_count && a->indirect_sources)
+    {
+        ha->indirect_sources = a->indirect_sources;
+        ha->indirect_source_count = a->indirect_source_count;
+        a->indirect_sources = NULL;
+        a->indirect_source_count = 0;
+        a->indirect_source_capacity = 0;
+    }
+    a->scratch_used = 0;
+    a->ia_snapshot.size = 0;
+}
+
+HRESULT xs_device_acquire_initial_host_alloc(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *alloc)
+{
+    struct xs_host_alloc *ha = NULL;
+    HRESULT hr;
+
+    if (!dev || !alloc) return E_INVALIDARG;
+    hr = xs_device_obtain_clean_host_alloc(dev, host_type, &ha);
+    if (FAILED(hr)) return hr;
+    alloc->pooled_alloc = ha;
+    alloc->host_alloc = ha->alloc;
+    return S_OK;
+}
+
+HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *a)
+{
+    struct xs_host_alloc *old_ha, *new_ha = NULL;
+    UINT64 safe_epoch = 0;
+    bool have_safe = false;
+    HRESULT hr;
+
+    if (!a || !a->dev) return E_INVALIDARG;
+    if (a->pooled_alloc && __atomic_load_n(&a->pooled_alloc->last_submit_epoch, __ATOMIC_ACQUIRE))
+    {
+        safe_epoch = xs_device_gpu_safe_epoch(a->dev);
+        have_safe = true;
+    }
+
+    AcquireSRWLockExclusive(&a->alloc_lock);
+    old_ha = a->pooled_alloc;
+    if (old_ha && !ReadAcquire(&old_ha->recording) && ReadAcquire(&old_ha->leases) == 1 && !old_ha->chained)
+    {
+        UINT64 sub = (UINT64)__atomic_load_n(&old_ha->last_submit_epoch, __ATOMIC_ACQUIRE);
+        if (sub && !have_safe)
+            safe_epoch = xs_device_gpu_safe_epoch(a->dev);
+        if (!sub || sub <= safe_epoch)
+        {
+            hr = S_OK;
+            if (InterlockedExchange(&old_ha->dirty, 0))
+                hr = ID3D12CommandAllocator_Reset(old_ha->alloc);
+            if (SUCCEEDED(hr))
+            {
+                __atomic_store_n(&old_ha->last_submit_epoch, 0, __ATOMIC_RELEASE);
+                ReleaseSRWLockExclusive(&a->alloc_lock);
+                return S_OK;
+            }
+        }
+    }
+    if (old_ha)
+        xs_cmd_alloc_handoff_to_host_alloc(a, old_ha);
+    a->pooled_alloc = NULL;
+    ReleaseSRWLockExclusive(&a->alloc_lock);
+
+    if (old_ha)
+        xs_host_alloc_release_lease(old_ha);
+
+    hr = xs_device_obtain_clean_host_alloc(a->dev, a->host_type, &new_ha);
+    if (FAILED(hr)) return hr;
+
+    AcquireSRWLockExclusive(&a->alloc_lock);
+    if (!a->pooled_alloc)
+    {
+        a->pooled_alloc = new_ha;
+        a->host_alloc = new_ha->alloc;
+        new_ha = NULL;
+    }
+    ReleaseSRWLockExclusive(&a->alloc_lock);
+    if (new_ha)
+        xs_host_alloc_release_lease(new_ha);
+    return S_OK;
+}
+
+void xs_cmd_alloc_release_host(struct xs_cmd_alloc *a)
+{
+    struct xs_host_alloc *old_ha;
+    UINT64 safe_epoch = 0;
+
+    if (!a) return;
+    if (a->dev && a->pooled_alloc && __atomic_load_n(&a->pooled_alloc->last_submit_epoch, __ATOMIC_ACQUIRE))
+        safe_epoch = xs_device_gpu_safe_epoch(a->dev);
+    AcquireSRWLockExclusive(&a->alloc_lock);
+    old_ha = a->pooled_alloc;
+    if (old_ha && (ReadAcquire(&old_ha->recording) || ReadAcquire(&old_ha->leases) > 1
+            || old_ha->chained || (UINT64)__atomic_load_n(&old_ha->last_submit_epoch, __ATOMIC_ACQUIRE) > safe_epoch))
+        xs_cmd_alloc_handoff_to_host_alloc(a, old_ha);
+    a->pooled_alloc = NULL;
+    a->host_alloc = NULL;
+    ReleaseSRWLockExclusive(&a->alloc_lock);
+    if (old_ha)
+        xs_host_alloc_release_lease(old_ha);
+}
+
+void xs_cmd_alloc_set_host_name(struct xs_cmd_alloc *a, LPCWSTR name)
+{
+    ID3D12CommandAllocator *host = NULL;
+
+    if (!a || !name) return;
+    AcquireSRWLockShared(&a->alloc_lock);
+    if (a->pooled_alloc && a->pooled_alloc->alloc)
+    {
+        host = a->pooled_alloc->alloc;
+        ID3D12CommandAllocator_AddRef(host);
+    }
+    ReleaseSRWLockShared(&a->alloc_lock);
+    if (host)
+    {
+        ID3D12CommandAllocator_SetName(host, name);
+        ID3D12CommandAllocator_Release(host);
+    }
+}
+
+static HRESULT xs_cmd_alloc_claim_for_recording(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *a, struct xs_host_alloc **out)
+{
+    struct xs_host_alloc *ha = NULL, *prev_ha = NULL, *extra = NULL;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!a)
+    {
+        hr = xs_device_obtain_clean_host_alloc(dev, host_type, &ha);
+        if (FAILED(hr)) return hr;
+        ha->recording = 1;
+        ha->dirty = 1;
+        *out = ha;
+        return S_OK;
+    }
+
+    AcquireSRWLockExclusive(&a->alloc_lock);
+    if (a->pooled_alloc && InterlockedCompareExchange(&a->pooled_alloc->recording, 1, 0) == 0)
+    {
+        ha = a->pooled_alloc;
+        InterlockedIncrement(&ha->leases);
+        InterlockedExchange(&ha->dirty, 1);
+        ReleaseSRWLockExclusive(&a->alloc_lock);
+        *out = ha;
+        return S_OK;
+    }
+    ReleaseSRWLockExclusive(&a->alloc_lock);
+
+    hr = xs_device_obtain_clean_host_alloc(dev, host_type, &ha);
+    if (FAILED(hr)) return hr;
+    ha->recording = 1;
+    ha->dirty = 1;
+    InterlockedIncrement(&ha->leases); /* 1 for a->pooled_alloc, 1 for the opened recording */
+
+    AcquireSRWLockExclusive(&a->alloc_lock);
+    prev_ha = a->pooled_alloc;
+    if (!prev_ha || ReadAcquire(&prev_ha->recording))
+    {
+        ha->chained = prev_ha; /* inherits a->pooled_alloc's existing +1 lease on prev_ha */
+        a->pooled_alloc = ha;
+        a->host_alloc = ha->alloc;
+    }
+    else
+    {
+        /* Another thread attached an idle allocator while we allocated ha; drop ha's attachment lease. */
+        extra = ha;
+    }
+    ReleaseSRWLockExclusive(&a->alloc_lock);
+    if (extra)
+        xs_host_alloc_release_lease(extra);
+    *out = ha;
+    return S_OK;
+}
+
+static void xs_host_alloc_note_submit(struct xs_host_list *recording, UINT64 epoch)
+{
+    struct xs_host_alloc *ha;
+    LONG64 cur;
+
+    if (!recording || !epoch || !(ha = recording->host_alloc)) return;
+    cur = __atomic_load_n(&ha->last_submit_epoch, __ATOMIC_ACQUIRE);
+    while ((UINT64)cur < epoch)
+    {
+        if (__atomic_compare_exchange_n(&ha->last_submit_epoch, &cur, (LONG64)epoch,
+                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+}
+
+HRESULT xs_host_list_close(struct xs_host_list *recording)
+{
+    HRESULT hr = S_OK;
+
+    if (!recording) return S_OK;
+    if (recording->list)
+        hr = ID3D12GraphicsCommandList6_Close(recording->list);
+    if (InterlockedExchange(&recording->alloc_recording, 0) && recording->host_alloc)
+        InterlockedDecrement(&recording->host_alloc->recording);
+    return hr;
+}
+
+void xs_host_list_release_alloc(struct xs_host_list *recording)
+{
+    struct xs_host_alloc *ha;
+
+    if (!recording) return;
+    if (InterlockedExchange(&recording->alloc_recording, 0) && recording->host_alloc)
+        InterlockedDecrement(&recording->host_alloc->recording);
+    if ((ha = recording->host_alloc))
+    {
+        recording->host_alloc = NULL;
+        xs_host_alloc_release_lease(ha);
+    }
 }
 
 static void xs_host_list_destroy(struct xs_host_list *recording)
 {
     xs_host_list_free_clears(recording);
     ID3D12GraphicsCommandList6_Release(recording->list);
+    xs_host_list_release_alloc(recording);
     HeapFree(GetProcessHeap(), 0, recording->pages);
     HeapFree(GetProcessHeap(), 0, recording);
 }
 
-/* A host list in the recording state on alloc: one of the closed ones kept for this, or a new one. */
-HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+static HRESULT xs_device_open_host_list_on_raw(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
         ID3D12CommandAllocator *alloc, ID3D12PipelineState *pso, struct xs_host_list **out)
 {
     struct xs_host_list *recording = NULL;
@@ -3074,6 +3509,63 @@ HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE h
     recording->dlssg_hl_slot = -1;
     xs_barrier_all_diag((ID3D12GraphicsCommandList *)recording->list);
     *out = recording;
+    return S_OK;
+}
+
+/* A host list in the recording state on alloc: one of the closed ones kept for this, or a new one. */
+HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        ID3D12CommandAllocator *alloc, ID3D12PipelineState *pso, struct xs_host_list **out)
+{
+    return xs_device_open_host_list_on_raw(dev, host_type, alloc, pso, out);
+}
+
+HRESULT xs_device_open_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *alloc, ID3D12PipelineState *pso, struct xs_host_list **out)
+{
+    struct xs_host_alloc *ha = NULL;
+    struct xs_host_list *recording = NULL;
+    HRESULT hr;
+
+    *out = NULL;
+    hr = xs_cmd_alloc_claim_for_recording(dev, host_type, alloc, &ha);
+    if (FAILED(hr)) return hr;
+    hr = xs_device_open_host_list_on_raw(dev, host_type, ha->alloc, pso, &recording);
+    if (FAILED(hr))
+    {
+        InterlockedDecrement(&ha->recording);
+        xs_host_alloc_release_lease(ha);
+        return hr;
+    }
+    recording->host_alloc = ha;
+    InterlockedExchange(&recording->alloc_recording, 1);
+    *out = recording;
+    return S_OK;
+}
+
+HRESULT xs_host_list_reopen(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *alloc, ID3D12PipelineState *pso, struct xs_host_list *recording)
+{
+    struct xs_host_alloc *ha = NULL;
+    HRESULT hr;
+
+    if (!recording || !recording->list) return E_INVALIDARG;
+    xs_host_list_release_alloc(recording);
+    hr = xs_cmd_alloc_claim_for_recording(dev, host_type, alloc, &ha);
+    if (FAILED(hr)) return hr;
+    recording->page_heap = NULL;
+    recording->page_count = 0;
+    if (dev && dev->dlssg)
+        xs_dlssg_on_recording_reset(dev, recording);
+    hr = ID3D12GraphicsCommandList6_Reset(recording->list, ha->alloc, pso);
+    if (FAILED(hr))
+    {
+        InterlockedDecrement(&ha->recording);
+        xs_host_alloc_release_lease(ha);
+        return hr;
+    }
+    recording->host_alloc = ha;
+    InterlockedExchange(&recording->alloc_recording, 1);
+    xs_barrier_all_diag((ID3D12GraphicsCommandList *)recording->list);
     return S_OK;
 }
 
@@ -3215,10 +3707,11 @@ void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recordi
     if (!recording || InterlockedDecrement(&recording->refcount)) return;
     if (dev && dev->dlssg) xs_dlssg_on_recording_reset(dev, recording);
     xs_host_list_free_clears(recording);
-    if (dev)
+    if (dev && !ReadAcquire(&recording->alloc_recording))
     {
         UINT t = xs_cl_pool_index(recording->type);
 
+        xs_host_list_release_alloc(recording);
         AcquireSRWLockExclusive(&s_cl_pool_lock);
         if (dev->cl_pool_count[t] < ARRAY_SIZE(dev->cl_pool[t]))
         {
@@ -3236,6 +3729,23 @@ void xs_device_destroy_host_list_pool(struct xs_device *dev)
 
     for (t = 0; t < ARRAY_SIZE(dev->cl_pool); ++t)
         while (dev->cl_pool_count[t]) xs_host_list_destroy(dev->cl_pool[t][--dev->cl_pool_count[t]]);
+    for (t = 0; t < ARRAY_SIZE(dev->host_alloc_free); ++t)
+    {
+        struct xs_host_alloc *ha;
+        while ((ha = dev->host_alloc_free[t]))
+        {
+            dev->host_alloc_free[t] = ha->next;
+            ha->next = NULL;
+            xs_host_alloc_destroy(ha);
+        }
+        while ((ha = dev->host_alloc_retire_head[t]))
+        {
+            dev->host_alloc_retire_head[t] = ha->next;
+            ha->next = NULL;
+            xs_host_alloc_destroy(ha);
+        }
+        dev->host_alloc_retire_tail[t] = NULL;
+    }
 }
 
 static bool xs_wait_cmp(UINT64 v, const struct xs_gpu_wait *w)
@@ -3475,7 +3985,11 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         for (i = 0; i < n; ++i)
         {
             if (u[i].wait_count) has_waits = true;
-            if (u[i].recording && u[i].recording->volatile_clears) has_volatile_clears = true;
+            if (u[i].recording)
+            {
+                InterlockedIncrement(&u[i].recording->refcount);
+                if (u[i].recording->volatile_clears) has_volatile_clears = true;
+            }
             dw_total += u[i].dw_count;
             rb_total += u[i].rb_count;
         }
@@ -3621,14 +4135,20 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                 }
             }
         }
-        if (q->dev && q->dev->dlssg)
+        for (i = 0; i < n; ++i)
         {
-            for (i = 0; i < n; ++i)
-                if (u[i].recording)
+            if (u[i].recording)
+            {
+                xs_host_alloc_note_submit(u[i].recording, epoch);
+                if (q->dev && q->dev->dlssg)
                     xs_dlssg_on_recording_submitted(q->dev, u[i].recording);
+            }
         }
     }
     xs_queue_defer_writes(q, u, NULL, n, epoch, dw_total, rb_total);
+    for (i = 0; i < n; ++i)
+        if (u[i].recording)
+            xs_device_put_host_list(q->dev, u[i].recording);
     for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(&held_texs[i], epoch);
     {
         LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
@@ -4339,6 +4859,8 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
 {
     ID3D12CommandList *stack_cls[65];
     ID3D12CommandList **host_cls = stack_cls;
+    struct xs_host_list *stack_recs[64];
+    struct xs_host_list **host_recs = stack_recs;
     ID3D12CommandList *upload_cl;
     struct xs_dirty_tex_item *held_texs;
     UINT32 held_cap = 0;
@@ -4346,7 +4868,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     bool sync_shared = q->dev && q->dev->shared_host_queue && q->host_queue != q->dev->shared_host_queue;
     UINT32 upload_slot = 0, n_held = 0;
     UINT64 epoch = 0;
-    UINT i, n = 0;
+    UINT i, n = 0, n_recs = 0;
     LONG64 gp_t0 = xs_ft_now();
 
     if (!q->host_queue) return;
@@ -4359,6 +4881,12 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     if ((SIZE_T)count + 1 > ARRAY_SIZE(stack_cls)
             && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)count + 1) * sizeof(*host_cls))))
         return;
+    if ((SIZE_T)count > ARRAY_SIZE(stack_recs)
+            && !(host_recs = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)count * sizeof(*host_recs))))
+    {
+        if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
+        return;
+    }
     if (sync_shared) EnterCriticalSection(&q->dev->submit_lock);
     xs_refresh_submit_pages(q->dev, NULL, lists, count);
     {
@@ -4371,6 +4899,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     {
         if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
         if (sync_shared) LeaveCriticalSection(&q->dev->submit_lock);
+        if (host_recs != stack_recs) HeapFree(GetProcessHeap(), 0, host_recs);
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
         return;
     }
@@ -4379,8 +4908,17 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     if (upload_cl)
         host_cls[n++] = upload_cl;
     for (i = 0; i < count && lists; ++i)
+    {
         if (lists[i] && lists[i]->host_cl)
+        {
             host_cls[n++] = (ID3D12CommandList *)lists[i]->host_cl;
+            if (lists[i]->host_recording)
+            {
+                InterlockedIncrement(&lists[i]->host_recording->refcount);
+                host_recs[n_recs++] = lists[i]->host_recording;
+            }
+        }
+    }
 
     if (n)
     {
@@ -4520,15 +5058,17 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         }
     }
     for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(&held_texs[i], epoch);
-    if (q->dev && q->dev->dlssg && lists)
+    for (i = 0; i < n_recs; ++i)
     {
-        for (i = 0; i < count; ++i)
-            if (lists[i] && lists[i]->host_recording)
-                xs_dlssg_on_recording_submitted(q->dev, lists[i]->host_recording);
+        xs_host_alloc_note_submit(host_recs[i], epoch);
+        if (q->dev && q->dev->dlssg)
+            xs_dlssg_on_recording_submitted(q->dev, host_recs[i]);
     }
     xs_desc_publish_pending_textures(q->dev);
     if (lists) xs_queue_defer_writes(q, NULL, lists, count, epoch, 0, 0);
     if (lists) xs_queue_stage_check(q->dev, lists, count);
+    for (i = 0; i < n_recs; ++i)
+        xs_device_put_host_list(q->dev, host_recs[i]);
     if (upload_cl && sync_shared && q->epoch_fence && epoch)
         ID3D12CommandQueue_Wait(q->dev->shared_host_queue, q->epoch_fence, epoch);
     if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
@@ -4537,6 +5077,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     if (sync_shared) LeaveCriticalSection(&q->dev->submit_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);
 
+    if (host_recs != stack_recs) HeapFree(GetProcessHeap(), 0, host_recs);
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
 }
 
@@ -4711,6 +5252,11 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
     LONG64 ft0 = xs_ft_now();
     UINT64 stage_seq = 0;
     bool stage_writes = false;
+    if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
+    {
+        xs_device_poison_fences_on_removal(q->dev);
+        return;
+    }
     if (q->dev) xs_ticket_begin(q->dev, &ticket, 0);
     /* a submission ends the validity of staged snapshots of title memory (see xs_stage_va_to_transient_ring) */
     if (q->dev) InterlockedIncrement(&q->dev->stage_epoch);
@@ -6022,10 +6568,16 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     HRESULT hr;
 
     if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
+    {
+        xs_device_poison_fences_on_removal(q->dev);
         return DXGI_ERROR_DEVICE_REMOVED;
+    }
     hr = xs_cq_present_inner(q, plane_count, planes, params);
     if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
+    {
+        xs_device_poison_fences_on_removal(q->dev);
         return DXGI_ERROR_DEVICE_REMOVED;
+    }
     if (q->dev) xs_desc_publish_pending_textures(q->dev);
     xs_ft_add(XS_FT_PRESENT, ft0);
     xs_frame_stat(q);

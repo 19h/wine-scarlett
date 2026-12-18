@@ -778,6 +778,52 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
     return xs_vai_find(dev, va, offset_out);
 }
 
+static bool xs_resource_try_addref(struct xs_resource *res)
+{
+    LONG refs;
+
+    for (refs = ReadAcquire(&res->hdr.m_RefCount); refs > 0; refs = ReadAcquire(&res->hdr.m_RefCount))
+        if (InterlockedCompareExchange(&res->hdr.m_RefCount, refs + 1, refs) == refs)
+            return true;
+    return false;
+}
+
+/* Resolve a guest VA to a live resource and pin a COM reference while holding
+ * va_index.lock so concurrent ID3D12Resource::Release cannot finish revocation
+ * or free the wrapper before a placed SRV/UAV creator publishes its slot. */
+struct xs_resource *xs_va_lookup_addref(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out)
+{
+    struct xs_va_index *ix;
+    const struct xs_va_index_ent *best = NULL;
+    struct xs_resource *res = NULL;
+    UINT32 heads[3], k, e;
+
+    if (!dev || !va) return NULL;
+    ix = &dev->va_index;
+    AcquireSRWLockShared(&ix->lock);
+    if (ix->small_heads)
+    {
+        heads[0] = ix->small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)];
+        heads[1] = ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)];
+        heads[2] = ix->huge_head;
+        for (k = 0; k < 3; ++k)
+            for (e = heads[k]; e; e = ix->ents[e].next)
+            {
+                const struct xs_va_index_ent *n = &ix->ents[e];
+                if (va - n->base < n->size && (!best || n->seq > best->seq)
+                        && ReadAcquire(&n->res->hdr.m_RefCount) > 0)
+                    best = n;
+            }
+        if (best && xs_resource_try_addref(best->res))
+        {
+            res = best->res;
+            if (offset_out) *offset_out = va - best->base;
+        }
+    }
+    ReleaseSRWLockShared(&ix->lock);
+    return res;
+}
+
 typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 static xs_direct_graphics_call xs_watch_graphics_call(void);
 
@@ -1238,6 +1284,7 @@ void xs_mirror_pages_destroy(struct xs_device *dev)
         HeapFree(GetProcessHeap(), 0, p);
     }
     HeapFree(GetProcessHeap(), 0, dev->mirror_map);
+    dev->mirror_map = NULL;
 }
 
 #define XS_STAGE_MAX_BYTES (8u * 1024 * 1024)
@@ -2333,26 +2380,59 @@ static bool xs_mirror_pages_note(struct xs_cmd_alloc *a, const struct xs_stage_r
     return live;
 }
 
-void xs_mirror_pages_reset(struct xs_cmd_alloc *a)
+void xs_mirror_pages_release(struct xs_device *dev, UINT64 mirror_pages[192],
+        struct xs_mirror_spill_ref **mirror_spills)
 {
     UINT i;
-    if (!a->dev->mirror_map) return;
-    xs_stage_read_lock(a->dev);
-    AcquireSRWLockExclusive(&a->dev->mirror_map->spill_lock);
-    while (a->mirror_spills)
+    if (!dev || !dev->mirror_map) return;
+    xs_stage_read_lock(dev);
+    AcquireSRWLockExclusive(&dev->mirror_map->spill_lock);
+    while (mirror_spills && *mirror_spills)
     {
-        struct xs_mirror_spill_ref *r = a->mirror_spills;
-        a->mirror_spills = r->next;
+        struct xs_mirror_spill_ref *r = *mirror_spills;
+        *mirror_spills = r->next;
         --r->spill->users;
         HeapFree(GetProcessHeap(), 0, r);
     }
-    ReleaseSRWLockExclusive(&a->dev->mirror_map->spill_lock);
-    for (i=0;i<ARRAY_SIZE(a->mirror_pages);++i)
+    ReleaseSRWLockExclusive(&dev->mirror_map->spill_lock);
+    for (i = 0; i < 192; ++i)
     {
-        UINT64 mask=__atomic_exchange_n(&a->mirror_pages[i],0,__ATOMIC_RELAXED);
-        for (;mask;mask&=mask-1) InterlockedDecrement(&a->dev->mirror_map->users[i*64+__builtin_ctzll(mask)]);
+        UINT64 mask = __atomic_exchange_n(&mirror_pages[i], 0, __ATOMIC_RELAXED);
+        for (; mask; mask &= mask - 1) InterlockedDecrement(&dev->mirror_map->users[i * 64 + __builtin_ctzll(mask)]);
     }
-    ReleaseSRWLockShared(&a->dev->stage_lock);
+    ReleaseSRWLockShared(&dev->stage_lock);
+}
+
+void xs_mirror_pages_handoff(struct xs_device *dev, struct xs_cmd_alloc *src,
+        UINT64 dst_pages[192], struct xs_mirror_spill_ref **dst_spills)
+{
+    UINT i;
+    if (!dev || !src || !dev->mirror_map) return;
+    xs_stage_read_lock(dev);
+    AcquireSRWLockExclusive(&dev->mirror_map->spill_lock);
+    if (src->mirror_spills && dst_spills)
+    {
+        struct xs_mirror_spill_ref *tail = src->mirror_spills;
+        while (tail->next) tail = tail->next;
+        tail->next = *dst_spills;
+        *dst_spills = src->mirror_spills;
+        src->mirror_spills = NULL;
+    }
+    ReleaseSRWLockExclusive(&dev->mirror_map->spill_lock);
+    for (i = 0; i < 192; ++i)
+    {
+        UINT64 mask = __atomic_exchange_n(&src->mirror_pages[i], 0, __ATOMIC_RELAXED);
+        UINT64 dup = dst_pages[i] & mask;
+        for (; dup; dup &= dup - 1) InterlockedDecrement(&dev->mirror_map->users[i * 64 + __builtin_ctzll(dup)]);
+        dst_pages[i] |= mask;
+    }
+    ReleaseSRWLockShared(&dev->stage_lock);
+}
+
+void xs_mirror_pages_reset(struct xs_cmd_alloc *a)
+{
+    if (!a) return;
+    xs_mirror_pages_release(a->dev, a->mirror_pages, &a->mirror_spills);
 }
 
 static bool xs_cl_sref_add(struct xs_cmd_list *cl, const struct xs_stage_ref *ref)
@@ -4267,7 +4347,6 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, stru
 
     generation = out_va_generation ? ReadAcquire64(&dev->va_index.change) : 0;
     res = xs_va_lookup(dev, xbox_va, &off);
-    if (out_resource) *out_resource = res;
     /* past the host buffer: no host bytes there, read title memory at the address (see xs_va_to_host_sized) */
     if (res && res->host_va && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off >= res->desc.Width)
         res = NULL;
@@ -4313,6 +4392,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, stru
             }
             else if (generation && device_backed && byte_size <= res->desc.Width - off)
                 *out_va_generation = xs_native_buffer_va_generation(dev, generation);
+            if (out_resource) *out_resource = res;
             return host_addr;
         }
         if (res->cpu_ptr)
@@ -12822,10 +12902,11 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
 
     if (blk->used == 0)
     {
-        UINT32 empty_cnt = 0, k;
+        UINT32 empty_cnt = 0, keep_empty = (pool_idx == 0u && !blk->sysmem) ? 4u : 2u, k;
         for (k = 0; k < pool->block_count; ++k)
-            if (pool->blocks[k].heap && pool->blocks[k].used == 0) empty_cnt++;
-        if (empty_cnt > 2u)
+            if (pool->blocks[k].heap && pool->blocks[k].used == 0 && pool->blocks[k].sysmem == blk->sysmem)
+                empty_cnt++;
+        if (empty_cnt > keep_empty)
         {
             heap_to_release = blk->heap;
             buffer_to_release = blk->srv_buffer;
@@ -12859,9 +12940,11 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
     }
     LeaveCriticalSection(&dev->pool_lock);
 
-    if (buffer_to_release) ID3D12Resource_Release(buffer_to_release);
+    /* Retire detached 64 MiB pool blocks through the fenced retire queue so an
+     * unbind never races in-flight submissions or a concurrently replaced view. */
+    if (buffer_to_release) xs_device_retire_host_res(dev, buffer_to_release);
     if (heap_to_release)
-        ID3D12Heap_Release(heap_to_release);
+        xs_device_retire_host_object(dev, (IUnknown *)heap_to_release);
 }
 
 void xs_device_destroy_mem_pools(struct xs_device *dev)
@@ -13709,9 +13792,16 @@ charge_local:
 
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered)
 {
-    /* CPU-only UAVs and the fallback when immutable view allocation fails
-     * can have published copies without an immutable source record. */
-    if (r->texture_views || (!r->is_raw_placed && r->desc.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D))
+    if (!unregistered && !r->is_raw_placed)
+    {
+        xs_va_unregister(r->dev, r);
+        unregistered = true;
+    }
+    /* Explicit title textures and buffers (including CPU-only views, inline
+     * native buffer views, and token copies) can have published host slots
+     * without an immutable source record. Revoke them after VA unregistration
+     * so concurrent syncs cannot rebind the retiring resource. */
+    if (r->dev && (r->texture_views || !r->is_raw_placed))
     {
         xs_desc_lock_global(r->dev);
         xs_release_texture_views_locked(r);
@@ -13812,7 +13902,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
     }
     if (r->uav_depth_twin)
     {
-        if (release_dev && r->dev)
+        if ((release_dev || r->defer_host_release) && r->dev)
             xs_device_defer_release_host_res(r->dev, r->uav_depth_twin, false);
         else
             ID3D12Resource_Release(r->uav_depth_twin);
@@ -13820,7 +13910,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
     }
     if (r->uav_stencil_twin)
     {
-        if (release_dev && r->dev)
+        if ((release_dev || r->defer_host_release) && r->dev)
             xs_device_defer_release_host_res(r->dev, r->uav_stencil_twin, false);
         else
             ID3D12Resource_Release(r->uav_stencil_twin);
@@ -14222,10 +14312,13 @@ struct xs_sweep_stat
 static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *st, LONG64 apply_ticks)
 {
     const struct xs_desc_heap *det = dev->detached_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+    LONG det_evict = 0, det_remat = 0, det_hold_clear = 0;
     const UINT32 n = ++dev->raw_sweep_count;
     UINT64 used[2] = {0, 0};
     UINT32 blocks[2] = {0, 0}, i;
     LARGE_INTEGER fq;
+
+    xs_desc_get_detached_sweep_stats(dev, &det_evict, &det_remat, &det_hold_clear);
 
     /* pool 0 holds the copies (and the title's own sampled textures); its blocks past the video-memory budget are in
      * system memory and not part of vram_placed_bytes */
@@ -14249,7 +14342,7 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
             " (%I64u/%I64u/%I64u MiB) first=%u recent=%u busy=%u kept_gpu=%u dropped=%u (%I64u+%I64u MiB)"
             " dropped_total=%I64u (%I64u+%I64u MiB) | entries static/ring/detached=%I64u/%I64u/%I64u ghosts=%I64u"
             " cleared=%I64u of %I64u in %u heaps | since last line: made=%ld found=%ld views static/ring/detached="
-            "%ld/%ld/%ld detached_next=%ld | texture pool video %I64u/%I64u MiB in %u blocks, system %I64u/%I64u MiB"
+            "%ld/%ld/%ld detached_next=%ld det_fenced=%ld/%ld/%ld | texture pool video %I64u/%I64u MiB in %u blocks, system %I64u/%I64u MiB"
             " in %u blocks, vram_placed=%I64u MiB, retired=%u\n",
             n, dev->dbg_present_count, (double)apply_ticks * 1000.0 / (double)fq.QuadPart,
             (double)st->scan_ticks * 1000.0 / (double)fq.QuadPart,
@@ -14269,6 +14362,7 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
             (long)InterlockedExchange(&dev->raw_stat_views[XS_RAW_AT_RING], 0),
             (long)InterlockedExchange(&dev->raw_stat_views[XS_RAW_AT_DETACHED], 0),
             det ? (long)det->next_detached_slot : 0l,
+            (long)det_evict, (long)det_remat, (long)det_hold_clear,
             used[0] >> 20, (UINT64)blocks[0] * (XS_POOL_BLOCK_SIZE >> 20), blocks[0],
             used[1] >> 20, (UINT64)blocks[1] * (XS_POOL_BLOCK_SIZE >> 20), blocks[1],
             (UINT64)dev->vram_placed_bytes >> 20, dev->retired_count);
@@ -14457,12 +14551,14 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     struct xs_raw_sweep *sweep;
     UINT32 n_raw, n_heaps = 0, cap = 1024, mask, i, capacity;
     LONG64 scan_start = xs_ft_now(), wait_start;
+    bool under_pressure;
 
     if (!(sweep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sweep)))) return NULL;
     sweep->now = GetTickCount64();
     xs_dev_lock_enter(&dev->lock);
     n_raw = dev->raw_placed_count;
-    capacity = n_raw && xs_raw_sweep_under_pressure(dev) ? n_raw : XS_RAW_SWEEP_TOPK;
+    under_pressure = xs_raw_sweep_under_pressure(dev);
+    capacity = n_raw && under_pressure ? n_raw : XS_RAW_SWEEP_TOPK;
     LeaveCriticalSection(&dev->lock);
     if (!n_raw || n_raw > UINT32_MAX / 4u) goto fail;
     while (cap / 2 < n_raw) cap <<= 1;
@@ -14532,6 +14628,9 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
             xs_desc_lock_global(dev);
             sweep->st.scan_desc_wait_ticks += xs_ft_now() - wait_start;
             xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
+            if (h->is_detached && h->detached_ring)
+                sweep->st.scan.cleared += xs_desc_sweep_detached_fenced_chunk_locked(
+                        dev, h, base, end, sweep->now, under_pressure);
             xs_sweep_scan_heap_chunk(sweep->tab, mask, h, base, end, &sweep->st.scan);
             xs_desc_unlock_global(dev);
         }

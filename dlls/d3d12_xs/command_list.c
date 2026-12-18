@@ -1824,7 +1824,8 @@ static HRESULT xs_cl_Close_i(struct xs_cmd_list *cl)
      * failure here: report host failures in the log, never to the title. */
     if (cl->host_cl)
     {
-        HRESULT hr = ID3D12GraphicsCommandList6_Close(cl->host_cl);
+        HRESULT hr = cl->host_recording ? xs_host_list_close(cl->host_recording)
+                : ID3D12GraphicsCommandList6_Close(cl->host_cl);
         if (FAILED(hr))
         {
             static LONG s_logs;
@@ -1863,7 +1864,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
 {
     ID3D12PipelineState *host_pso = NULL;
     HRESULT hr;
-    if (!alloc || !alloc->host_alloc) return E_INVALIDARG;
+    if (!alloc || alloc->host_type != cl->host_type) return E_INVALIDARG;
     xs_cl_eiw_close(cl);
     memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     cl->indirect_predicated = false;
@@ -1982,18 +1983,14 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
         struct xs_host_list *old = cl->host_recording;
 
         /* A pending submission still needs the old closed recording. */
-        hr = xs_device_get_host_list(cl->dev, cl->host_type, alloc->host_alloc, host_pso, &cl->host_recording);
+        hr = xs_device_open_host_list(cl->dev, cl->host_type, alloc, host_pso, &cl->host_recording);
         cl->host_cl = cl->host_recording ? cl->host_recording->list : NULL;
         xs_device_put_host_list(cl->dev, old);
     }
     else
     {
         /* the recording starts over: so do the ring pages its tables bind */
-        cl->host_recording->page_heap = NULL;
-        cl->host_recording->page_count = 0;
-        if (cl->dev && cl->dev->dlssg)
-            xs_dlssg_on_recording_reset(cl->dev, cl->host_recording);
-        hr = ID3D12GraphicsCommandList6_Reset(cl->host_cl, alloc->host_alloc, host_pso);
+        hr = xs_host_list_reopen(cl->dev, cl->host_type, alloc, host_pso, cl->host_recording);
     }
     if (SUCCEEDED(hr)) cl->is_recording = true;
     else
@@ -8831,18 +8828,26 @@ static void WINAPI xs_cl_OMSetFrontAndBackStencilRef(struct xs_cmd_list *cl, UIN
 static void * WINAPI xs_cl_AllocateFromCommandAllocatorX(struct xs_cmd_list *cl, UINT size, UINT align)
 {
     UINT32 off;
+    void *ret = NULL;
     if (!cl->alloc || !size) return NULL;
     if (!align) align = 16;
+    AcquireSRWLockExclusive(&cl->alloc->alloc_lock);
     if (!cl->alloc->scratch_pool)
     {
         cl->alloc->scratch_cap = 4 * 1024 * 1024;
         cl->alloc->scratch_pool = VirtualAlloc(NULL, cl->alloc->scratch_cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!cl->alloc->scratch_pool) return NULL;
     }
-    off = (cl->alloc->scratch_used + align - 1) & ~(align - 1);
-    if (off + size > cl->alloc->scratch_cap) return NULL;
-    cl->alloc->scratch_used = off + size;
-    return cl->alloc->scratch_pool + off;
+    if (cl->alloc->scratch_pool)
+    {
+        off = (cl->alloc->scratch_used + align - 1) & ~(align - 1);
+        if (off + size <= cl->alloc->scratch_cap)
+        {
+            cl->alloc->scratch_used = off + size;
+            ret = cl->alloc->scratch_pool + off;
+        }
+    }
+    ReleaseSRWLockExclusive(&cl->alloc->alloc_lock);
+    return ret;
 }
 
 static HRESULT WINAPI xs_dma_LZDecompressMemoryX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
@@ -9044,7 +9049,7 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
     struct xs_host_list *next;
     struct xs_cl_part *p;
     HRESULT hr;
-    if (!cl->host_cl || !cl->is_recording || !cl->alloc || !cl->alloc->host_alloc) return false;
+    if (!cl->host_cl || !cl->is_recording || !cl->alloc) return false;
     if (cl->part_count == cl->part_cap)
     {
         UINT32 nc = cl->part_cap ? cl->part_cap * 2 : 8;
@@ -9061,14 +9066,16 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
     xs_flush_linear_copies(cl);
     xs_cl_leave_scratch(cl);
     if (cl->eip_done < cl->eip_count) xs_eiprobe_capture(cl);
-    hr = ID3D12GraphicsCommandList6_Close(cl->host_cl);
+    hr = cl->host_recording ? xs_host_list_close(cl->host_recording)
+            : ID3D12GraphicsCommandList6_Close(cl->host_cl);
     if (FAILED(hr)) ERR("piece %u of list %p did not close: hr=%#x\n", cl->part_count, cl, (unsigned)hr);
     /* only one list records on a host allocator at a time: the closed piece has made room */
-    if (FAILED(xs_device_get_host_list(cl->dev, cl->host_type, cl->alloc->host_alloc, NULL, &next)))
+    if (FAILED(xs_device_open_host_list(cl->dev, cl->host_type, cl->alloc, NULL, &next)))
     {
         /* no host list for what follows: keep recording into the old one (the wait is then not honoured) */
         ERR("no host list for the next piece of list %p\n", cl);
-        if (FAILED(ID3D12GraphicsCommandList6_Reset(cl->host_cl, cl->alloc->host_alloc, NULL))) cl->is_recording = false;
+        if (!cl->host_recording || FAILED(xs_host_list_reopen(cl->dev, cl->host_type, cl->alloc, NULL, cl->host_recording)))
+            cl->is_recording = false;
         xs_cl_replay_state(cl);
         return false;
     }
@@ -9391,9 +9398,14 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
     cl->host_type = host_type;
     cl->gfx_root_dedup = !dedup || strcmp(dedup, "0");
 
-    if (alloc && alloc->host_alloc)
+    if (alloc)
     {
-        hr = xs_device_get_host_list(dev, host_type, alloc->host_alloc, init_pso ? init_pso->host_pso : NULL,
+        if (alloc->host_type != host_type)
+        {
+            xs_cl_Release(cl);
+            return E_INVALIDARG;
+        }
+        hr = xs_device_open_host_list(dev, host_type, alloc, init_pso ? init_pso->host_pso : NULL,
                 &cl->host_recording);
         if (SUCCEEDED(hr))
         {
@@ -9403,18 +9415,12 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
     }
     else
     {
-        ID3D12CommandAllocator *tmp_alloc = NULL;
-        hr = ID3D12Device2_CreateCommandAllocator(dev->host_dev, host_type,
-                &IID_ID3D12CommandAllocator, (void **)&tmp_alloc);
-        if (SUCCEEDED(hr) && tmp_alloc)
+        hr = xs_device_open_host_list(dev, host_type, NULL, NULL, &cl->host_recording);
+        if (SUCCEEDED(hr))
         {
-            hr = xs_device_get_host_list(dev, host_type, tmp_alloc, NULL, &cl->host_recording);
-            if (SUCCEEDED(hr))
-            {
-                cl->host_cl = cl->host_recording->list;
-                ID3D12GraphicsCommandList6_Close(cl->host_cl);
-            }
-            ID3D12CommandAllocator_Release(tmp_alloc);
+            cl->host_cl = cl->host_recording->list;
+            xs_host_list_close(cl->host_recording);
+            xs_host_list_release_alloc(cl->host_recording);
         }
     }
 

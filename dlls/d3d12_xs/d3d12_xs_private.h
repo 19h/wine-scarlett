@@ -356,7 +356,7 @@ struct xs_desc_entry
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
     UINT8               uav_twin_kind; /* 0=none, 1=depth twin, 2=stencil twin */
-    bool                explicit_texture; /* copies name a guest-owned image, not the raw cache */
+    struct xs_resource *explicit_owner; /* non-raw guest resource backing this host slot, for revocation */
     UINT64              staged_host_va;  /* transient_buf VA currently installed in host descriptor */
     UINT32              staged_host_sz;  /* byte size currently installed in host descriptor */
     UINT32              staged_host_idx; /* host_idx where staged_host_va was written */
@@ -1009,8 +1009,11 @@ struct xs_device
     HANDLE                     sched_thread, sched_event;
     volatile LONG              sched_held;           /* held entries on all queues */
     volatile LONG              sched_stop;
-    struct xs_host_list        *cl_pool[3][64];      /* closed host lists available to record, by host type */
-    UINT32                     cl_pool_count[3];
+    struct xs_host_list        *cl_pool[4][64];      /* closed host lists available to record, by host type */
+    UINT32                     cl_pool_count[4];
+    struct xs_host_alloc       *host_alloc_free[4];
+    struct xs_host_alloc       *host_alloc_retire_head[4];
+    struct xs_host_alloc       *host_alloc_retire_tail[4];
     LONG                       ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age,
                                ws_signals_held;      /* per frame, printed by FRAME_T */
     LONG                       desc_evictions, desc_evictions_old; /* paged heap evictions; of pages idle > 60 frames */
@@ -1277,6 +1280,11 @@ struct xs_device
     struct xs_linear_pool *linear_pool;
     SRWLOCK raw_mirror_lock; /* implicit root buffer creation, before dev->lock */
     UINT64 wbuf_changed_groups; /* dev->lock, changes since the last borrowed snapshot */
+    SRWLOCK fence_list_lock; /* leaf lock guarding live xs_fence list for device-removal poisoning */
+    struct xs_fence *fences_head;
+    volatile LONG fences_poisoned;
+    ID3D12Fence *removal_fence; /* never signaled; wakes removal_event on host device removal */
+    HANDLE removal_event;
 };
 void xs_linear_pool_release(struct xs_linear_pool *pool);
 void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size);
@@ -1791,6 +1799,9 @@ struct xs_fence
     D3D12_FENCE_FLAGS     flags;
     volatile UINT64       shadow_val;
     UINT64               *gpu_va_mem;
+    struct xs_fence      *list_prev;
+    struct xs_fence      *list_next;
+    bool                  in_device_list;
 };
 
 #define XS_INDIRECT_BATCH_RECORDS 256u
@@ -1835,6 +1846,9 @@ struct xs_cmd_alloc
     struct xs_device       *dev;
     D3D12_COMMAND_LIST_TYPE type;
     ID3D12CommandAllocator *host_alloc;
+    D3D12_COMMAND_LIST_TYPE host_type;
+    SRWLOCK                 alloc_lock;
+    struct xs_host_alloc   *pooled_alloc;
     BYTE                   *scratch_pool;
     UINT32                  scratch_used;
     UINT32                  scratch_cap;
@@ -1846,7 +1860,12 @@ struct xs_cmd_alloc
     UINT64 mirror_pages[192];
     struct xs_mirror_spill_ref *mirror_spills;
 };
+void xs_mirror_pages_release(struct xs_device *dev, UINT64 mirror_pages[192],
+        struct xs_mirror_spill_ref **mirror_spills);
+void xs_mirror_pages_handoff(struct xs_device *dev, struct xs_cmd_alloc *src,
+        UINT64 dst_pages[192], struct xs_mirror_spill_ref **dst_spills);
 void xs_mirror_pages_reset(struct xs_cmd_alloc *alloc);
+void xs_device_release_indirect_upload_list(struct xs_device *dev, struct xs_indirect_upload *uploads);
 void xs_mirror_pages_destroy(struct xs_device *dev);
 ID3D12Resource *xs_mirror_spill_backing(const struct xs_device *dev, UINT64 va, UINT64 *offset, UINT64 *available);
 
@@ -1866,6 +1885,8 @@ struct xs_host_list
     ID3D12GraphicsCommandList6 *list;
     LONG refcount;
     D3D12_COMMAND_LIST_TYPE type;
+    struct xs_host_alloc *host_alloc;
+    volatile LONG alloc_recording;
     struct xs_volatile_clear *volatile_clears;
     /* Paged-ring descriptor pages the tables bound while this piece was recorded: xbox page << 16 | host page at
      * the bind. A submission maps them again (queue.c xs_refresh_submit_pages): shaders read the page table when
@@ -1892,6 +1913,17 @@ struct xs_cl_part
 /* Work a title queue was given that cannot run yet (see queue.c "Queue order"). */
 struct xs_held;
 bool xs_waits_enabled(void);
+HRESULT xs_device_acquire_initial_host_alloc(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *alloc);
+HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *alloc);
+void xs_cmd_alloc_release_host(struct xs_cmd_alloc *alloc);
+void xs_cmd_alloc_set_host_name(struct xs_cmd_alloc *alloc, LPCWSTR name);
+HRESULT xs_device_open_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *alloc, ID3D12PipelineState *pso, struct xs_host_list **out);
+HRESULT xs_host_list_reopen(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        struct xs_cmd_alloc *alloc, ID3D12PipelineState *pso, struct xs_host_list *recording);
+HRESULT xs_host_list_close(struct xs_host_list *recording);
+void xs_host_list_release_alloc(struct xs_host_list *recording);
 HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
         ID3D12CommandAllocator *alloc, ID3D12PipelineState *pso, struct xs_host_list **out);
 void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recording);
@@ -2381,6 +2413,7 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+struct xs_resource *xs_va_lookup_addref(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
 bool xs_va_owns_range_locked(struct xs_device *dev, const struct xs_va_range *range,
         const struct xs_resource *owner, ID3D12Resource *image);
 bool xs_alias_trace_enabled(void);
@@ -2501,6 +2534,10 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
 void xs_desc_heap_release(struct xs_desc_heap *h);
 void xs_device_release_detached_heaps(struct xs_device *dev);
 void xs_release_texture_views_locked(struct xs_resource *res);
+UINT32 xs_desc_sweep_detached_fenced_chunk_locked(struct xs_device *dev, struct xs_desc_heap *det,
+        UINT32 base, UINT32 end, ULONGLONG now_ms, bool under_pressure);
+void xs_desc_get_detached_sweep_stats(const struct xs_device *dev,
+        LONG *evicted, LONG *remat, LONG *hold_cleared);
 UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx);
 bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_CPU_DESCRIPTOR_HANDLE *host_out);
@@ -2538,6 +2575,7 @@ bool xs_cmd_grow_indirect_upload(struct xs_cmd_alloc *alloc, const void *data, U
 HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
         struct xs_cmd_alloc *alloc, struct xs_pso *init_pso, REFIID riid, void **out);
 HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAGS flags, REFIID riid, void **out);
+void xs_device_poison_fences_on_removal(struct xs_device *dev);
 HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *blob, SIZE_T size, REFIID riid, void **out);
 HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);
 HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);

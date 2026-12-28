@@ -1585,13 +1585,16 @@ static void xs_pso_classify(struct xs_pso *p)
         p->pass_class |= XS_PASS_PROBE_RESOLVE;
     if (p->dev->screen_light.field && xs_blob_find(&p->cs, "CS_CacheScreenSpaceRadiance"))
         p->pass_class |= XS_PASS_RADIANCE;
+    if (p->dev->screen_light.shoulder.pipeline && xs_blob_find(&p->cs, "CS_TAA2_Resolve_"))
+        p->pass_class |= XS_PASS_HDR_OUTPUT;
     if (p->is_bvh_builder || p->pass_class)
     {
-        static LONG n_cls[5];
+        static LONG n_cls[6];
         UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 :
-                (p->pass_class & XS_PASS_RAY_MISS) ? 2 : (p->pass_class & XS_PASS_RADIANCE) ? 4 : 3;
+                (p->pass_class & XS_PASS_RAY_MISS) ? 2 : (p->pass_class & XS_PASS_RADIANCE) ? 4 :
+                (p->pass_class & XS_PASS_HDR_OUTPUT) ? 5 : 3;
         LONG n = InterlockedIncrement(&n_cls[c]);
-        static const char *const names[] = { "structure builder", "left out", "ray miss", "probe resolve", "radiance" };
+        static const char *const names[] = { "structure builder", "left out", "ray miss", "probe resolve", "radiance", "HDR output" };
         if (n <= 2 || !(n & (n - 1)))
             WARN("PASS_CLASS %s #%ld (%Iu bytes)%s\n", names[c], (long)n, (SIZE_T)p->cs.size,
                     xs_pso_left_out(p) ? ": never built, never run" : "");
@@ -5518,6 +5521,18 @@ static HRESULT WINAPI xs_dev_CreateMetaCommand(struct xs_device *dev, REFGUID id
 static HRESULT WINAPI xs_dev_CreateStateObject(struct xs_device *dev, const void *desc, REFIID riid, void **out) { return xs_state_obj_create(dev, riid, out); }
 static void WINAPI xs_dev_GetRaytracingASPrebuildInfo(struct xs_device *dev, const void *desc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *info)
 {
+    ID3D12Device5 *host;
+
+    if (info && xs_hw_rt_requested())
+    {
+        memset(info, 0, sizeof(*info));
+        if (desc && SUCCEEDED(ID3D12Device2_QueryInterface(dev->host_dev, &IID_ID3D12Device5, (void **)&host)))
+        {
+            ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(host, desc, info);
+            ID3D12Device5_Release(host);
+        }
+        return;
+    }
     if (info)
     {
         info->ResultDataMaxSizeInBytes = 65536;

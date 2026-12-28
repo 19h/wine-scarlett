@@ -682,6 +682,49 @@ static void capture_prepare_dirs(const char *dir)
     CreateDirectoryA(path, NULL);
 }
 
+/* The compiler corpus cannot describe a stage that was never compiled. Keep
+ * the original inputs at first captured bind, including excluded pipelines.
+ * The session ID is stable across repeated shots and independent of VA reuse. */
+LONG xs_capture_guest_pso(struct xs_pso *p)
+{
+    static LONG next_id;
+    const struct xs_shader_blob *stages[] = {&p->vs, &p->ps, &p->hs, &p->ds, &p->gs, &p->cs, &p->ms, &p->as};
+    static const char *names[] = {"vs", "ps", "hs", "ds", "gs", "cs", "ms", "as"};
+    const char *dir = XS_GETENV("XS_CORPUS_DIR");
+    const struct xs_root_sig *rs = p->rs;
+    char path[MAX_PATH], hex[65], line[768];
+    LONG id;
+    unsigned int i;
+    int len;
+
+    if (!dir || !*dir || strlen(dir) + 80 >= MAX_PATH) return 0;
+    if ((id = InterlockedCompareExchange(&p->capture_id, 0, 0))) return id;
+    EnterCriticalSection(&report_cs);
+    if (!(id = p->capture_id))
+    {
+        id = ++next_id;
+        capture_prepare_dirs(dir);
+        if (rs && rs->orig_blob && rs->orig_blob_size)
+        {
+            snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
+            write_file_once(path, rs->orig_blob, rs->orig_blob_size);
+        }
+        len = snprintf(line, sizeof(line), "{\"id\":%ld,\"rs\":\"%016I64x\"", id, rs ? rs->blob_hash : 0ull);
+        for (i = 0; i < ARRAY_SIZE(stages); ++i)
+        {
+            if (!stages[i]->size || !stages[i]->data) continue;
+            capture_one_blob(dir, stages[i]->data, stages[i]->size, hex);
+            len += snprintf(line + len, sizeof(line) - len, ",\"%s\":\"%s\"", names[i], hex);
+        }
+        len += snprintf(line + len, sizeof(line) - len, "}\n");
+        snprintf(path, sizeof(path), "%s\\bindings.jsonl", dir);
+        capture_append_line(path, line, len);
+        InterlockedExchange(&p->capture_id, id);
+    }
+    LeaveCriticalSection(&report_cs);
+    return id;
+}
+
 /* XS_CORPUS_DIR: record a compute or mesh pipeline the worker actually builds.
  * used-pso.jsonl is the replay manifest. used-compute.jsonl stays the compute subset. */
 void xs_capture_observed_pso(struct xs_pso *p)
@@ -774,39 +817,32 @@ void xs_capture_used_compute(struct xs_pso *p)
 static void corpus_capture(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, UINT64 h0, UINT64 h1)
 {
-    static UINT64 *seen;
-    static UINT32 seen_cap;
-    static int init = -1;
-    static char dir[MAX_PATH];
+    struct entry { UINT64 h0, h1; struct entry *next; };
+    static struct entry **seen;
+    struct entry *item;
+    const char *dir = XS_GETENV("XS_CORPUS_DIR");
     char hex[65], path[MAX_PATH + 96], line[512];
     UINT32 slot;
     int len;
 
-    if (init < 0)
-    {
-        const char *e = getenv("XS_CORPUS_DIR");
-        init = 0;
-        if (e && e[0] && strlen(e) < sizeof(dir) - 16)
-        {
-            strcpy(dir, e);
-            CreateDirectoryA(dir, NULL);
-            snprintf(path, sizeof(path), "%s\\blobs", dir); CreateDirectoryA(path, NULL);
-            snprintf(path, sizeof(path), "%s\\rs", dir); CreateDirectoryA(path, NULL);
-            init = 1;
-        }
-    }
-    if (!init) return;
-
+    if (!dir || !*dir || strlen(dir) + 80 >= MAX_PATH) return;
+    /* A long interactive run can exceed the old fixed probing table.
+     * Serialize first-use setup and compare both halves of each key. */
     EnterCriticalSection(&report_cs);
     if (!seen)
     {
-        seen_cap = 1u << 16;
-        seen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, seen_cap * sizeof(*seen));
+        capture_prepare_dirs(dir);
+        seen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 65536 * sizeof(*seen));
     }
     if (!seen) goto done;
-    for (slot = (UINT32)(h0 ^ h1) & (seen_cap - 1); seen[slot]; slot = (slot + 1) & (seen_cap - 1))
-        if (seen[slot] == (h0 ^ h1)) goto done;
-    seen[slot] = h0 ^ h1;
+    slot = (h0 ^ h1) & 0xffff;
+    for (item = seen[slot]; item; item = item->next)
+        if (item->h0 == h0 && item->h1 == h1) goto done;
+    if (!(item = HeapAlloc(GetProcessHeap(), 0, sizeof(*item)))) goto done;
+    item->h0 = h0;
+    item->h1 = h1;
+    item->next = seen[slot];
+    seen[slot] = item;
 
     xs_sha256_hex(bytecode, size, hex);
     snprintf(path, sizeof(path), "%s\\blobs\\%s.bin", dir, hex);
@@ -1082,6 +1118,7 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
         h1 ^= 0x5853434241544300ull | rs->compute_batch_dwords;
         if (rs->compute_batch_cbv) h1 ^= 0xad642ee886ae1a7bull;
         if (xyz) h1 ^= 0xb60c3392e17a453full;
+        corpus_capture(bytecode, size, XS_STAGE_CS, rs, flags, h0, h1);
         if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
         {
             __atomic_fetch_add(&xs_shader_stat_disk_hits, 1, __ATOMIC_RELAXED);
@@ -1144,6 +1181,7 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
             h0 = (h0 ^ layout[i]) * 1099511628211ull;
             h1 ^= (UINT64)layout[i] + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
         }
+        corpus_capture(bytecode, size, stage, rs, flags, h0, h1);
         if (cache_disk_lookup(h0, h1, &cached, &bytes))
         {
             if (((const UINT32 *)cached)[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR

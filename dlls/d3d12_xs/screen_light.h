@@ -29,7 +29,7 @@ struct xs_screen_pass
 
 struct xs_screen_light
 {
-    struct xs_screen_pass gather, visibility, resolve;
+    struct xs_screen_pass gather, visibility, resolve, key, shoulder;
     ID3D12Resource *field;
 };
 

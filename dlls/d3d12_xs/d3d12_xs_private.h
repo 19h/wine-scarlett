@@ -61,6 +61,12 @@
 #define XS_DESC_INC_RTV         112u
 #define XS_DESC_INC_DSV         128u
 
+static inline bool xs_hw_rt_requested(void)
+{
+    const char *option = XS_GETENV("XS_HW_RT");
+    return option && !strcmp(option, "1");
+}
+
 static inline bool xs_host_has_inline_sampler_slots(ID3D12Device2 *device)
 {
     BOOL supported = FALSE;
@@ -982,6 +988,7 @@ struct xs_device
     struct xs_stage_cache_entry stage_cache[XS_STAGE_CACHE_SIZE];
     /* XS_DUMP_TARGETS (debug): textures used as targets during the frame being collected (queue.c xs_dump_targets) */
     volatile LONG              dump_collect;
+    volatile LONG              capture_present;
     SRWLOCK                    dump_present_lock, dump_set_lock;
     struct xs_cmd_queue       *dump_owner;
     struct xs_resource        *dump_set[768];
@@ -1786,6 +1793,7 @@ struct xs_pso
     bool                             is_dlssg_hudless_pso;
     UINT32                           table_slot_max[XS_PSO_MAX_TABLES];
     UINT64                           table_slot_mask[XS_PSO_MAX_TABLES][XS_PSO_SLOT_WORDS];
+    LONG                             capture_id;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -2112,6 +2120,7 @@ struct xs_cmd_list
     struct xs_resource         *dlssg_rt0;
     UINT32                      dump_nrt, dump_rt_gen, dump_logged_rt_gen;
     const struct xs_pso        *dump_logged_pso;
+    UINT64                      dump_logged_frame;
     D3D12_COMMAND_LIST_TYPE     host_type;
     /* state the title set that a new host list needs again after a cut */
     D3D12_INDEX_BUFFER_VIEW     cur_ib_view;
@@ -2293,6 +2302,10 @@ struct xs_cmd_queue
     LONG                        gp_subs, gp_pending;
 #define XS_GP_RING 8192
     UINT64                   present_fence_val;
+    UINT64                   capture_frame;
+    bool                     capture_active;
+    UINT64                   capture_notice_until;
+    const char              *capture_notice;
     HANDLE                   present_event;
     UINT64                   present_count;
     /* Pre-submit XMem placed texture/buffer upload state (per-queue ring: zero cross-queue fence deadlocks!) */
@@ -2449,6 +2462,7 @@ bool xs_bvh_builder_enabled(void);
 #define XS_PASS_RAY_MISS      0x02u  /* CS_RayMiss_<hash>: dropped for the opaque and transparent layers */
 #define XS_PASS_PROBE_RESOLVE 0x04u  /* CS_ScreenProbes_TemporalResolve: the indirect-light stand-in follows it */
 #define XS_PASS_RADIANCE      0x08u  /* CS_CacheScreenSpaceRadiance: outgoing light from visible surfaces */
+#define XS_PASS_HDR_OUTPUT    0x10u  /* Resolved scene colour before bloom and metering */
 void xs_release_light_views(struct xs_resource *resource);
 bool xs_pso_left_out(const struct xs_pso *p);
 bool xs_single_queue_mode(void);

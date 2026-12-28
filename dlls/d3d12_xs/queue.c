@@ -21,6 +21,7 @@
 #include "d3d12_xs_private.h"
 #include "vkd3d.h"
 #include "wine/exception.h"
+#include "wine/unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -276,6 +277,29 @@ static bool begin_present_copy_locked(struct xs_cmd_queue *q, struct xs_present_
     }
 }
 
+/* Bracket one submitted frame, including its initial GPU resources. Do not
+ * start until the previous present has actually passed the queue fence. */
+static void xs_capture_boundary(struct xs_cmd_queue *q, bool signalled)
+{
+    HRESULT (WINAPI *wait_present)(IDXGISwapChain3 *);
+    UINT64 frame = q->capture_active ? 0 : q->capture_frame;
+    bool complete = signalled && wait_queue_fence(q->present_fence, q->present_fence_val, q->present_event);
+    bool ok;
+
+    wait_present = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIWaitForPresentSubmission");
+    complete = complete && wait_present && SUCCEEDED(wait_present(q->swapchain));
+    ok = (!frame || (complete && frame == q->present_count + 1))
+            && !__wine_init_unix_call() && !WINE_UNIX_CALL(0, &frame);
+    WARN("REPLAY_CAPTURE f=%I64u %s fence=%u ok=%u\n", q->capture_frame, frame ? "start" : "end", complete, ok);
+    q->capture_active = frame && ok;
+    if (!q->capture_active)
+    {
+        q->capture_frame = 0;
+        q->capture_notice = ok && complete ? "REPLAY SAVED" : "REPLAY FAILED";
+        q->capture_notice_until = GetTickCount64() + 5000;
+    }
+}
+
 static void mark_present_source_locked(struct xs_cmd_queue *q, struct xs_present_slot *slot, struct xs_resource *source)
 {
     IUnknown_AddRef((IUnknown *)source);
@@ -283,7 +307,11 @@ static void mark_present_source_locked(struct xs_cmd_queue *q, struct xs_present
     slot->source = source;
     slot->fence_value = ++q->present_fence_val;
     if (FAILED(ID3D12CommandQueue_Signal(xs_dlssg_queue_for_present(q), q->present_fence, slot->fence_value)))
+    {
         WARN("Failed to signal presentation fence value %I64u.\n", slot->fence_value);
+        if (q->capture_frame) xs_capture_boundary(q, false);
+    }
+    else if (q->capture_frame) xs_capture_boundary(q, true);
 }
 
 /* The collection of a sync (mapped buffers, static views, textures) on a thread of its own, while the submitting
@@ -779,6 +807,7 @@ static void xs_dump_end_collection(struct xs_device *dev)
 {
     AcquireSRWLockExclusive(&dev->dump_set_lock);
     dev->dump_collect = 0;
+    dev->capture_present = 0;
     ReleaseSRWLockExclusive(&dev->dump_set_lock);
 }
 
@@ -5570,8 +5599,9 @@ static HRESULT WINAPI xs_cq_ClearPageMappingsX(struct xs_cmd_queue *q, UINT64 d,
  * directory of these into pictures. */
 /* A number with a leading '+' counts frames from the first frame of the 3D world (which starts at a different frame
  * in every run): XS_DUMP_TARGETS=+3,+60,1900. */
-static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
+static bool xs_dump_frame_wanted(struct xs_cmd_queue *q, UINT64 frame)
 {
+    struct xs_device *dev = q->dev;
     static UINT64 frames[256], first_3d;
     static bool rel[ARRAY_SIZE(frames)];
     static int n = -1;
@@ -5612,9 +5642,11 @@ static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
             second = 0;
             return true;
         }
-        if (have_trigger && GetFileAttributesW(trigger) != INVALID_FILE_ATTRIBUTES)
+        if (have_trigger && GetFileAttributesW(trigger) != INVALID_FILE_ATTRIBUTES && DeleteFileW(trigger))
         {
-            DeleteFileW(trigger);
+            if (XS_GETENV("XS_CAPTURE_LAYER") && !q->capture_frame) q->capture_frame = frame;
+            q->capture_notice = "CAPTURING";
+            q->capture_notice_until = GetTickCount64() + 5000;
             WARN("DUMP_TRIGGER at frame %I64u\n", frame);
             second = frame + 1;
             return true;
@@ -5627,11 +5659,11 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
 {
     LONG i;
     /* A = indirect arguments, B = small buffers from the requested descriptor tables. */
-    if (!dev || !res || !dev->dump_collect || !res->host_res
+    if (!dev || !res || (!dev->dump_collect && !(kind == 'P' && dev->capture_present)) || !res->host_res
             || (!selected && XS_GETENV("XS_DUMP_PASSES"))
             || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A' && kind != 'B' && kind != 'I')) return;
     AcquireSRWLockExclusive(&dev->dump_set_lock);
-    if (!dev->dump_collect)
+    if (!dev->dump_collect && !(kind == 'P' && dev->capture_present))
     {
         ReleaseSRWLockExclusive(&dev->dump_set_lock);
         return;
@@ -5650,7 +5682,7 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
     ReleaseSRWLockExclusive(&dev->dump_set_lock);
 }
 
-static void xs_dump_targets(struct xs_cmd_queue *q)
+static bool xs_dump_targets(struct xs_cmd_queue *q)
 {
     struct xs_device *dev = q->dev;
     struct item { ID3D12Resource *buf; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp; UINT rows; UINT64 total, buf_off, va;
@@ -5667,22 +5699,22 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
     LONG i, n = dev->dump_count, k = 0, written = 0;
     char trailing;
 
-    if (n <= 0 || !q->host_queue) return;
+    if (n <= 0 || !q->host_queue) return false;
     if (present_region)
     {
         if (sscanf(present_region, "%u,%u,%u,%u%c", &present_box.left, &present_box.top,
                 &present_box.right, &present_box.bottom, &trailing) != 4
-                || present_box.right <= present_box.left || present_box.bottom <= present_box.top) return;
+                || present_box.right <= present_box.left || present_box.bottom <= present_box.top) return false;
         present_box.back = 1;
     }
     if (region)
     {
         if (sscanf(region, "%u,%u,%u,%u%c", &box.left, &box.top, &box.right, &box.bottom, &trailing) != 4
                 || box.right <= box.left || box.bottom <= box.top)
-            return;
+            return false;
         box.back = 1;
     }
-    if (!(it = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*it)))) return;
+    if (!(it = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*it)))) return false;
     if (FAILED(ID3D12Device2_CreateCommandAllocator(dev->host_dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
             &IID_ID3D12CommandAllocator, (void **)&alloc))
             || FAILED(ID3D12Device2_CreateCommandList(dev->host_dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, NULL,
@@ -5847,7 +5879,9 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
             f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
             if (f != INVALID_HANDLE_VALUE)
             {
-                if (t->is_buf) WriteFile(f, p, (DWORD)t->total, &done, NULL);
+                bool saved;
+                if (t->is_buf) saved = t->total <= MAXDWORD && WriteFile(f, p, (DWORD)t->total, &done, NULL)
+                        && done == t->total;
                 else
                 {
                     /* a volume is written whole, slice after slice (rows x pitch bytes each, see "depth=" of its
@@ -5858,10 +5892,11 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
                         bytes *= t->fp.Footprint.Depth;
                         if (bytes > t->total) bytes = t->total;
                     }
-                    WriteFile(f, (const BYTE *)p + t->fp.Offset, (DWORD)bytes, &done, NULL);
+                    saved = bytes <= MAXDWORD && WriteFile(f, (const BYTE *)p + t->fp.Offset, (DWORD)bytes, &done, NULL)
+                            && done == bytes;
                 }
                 CloseHandle(f);
-                ++written;
+                if (saved) ++written;
             }
             ID3D12Resource_Unmap(t->buf, 0, NULL);
         }
@@ -5874,6 +5909,7 @@ done:
     if (cl) ID3D12GraphicsCommandList_Release(cl);
     if (alloc) ID3D12CommandAllocator_Release(alloc);
     HeapFree(GetProcessHeap(), 0, it);
+    return written == n;
 }
 
 /* ---- XS_PSO_OVERLAY=1 (debug) -----------------------------------------------------------------------------------
@@ -6449,14 +6485,26 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
             if (plane_count && planes && planes[0].ResourceCount && planes[0].ppResources)
                 xs_dump_note_target(q->dev, planes[0].ppResources[0], 'P', true);
             xs_dump_end_collection(q->dev);
-            xs_dump_targets(q);
+            if (!xs_dump_targets(q))
+            {
+                q->capture_notice = "FRAME FAILED";
+                q->capture_notice_until = GetTickCount64() + 5000;
+            }
+            else if (!XS_GETENV("XS_CAPTURE_LAYER") && XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
+            {
+                q->capture_notice = "FRAME SAVED";
+                q->capture_notice_until = GetTickCount64() + 5000;
+            }
             xs_dump_release_targets(q->dev);
         }
-        if (!q->dev->dump_owner && xs_dump_frame_wanted(q->dev, q->present_count + 1))
+        if (!q->dev->dump_owner && xs_dump_frame_wanted(q, q->present_count + 1))
         {
             q->dev->dump_owner = q;
             AcquireSRWLockExclusive(&q->dev->dump_set_lock);
-            q->dev->dump_collect = 1;
+            /* The target debugger disables batching and residency sweeps.
+             * A player capture needs the ordinary execution paths intact. */
+            if (XS_GETENV("XS_CAPTURE_PRESENT_ONLY")) q->dev->capture_present = 1;
+            else q->dev->dump_collect = 1;
             ReleaseSRWLockExclusive(&q->dev->dump_set_lock);
         }
         ReleaseSRWLockExclusive(&q->dev->dump_present_lock);

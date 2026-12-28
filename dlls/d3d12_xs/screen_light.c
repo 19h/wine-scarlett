@@ -73,11 +73,11 @@ static const char visibility_cs[] =
     "RWTexture2D<uint> light : register(u0);\n"
     "RWByteAddressBuffer field : register(u1);\n"
     "cbuffer parameters : register(b0) { uint width, height, frame, taps; };\n"
-    "groupshared float3 sums[32];\n"
+    "groupshared float4 sums[32];\n"
     "[numthreads(8,4,1)]\n"
     "void main(uint lane : SV_GroupIndex)\n"
     "{\n"
-    "    float3 s = 0.0;\n"
+    "    float4 s = 0.0;\n"
     "    for (uint i = lane; i < taps; i += 32)\n"
     "    {\n"
     "        float2 uv = (float2(i % 32, i / 32) + 0.5) / float2(32.0, 18.0);\n"
@@ -86,7 +86,8 @@ static const char visibility_cs[] =
     "        uint bits = light[xy];\n"
     "        uint3 m = uint3(bits, bits >> 9, bits >> 18) & 511;\n"
     "        float y = dot((float3)m, float3(0.2126, 0.7152, 0.0722)) * exp2((float)(bits >> 27) - 24.0);\n"
-    "        s += float3(z > 0.0 ? smoothstep(6.0, 12.0, z) : 1.0, y, y * y);\n"
+    "        s += float4(z > 0.0 ? smoothstep(6.0, 12.0, z) : 1.0, y, y * y,\n"
+    "                    z > 0.0 ? smoothstep(9.0, 18.0, z) : 1.0);\n"
     "    }\n"
     "    sums[lane] = s;\n"
     "    GroupMemoryBarrierWithGroupSync();\n"
@@ -95,7 +96,10 @@ static const char visibility_cs[] =
     "        for (uint i = 1; i < 32; ++i) s += sums[i];\n"
     "        s /= taps;\n"
     "        float participation = s.y * s.y / max(s.z, 1e-12);\n"
-    "        field.Store(16 * 145, asuint(saturate(1.0 - 16.0 * s.x - 4.0 * participation)));\n"
+    "        float guard = saturate(1.0 - 16.0 * s.x - 4.0 * participation);\n"
+    "        float room = (1.0 - smoothstep(0.08, 0.38, s.w)) * (1.0 - smoothstep(0.15, 0.55, participation));\n"
+    "        field.Store4(16 * 145, uint4(asuint(guard), frame, width, height));\n"
+    "        field.Store(16 * 146, asuint(room));\n"
     "    }\n"
     "}\n";
 
@@ -158,10 +162,64 @@ static const char resolve_cs[] =
     "    light[id.xy] = m.x | (m.y << 9) | (m.z << 18) | (e << 27);\n"
     "}\n";
 
+/* The scene colour branch of the temporal resolve feeds bloom and
+ * metering. Measure local scene keys in log space before touching it.
+ * The separate history and all alpha values must survive unchanged. */
+static const char key_cs[] =
+    "Texture2D<float4> scene : register(t0);\n"
+    "RWByteAddressBuffer field : register(u0);\n"
+    "cbuffer parameters : register(b0) { uint width, height, frame, taps; };\n"
+    "[numthreads(8, 4, 1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "    float l = 0.0;\n"
+    "    for (uint i = 0; i < taps; ++i)\n"
+    "    {\n"
+    "        float2 uv = (id.xy + (float2(i % 8, i / 8) + 0.5) / 8.0) / float2(64, 36);\n"
+    "        float3 rgb = scene.Load(int3(uint2(uv * float2(width, height)), 0)).rgb;\n"
+    "        l += log2(clamp(dot(rgb, float3(0.2126, 0.7152, 0.0722)), 1e-5, 65504.0));\n"
+    "    }\n"
+    "    field.Store(16 * 147 + 4 * (id.y * 64 + id.x), asuint(l / taps));\n"
+    "}\n";
+
+/* Bright specks against dark surfaces have little support in the local
+ * geometric mean. Use a softer shoulder for broad, bright openings.
+ * Blend the exposure scales in stops to avoid leaking very bright values
+ * through fractional coverage at the edge of an enclosed view. */
+static const char shoulder_cs[] =
+    "RWTexture2D<float4> scene : register(u0);\n"
+    "ByteAddressBuffer field : register(t1);\n"
+    "cbuffer parameters : register(b0) { uint width, height, frame, taps; };\n"
+    "float key(uint2 p) { return asfloat(field.Load(16 * 147 + 4 * (p.y * 64 + p.x))); }\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "    if (id.x >= width || id.y >= height) return;\n"
+    "    uint4 stamp = field.Load4(16 * 144);\n"
+    "    if (stamp.w != 1 || frame - stamp.z > 2 || stamp.x * 2 != width || stamp.y * 2 != height) return;\n"
+    "    uint4 info = field.Load4(16 * 145);\n"
+    "    if (info.z != width || info.w != height || frame - info.y > 1) return;\n"
+    "    float closed = asfloat(field.Load(16 * 146));\n"
+    "    if (!(closed > 0.0)) return;\n"
+    "    float4 c = scene[id.xy];\n"
+    "    float y = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));\n"
+    "    if (!(y > 0.0 && y <= 65504.0)) return;\n"
+    "    float2 pos = clamp((id.xy + 0.5) * float2(64, 36) / float2(width, height) - 0.5, 0.0, float2(63, 35));\n"
+    "    uint2 a = uint2(pos), b = min(a + 1, uint2(63, 35));\n"
+    "    float2 t = frac(pos);\n"
+    "    float base = exp2(lerp(lerp(key(a), key(uint2(b.x,a.y)), t.x),\n"
+    "                          lerp(key(uint2(a.x,b.y)), key(b), t.x), t.y));\n"
+    "    float knee = clamp(3.0 * base, 0.006, 0.09);\n"
+    "    float raised = y * (1.0 + 1.5 / (1.0 + y / 0.004));\n"
+    "    float excess = max(raised - knee, 0.0);\n"
+    "    float outY = min(raised, knee) + knee * log2(1.0 + excess / knee) * 0.69314718;\n"
+    "    scene[id.xy] = float4(c.rgb * exp2(closed * log2(outY / y)), c.a);\n"
+    "}\n";
+
 static HRESULT create_pass(struct xs_screen_pass *pass, ID3D12Device *device, const char *source,
         PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize, pD3DCompile compile)
 {
-    BOOL gather = source == gather_cs, resolve = source == resolve_cs;
+    BOOL gather = source == gather_cs || source == key_cs, resolve = source == resolve_cs || source == shoulder_cs;
     const D3D12_DESCRIPTOR_RANGE ranges[] =
     {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
@@ -197,6 +255,10 @@ static HRESULT create_pass(struct xs_screen_pass *pass, ID3D12Device *device, co
 void xs_screen_light_cleanup(struct xs_screen_light *light)
 {
     if (light->field) ID3D12Resource_Release(light->field);
+    if (light->key.pipeline) ID3D12PipelineState_Release(light->key.pipeline);
+    if (light->key.root) ID3D12RootSignature_Release(light->key.root);
+    if (light->shoulder.pipeline) ID3D12PipelineState_Release(light->shoulder.pipeline);
+    if (light->shoulder.root) ID3D12RootSignature_Release(light->shoulder.root);
     if (light->resolve.pipeline) ID3D12PipelineState_Release(light->resolve.pipeline);
     if (light->resolve.root) ID3D12RootSignature_Release(light->resolve.root);
     if (light->visibility.pipeline) ID3D12PipelineState_Release(light->visibility.pipeline);
@@ -211,7 +273,7 @@ HRESULT xs_screen_light_init(struct xs_screen_light *light, ID3D12Device *device
 {
     const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-            .Width = (16 * 9 + 2) * 16, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+            .Width = 147 * 16 + 64 * 36 * 4, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
             .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     HMODULE module;
@@ -225,6 +287,16 @@ HRESULT xs_screen_light_init(struct xs_screen_light *light, ID3D12Device *device
             && SUCCEEDED(hr = create_pass(&light->resolve, device, resolve_cs, serialize, compile)))
         hr = ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, NULL, &IID_ID3D12Resource, (void **)&light->field);
+    if (SUCCEEDED(hr))
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {.Format = DXGI_FORMAT_R16G16B16A16_FLOAT};
+        const UINT flags = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+
+        if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
+                && (support.Support2 & flags) == flags
+                && SUCCEEDED(create_pass(&light->key, device, key_cs, serialize, compile)))
+            create_pass(&light->shoulder, device, shoulder_cs, serialize, compile);
+    }
     FreeLibrary(module);
     if (FAILED(hr)) xs_screen_light_cleanup(light);
     return hr;
@@ -243,6 +315,7 @@ HRESULT xs_screen_light_views(ID3D12Device *device, ID3D12Resource *source,
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
     HRESULT hr;
 
+    if (source == target) srv.Format = uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src.DepthOrArraySize != 1
             || src.MipLevels != 1 || src.SampleDesc.Count != 1 || (src.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
             || !(src.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
@@ -253,7 +326,7 @@ HRESULT xs_screen_light_views(ID3D12Device *device, ID3D12Resource *source,
         D3D12_RESOURCE_DESC dst = ID3D12Resource_GetDesc(target);
         if (dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst.DepthOrArraySize != 1
                 || dst.MipLevels != 1 || dst.SampleDesc.Count != 1 || src.Width != dst.Width || src.Height != dst.Height
-                || (dst.Format != DXGI_FORMAT_R32_TYPELESS && dst.Format != DXGI_FORMAT_R32_UINT)
+                || (dst.Format != uav.Format && !(source != target && dst.Format == DXGI_FORMAT_R32_TYPELESS))
                 || !(dst.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
             return E_INVALIDARG;
     }
@@ -276,7 +349,9 @@ void xs_screen_light_record(const struct xs_screen_light *light, ID3D12GraphicsC
 {
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    const struct xs_screen_pass *pass = target ? &light->visibility : &light->gather;
+    BOOL hdr = source == target;
+    const struct xs_screen_pass *pass = hdr ? &light->key : target ? &light->visibility : &light->gather;
+    const struct xs_screen_pass *finish = hdr ? &light->shoulder : &light->resolve;
     D3D12_GPU_VIRTUAL_ADDRESS field = ID3D12Resource_GetGPUVirtualAddress(light->field);
     D3D12_RESOURCE_DESC src = ID3D12Resource_GetDesc(source);
     UINT constants[4] = {(UINT)src.Width, src.Height, frame, target ? 32 * 18 : 48 * 27};
@@ -287,7 +362,8 @@ void xs_screen_light_record(const struct xs_screen_light *light, ID3D12GraphicsC
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV.pResource = target},
     };
 
-    ID3D12GraphicsCommandList_ResourceBarrier(list, target ? 3 : 2, barriers);
+    if (hdr) constants[3] = 64;
+    ID3D12GraphicsCommandList_ResourceBarrier(list, target && !hdr ? 3 : 2, barriers);
     ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &views);
     ID3D12GraphicsCommandList_SetComputeRootSignature(list, pass->root);
     ID3D12GraphicsCommandList_SetPipelineState(list, pass->pipeline);
@@ -295,19 +371,29 @@ void xs_screen_light_record(const struct xs_screen_light *light, ID3D12GraphicsC
     ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 1,
             ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(views));
     ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 2, field);
-    ID3D12GraphicsCommandList_Dispatch(list, target ? 1 : 2, target ? 1 : 3, 1);
+    ID3D12GraphicsCommandList_Dispatch(list, hdr ? 8 : target ? 1 : 2, hdr ? 9 : target ? 1 : 3, 1);
     barriers[1].Transition.StateBefore = write;
     barriers[1].Transition.StateAfter = read;
     if (target)
     {
-        ID3D12GraphicsCommandList_ResourceBarrier(list, 2, barriers + 1);
-        ID3D12GraphicsCommandList_SetComputeRootSignature(list, light->resolve.root);
-        ID3D12GraphicsCommandList_SetPipelineState(list, light->resolve.pipeline);
+        if (hdr)
+        {
+            barriers[0].Transition.StateBefore = read;
+            barriers[0].Transition.StateAfter = write;
+        }
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 2, barriers + (hdr ? 0 : 1));
+        ID3D12GraphicsCommandList_SetComputeRootSignature(list, finish->root);
+        ID3D12GraphicsCommandList_SetPipelineState(list, finish->pipeline);
         ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 0, 4, constants, 0);
         ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 1,
                 ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(views));
         ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(list, 2, field);
         ID3D12GraphicsCommandList_Dispatch(list, (constants[0] + 7) / 8, (constants[1] + 7) / 8, 1);
+        if (hdr)
+        {
+            ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barriers[2]);
+            return;
+        }
         barriers[1] = barriers[2];
     }
     barriers[0].Transition.StateBefore = read;

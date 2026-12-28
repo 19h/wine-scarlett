@@ -15362,7 +15362,8 @@ HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PRO
 
     cv_ptr = sanitize_clear_value(&clean, clear_val, &cv_tmp);
     hr = xs_alloc_title_resource(dev, r, &hp, heap_flags & ~(D3D12_HEAP_FLAG_ALLOW_DISPLAY | 0xffff0000u),
-            &clean, init_state, cv_ptr, !(heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY));
+            &clean, init_state, cv_ptr, !(heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY)
+            && !(xs_hw_rt_requested() && init_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE));
     if (FAILED(hr))
     {
         WARN("host CreateCommittedResource(dim=%u, fmt=%u, w=%llu, h=%u, flags=%#x) failed hr=%#x\n",
@@ -15374,7 +15375,8 @@ HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PRO
         r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
         r->xbox_va = r->host_va;
         xs_va_register(dev, r);
-        if (hp.Type == D3D12_HEAP_TYPE_DEFAULT && clean.Width > 0)
+        if (hp.Type == D3D12_HEAP_TYPE_DEFAULT && clean.Width > 0
+                && !(xs_hw_rt_requested() && init_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE))
             xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
     }
     /* Honor title __XMemAllocationHooks__ for Scarlett displayable committed resources (e.g. swapchain pools) */

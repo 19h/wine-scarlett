@@ -675,8 +675,11 @@ void xs_hud_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D12Resource *b
         snprintf(buf, sizeof(buf), "AVG%5.1f P99%5.1f F#%I64u", avg_ms, p99_ms,
                 (unsigned long long)(f.frame_num ? f.frame_num : q->present_count));
         hud_draw_text(&c, rx, y, scale, col_v, buf);
-        snprintf(buf, sizeof(buf), "%ux%u [%s]", q->sc_width, q->sc_height,
-                keepalive ? "PSO-WAIT" : (in3d >= 2 ? "3D" : (in3d == 1 ? "WORLD" : "LOAD")));
+        if (q->capture_notice && GetTickCount64() < q->capture_notice_until)
+            snprintf(buf, sizeof(buf), "F7 %s", q->capture_notice);
+        else
+            snprintf(buf, sizeof(buf), "%ux%u [%s]", q->sc_width, q->sc_height,
+                    keepalive ? "PSO-WAIT" : (in3d >= 2 ? "3D" : (in3d == 1 ? "WORLD" : "LOAD")));
         x = hud_draw_text(&c, rx, y + row_h, scale,
                 keepalive ? col_bad : (in3d >= 2 ? col_good : col_warn), buf);
         if (f.gpu_prof_active)

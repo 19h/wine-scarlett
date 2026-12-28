@@ -765,7 +765,7 @@ static void xs_dbg_kind_check(struct xs_cmd_list *cl)
 static bool xs_dump_targets_wanted(void)
 {
     static int on = -1;
-    if (on < 0) on = XS_GETENV("XS_DUMP_TARGETS") ? 1 : 0;
+    if (on < 0) on = XS_GETENV("XS_DUMP_TARGETS") && !XS_GETENV("XS_CAPTURE_PRESENT_ONLY");
     return on;
 }
 
@@ -909,7 +909,7 @@ static bool xs_dump_pass_matches(const char *filter, UINT32 primary, UINT32 frag
 static void xs_dump_pass(struct xs_cmd_list *cl)
 {
     static LONG s_seq;
-    const struct xs_pso *p = cl->cur_pso;
+    struct xs_pso *p = cl->cur_pso;
     struct xs_desc_heap *h = cl->bound_srv_heap;
     const UINT8 *kind = p->is_compute ? cl->cmp_root_kind : cl->gfx_root_kind;
     const UINT32 *tbl = p->is_compute ? cl->dbg_cmp_tbl_idx : cl->dbg_gfx_tbl_idx;
@@ -921,11 +921,23 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
     int o;
     LONG seq;
 
-    if (cl->dump_logged_pso == p && cl->dump_logged_rt_gen == cl->dump_rt_gen) return;
+    if (cl->dump_logged_pso == p && cl->dump_logged_rt_gen == cl->dump_rt_gen
+            && cl->dump_logged_frame == cl->dev->dbg_present_count) return;
+    cl->dump_logged_frame = cl->dev->dbg_present_count;
     cl->dump_logged_pso = p;
     cl->dump_logged_rt_gen = cl->dump_rt_gen;
     primary = xs_blob_tag(p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs);
     fragment = xs_blob_tag(&p->ps);
+    if (XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
+    {
+        LONG ready = InterlockedCompareExchange(&p->compile_done, 0, 0);
+        LONG id = xs_capture_guest_pso(p);
+        WARN("CAPTURE_PSO f=%I64u cl=%p pso=%p id=%ld stage=%s sh=%08x/%08x rs=%016I64x ready=%ld failed=%u unsafe=%u timeout=%ld\n",
+                cl->dev->dbg_present_count + 1, cl, p, id, p->is_compute ? "cs" : p->is_mesh ? "ms" : "vs",
+                primary, fragment, p->rs ? p->rs->blob_hash : 0ull, ready, ready && p->compile_failed,
+                ready && p->unsafe, p->wait_gave_up);
+        return;
+    }
     filter = XS_GETENV("XS_DUMP_PASSES");
     if (filter && !xs_dump_pass_matches(filter, primary, fragment)) return;
     if ((seq = InterlockedIncrement(&s_seq)) > 40000) return;
@@ -1268,13 +1280,26 @@ static void xs_eiprobe_note_compute(struct xs_cmd_list *cl)
 
 static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl);
 
+/* A draw which never acquired a host PSO is invisible to Vulkan capture.
+ * Preserve its guest identity and reason alongside the submitted work. */
+static void xs_capture_missing_pso(struct xs_cmd_list *cl, const char *reason)
+{
+    struct xs_pso *p = cl->cur_pso;
+
+    if (!cl->dev || !cl->dev->capture_present) return;
+    WARN("CAPTURE_DROP f=%I64u cl=%p pso=%p reason=%s sh=%08x/%08x ready=%ld timeout=%ld\n",
+            cl->dev->dbg_present_count + 1, cl, p, reason,
+            xs_blob_tag(p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs),
+            xs_blob_tag(&p->ps), p->compile_done, p->wait_gave_up);
+}
+
 static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
 {
     ID3D12PipelineState *hp;
     UINT32 quad_mask = 0xf;
     bool want_rect, dynamic;
     if (!cl->host_cl || !cl->cur_pso) return false;
-    if (cl->dev && cl->dev->dump_collect) xs_dump_pass(cl);
+    if (cl->dev && (cl->dev->dump_collect || cl->dev->capture_present)) xs_dump_pass(cl);
     if (cl->cur_pso->is_compute && xs_eiprobe_enabled()) xs_eiprobe_note_compute(cl);
     if (cl->cur_pso->unsafe && xs_shader_strict_mode())
     {
@@ -1283,11 +1308,13 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
         LONG n = InterlockedIncrement(&skipped);
         if (!(n & (n - 1)))
             WARN("XS_STRICT: skipped %ld draw(s)/dispatch(es) using unsafe PSOs so far\n", (long)n);
+        xs_capture_missing_pso(cl, "strict");
         return false;
     }
     if (xs_pso_left_out(cl->cur_pso))
     {
         /* a pass that is left out on purpose (see xs_pso_classify): not a dropped draw */
+        xs_capture_missing_pso(cl, "excluded");
         if (cl->dev) InterlockedIncrement(&cl->dev->frame_left_out);
         return false;
     }
@@ -1348,7 +1375,11 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
             cl->dev->set_quad_mask((ID3D12GraphicsCommandList *)cl->host_cl, cl->cur_gfx_rs->quad_rs, quad_mask);
     }
     if (!hp) hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
-    if (!hp) return false;
+    if (!hp)
+    {
+        xs_capture_missing_pso(cl, "unavailable");
+        return false;
+    }
     if (cl->bound_host_pso != hp && !cl->compute_batch_count && !cl->mesh_merge.count)
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, hp);
@@ -2996,12 +3027,14 @@ static void xs_cl_screen_light(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     struct xs_device *dev = cl->dev;
     struct xs_desc_heap *dh = cl->cmp_tbl_heap[1];
     bool resolve = !!(cl->cur_pso->pass_class & XS_PASS_PROBE_RESOLVE);
-    UINT base = cl->cmp_tbl_idx[1], first = resolve ? 16 : 2, last = resolve ? 22 : 2;
+    bool hdr = !!(cl->cur_pso->pass_class & XS_PASS_HDR_OUTPUT);
+    UINT base = cl->cmp_tbl_idx[1], first = hdr ? 17 : resolve ? 16 : 2, last = hdr ? 20 : resolve ? 22 : 2;
     struct xs_resource *source, *target = NULL;
+    ID3D12Resource *output;
     ID3D12DescriptorHeap *views, *heaps[2];
     struct xs_desc_lock_guard guard;
     UINT32 group[3], n = 0;
-    static LONG gathers, resolves, rejected;
+    static LONG gathers, resolves, outputs, rejected;
 
     if (cl->m_Type != D3D12_COMMAND_LIST_TYPE_DIRECT || cl->indirect_predicated || !x || !y || z != 1
             || cl->cmp_root_kind[1] != 1 || !dh || dh != cl->bound_srv_heap || !dh->entries
@@ -3014,25 +3047,39 @@ static void xs_cl_screen_light(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
      * Refuse other table layouts and partial or layered dispatches. */
     xs_desc_lock_pages(dev, dh->heap_id, (base + first) >> XS_DESC_PAGE_SHIFT,
             (base + last) >> XS_DESC_PAGE_SHIFT, &guard);
-    source = xs_light_uav(&dh->entries[base + first], resolve ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R11G11B10_FLOAT);
+    /* The temporal resolve has independent history and HDR destinations.
+     * Only the latter feeds bloom. Never modify the history in place. */
+    if (hdr)
+    {
+        const struct xs_desc_entry *history = &dh->entries[base + first];
+        const struct xs_desc_entry *colour = &dh->entries[base + last];
+
+        source = history->kind == XS_DESC_UAV && history->format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                && history->res && colour->res && history->res->host_res != colour->res->host_res
+                && history->res->desc.Width == colour->res->desc.Width
+                && history->res->desc.Height == colour->res->desc.Height
+                ? xs_light_uav(colour, DXGI_FORMAT_R16G16B16A16_FLOAT) : NULL;
+    }
+    else source = xs_light_uav(&dh->entries[base + first], resolve ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R11G11B10_FLOAT);
     if (resolve) target = xs_light_uav(&dh->entries[base + last], DXGI_FORMAT_R32_UINT);
     xs_desc_unlock_pages(dev, &guard);
 
+    output = hdr && source ? source->host_res : target ? target->host_res : NULL;
     if (!source || (resolve && !target) || (UINT64)x * group[0] < source->desc.Width
             || (UINT64)y * group[1] < source->desc.Height || group[2] != 1
-            || !(views = xs_get_light_views(source, target ? target->host_res : NULL)))
+            || !(views = xs_get_light_views(source, output)))
     {
         if (InterlockedIncrement(&rejected) <= 4)
             WARN("Screen light rejected %s input %p output %p dispatch %ux%u groups %ux%ux%u.\n",
-                    resolve ? "resolve" : "gather", source, target, x, y, group[0], group[1], group[2]);
+                    hdr ? "HDR" : resolve ? "resolve" : "gather", source, target, x, y, group[0], group[1], group[2]);
         goto done;
     }
 
-    if (InterlockedIncrement(resolve ? &resolves : &gathers) == 1)
-        WARN("Screen light %s %I64ux%u f=%I64u.\n", resolve ? "resolve" : "gather",
+    if (InterlockedIncrement(hdr ? &outputs : resolve ? &resolves : &gathers) == 1)
+        WARN("Screen light %s %I64ux%u f=%I64u.\n", hdr ? "HDR" : resolve ? "resolve" : "gather",
                 source->desc.Width, source->desc.Height, dev->dbg_present_count + 1);
     xs_screen_light_record(&dev->screen_light, (ID3D12GraphicsCommandList *)cl->host_cl,
-            views, source->host_res, target ? target->host_res : NULL, (UINT)dev->dbg_present_count);
+            views, source->host_res, output, (UINT)dev->dbg_present_count);
     ID3D12DescriptorHeap_Release(views);
 
     heaps[n++] = dh->host_heap;
@@ -3223,7 +3270,7 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     bool multi = xs_compute_multi_batch_enabled();
 
     if (!cl->dev->compute_batch_enabled || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
-            || (pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE))
+            || (pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE | XS_PASS_HDR_OUTPUT))
             || !x || x > XS_COMPUTE_BATCH_GROUPS || cl->indirect_predicated
             || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso)))
     {
@@ -3622,7 +3669,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
             {
                 ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
                 if (cl->dev->screen_light.field && cl->cur_pso
-                        && (cl->cur_pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE)))
+                        && (cl->cur_pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE | XS_PASS_HDR_OUTPUT)))
                     xs_cl_screen_light(cl, x, y, z);
             }
         }
@@ -7227,13 +7274,13 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     alias, (alias == arg) ? 1u : 0u, l_off);
         }
     }
-    if (cl->dev && cl->dev->dump_collect && arg && sig)
+    if (cl->dev && (cl->dev->dump_collect || cl->dev->capture_present) && arg && sig)
     {
         /* XS_DUMP_TARGETS: which record of which buffer each indirect execution of the frame reads, and with what */
         static LONG s_logs;
         const struct xs_pso *p = cl->cur_pso;
         xs_dump_note_target(cl->dev, arg, 'A', false);
-        if (InterlockedIncrement(&s_logs) <= 20000)
+        if (cl->dev->capture_present || InterlockedIncrement(&s_logs) <= 20000)
             WARN("DUMP_EI f=%I64u kind=%u arg=%#I64x+%#I64x max=%u stride=%u cnt=%#I64x+%#I64x sh=%08x/%08x\n",
                     cl->dev->dbg_present_count + 1, sig->first_arg_type, arg->xbox_va, aoff, max_cnt, sig->desc.ByteStride,
                     cnt ? cnt->xbox_va : 0ull, coff,
@@ -8954,6 +9001,81 @@ static void WINAPI xs_cl_SyncBottomOfPipeX(struct xs_cmd_list *cl, UINT sync_fla
     else
         xs_cl_sync_pipe_scoped(cl, 0x1u, 0x1u, 0u, 0u, false);
 }
+/* Standard GDK build descriptors share the D3D12 layout. Only accept buffers
+ * already resident in the host VA namespace. Embedded instance references
+ * must be addresses returned by committed AS resources, never CPU mirrors. */
+static bool xs_as_native_buffer(struct xs_cmd_list *cl, UINT64 va)
+{
+    struct xs_resource *r;
+    UINT64 offset;
+
+    return va && (r = xs_va_lookup(cl->dev, va, &offset)) && r->host_res
+            && r->host_va && r->host_va == r->xbox_va && offset < r->size_bytes;
+}
+
+static bool xs_as_native_inputs(struct xs_cmd_list *cl,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in)
+{
+    const D3D12_RAYTRACING_GEOMETRY_DESC *g;
+    UINT i;
+
+    if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL)
+        return xs_as_native_buffer(cl, in->InstanceDescs);
+    if (in->Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+            || in->DescsLayout > D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS || !in->pGeometryDescs) return false;
+    for (i = 0; i < in->NumDescs; ++i)
+    {
+        g = in->DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? &in->pGeometryDescs[i] : in->ppGeometryDescs[i];
+        if (!g || g->Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+                || !xs_as_native_buffer(cl, g->Triangles.VertexBuffer.StartAddress)
+                || (g->Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN && !xs_as_native_buffer(cl, g->Triangles.IndexBuffer))
+                || (g->Triangles.Transform3x4 && !xs_as_native_buffer(cl, g->Triangles.Transform3x4)))
+            return false;
+    }
+    return true;
+}
+
+static void xs_cl_prepare_as(struct xs_cmd_list *cl)
+{
+    xs_cl_finish_indexed_job(cl);
+    xs_cl_eiw_close(cl);
+    xs_cl_close_compute_batch(cl);
+    xs_cl_close_mesh_merge(cl);
+    xs_cl_flush_deferred_barriers(cl);
+    xs_flush_linear_copies(cl);
+    cl->part_work = true;
+}
+
+static void WINAPI xs_cl_BuildRaytracingAS(struct xs_cmd_list *cl,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT count,
+        const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild)
+{
+    if (!xs_hw_rt_requested() || !cl->host_cl || !cl->is_recording) return;
+    if (!desc || !xs_as_native_buffer(cl, desc->DestAccelerationStructureData)
+            || (desc->SourceAccelerationStructureData && !xs_as_native_buffer(cl, desc->SourceAccelerationStructureData))
+            || (desc->ScratchAccelerationStructureData && !xs_as_native_buffer(cl, desc->ScratchAccelerationStructureData))
+            || !xs_as_native_inputs(cl, &desc->Inputs))
+    {
+        WARN("Ray tracing build needs guest address translation.\n");
+        return;
+    }
+    xs_cl_prepare_as(cl);
+    ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, desc, count, postbuild);
+}
+
+static void WINAPI xs_cl_CopyRaytracingAS(struct xs_cmd_list *cl, UINT64 dst, UINT64 src,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+{
+    if (!xs_hw_rt_requested() || !cl->host_cl || !cl->is_recording) return;
+    if (!xs_as_native_buffer(cl, dst) || !xs_as_native_buffer(cl, src))
+    {
+        WARN("Ray tracing copy needs guest address translation.\n");
+        return;
+    }
+    xs_cl_prepare_as(cl);
+    ID3D12GraphicsCommandList6_CopyRaytracingAccelerationStructure(cl->host_cl, dst, src, mode);
+}
+
 static UINT64 WINAPI xs_cl_nop_u64(struct xs_cmd_list *cl) { return 0; }
 static HRESULT WINAPI xs_cl_nop_hr(struct xs_cmd_list *cl) { return S_OK; }
 
@@ -9297,9 +9419,9 @@ static const void * const g_xs_gfx_cl_vtbl[150] =
     xs_cl_EndRenderPass,                   /* [116] +0x3a0 */
     xs_cl_nop_void,                        /* [117] InitializeMetaCommand */
     xs_cl_nop_void,                        /* [118] ExecuteMetaCommand */
-    xs_cl_nop_void,                        /* [119] BuildRaytracingAccelerationStructure */
+    xs_cl_BuildRaytracingAS,               /* [119] BuildRaytracingAccelerationStructure */
     xs_cl_nop_void,                        /* [120] EmitRaytracingASPostbuildInfo */
-    xs_cl_nop_void,                        /* [121] CopyRaytracingAS */
+    xs_cl_CopyRaytracingAS,                /* [121] CopyRaytracingAS */
     xs_cl_nop_void,                        /* [122] SetPipelineState1 */
     xs_cl_nop_void,                        /* [123] DispatchRays */
     xs_cl_nop_void,                        /* [124] CpuValidateResultX */

@@ -196,7 +196,7 @@ static void write_cpu_va_u32(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS v
     record_va_write(cl, va, val, 4);
 }
 
-static void write_cpu_va_u64(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 val)
+void xs_cl_record_va_u64(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 val)
 {
     record_va_write(cl, va, val, 8);
 }
@@ -1900,6 +1900,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     cl->indirect_predicated = false;
     cl->alloc = alloc;
+    cl->rt_scratch = cl->rt_scratch_size = 0;
     cl->cur_pso = init_pso;
     cl->cur_gfx_rs = NULL;
     cl->cur_cmp_rs = NULL;
@@ -3098,7 +3099,8 @@ static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
     UINT k, offset;
 
-    if (!(cl->cur_pso->pass_class & XS_PASS_RAY_MISS) || xs_bvh_builder_enabled() || !rs) return false;
+    if (!(cl->cur_pso->pass_class & XS_PASS_RAY_MISS) || xs_hw_rt_requested()
+            || xs_bvh_builder_enabled() || !rs) return false;
 
     /* Without acceleration structures every reflection ray misses. Adding sky
      * light in the opaque and transparent layers washes out indoor reflections. */
@@ -8231,7 +8233,7 @@ static void WINAPI xs_cl_Write64BitValueBOPX(struct xs_cmd_list *cl, D3D12_GPU_V
     /* D3D12XBOX_WRITE_VALUE_BOP_FLAG_GPU_TIMESTAMP (1) / _SYSTEM_TIMESTAMP (2): the value stored is the time at
      * which the GPU got here, not Value (the title times its passes this way, with Value 0) */
     if (flags & 3u) record_va_write_kind(cl, dst, val, 8, (flags & 1u) ? 1 : 2);
-    else write_cpu_va_u64(cl, dst, val);
+    else xs_cl_record_va_u64(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write32BitValueTOPX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
@@ -8247,7 +8249,7 @@ static void WINAPI xs_cl_Write64BitValueTOPX(struct xs_cmd_list *cl, D3D12_GPU_V
     xs_cl_cmd_mark(cl, "Write64BitValueTOPX");
     /* D3D12XBOX_WRITE_VALUE_TOP_FLAG_GPU_TIMESTAMP (4) / _SYSTEM_TIMESTAMP (8) */
     if (flags & 0xcu) record_va_write_kind(cl, dst, val, 8, (flags & 4u) ? 1 : 2);
-    else write_cpu_va_u64(cl, dst, val);
+    else xs_cl_record_va_u64(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write32BitValueBOSX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
@@ -8268,7 +8270,7 @@ static void WINAPI xs_cl_Write64BitValueBOP2X(struct xs_cmd_list *cl, D3D12_GPU_
         UINT64 val, UINT sf, UINT cf, UINT wf)
 {
     xs_cl_cmd_mark(cl, "Write64BitValueBOP2X");
-    write_cpu_va_u64(cl, dst, val);
+    xs_cl_record_va_u64(cl, dst, val);
 }
 
 /* Threads per group and dimension of the bound compute shader (from its container), read once per PSO. */
@@ -9035,7 +9037,7 @@ static bool xs_as_native_inputs(struct xs_cmd_list *cl,
     return true;
 }
 
-static void xs_cl_prepare_as(struct xs_cmd_list *cl)
+void xs_cl_prepare_as(struct xs_cmd_list *cl)
 {
     xs_cl_finish_indexed_job(cl);
     xs_cl_eiw_close(cl);

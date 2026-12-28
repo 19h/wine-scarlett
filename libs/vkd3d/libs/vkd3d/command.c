@@ -9587,6 +9587,9 @@ static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRA
     info.type = tlas ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     /* PERFORM_UPDATE selects the operation, never a Vulkan build hint. */
     info.flags = in->Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    /* XS hit programs can read all three object-space vertices. Use the
+     * identical flag for the size query, initial build and updates. */
+    if (!tlas) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
     if (in->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
         info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;

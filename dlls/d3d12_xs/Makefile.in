@@ -12,6 +12,7 @@ SOURCES = \
 	dlssg.c \
 	hud.c \
 	queue.c \
+	raytracing.c \
 	resource.c \
 	rootsig.c \
 	screen_light.c \

@@ -382,6 +382,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     SIZE_T i;
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
+    if (stage == XS_STAGE_CS && xs_hw_rt_requested())
+        h1 ^= xs_rt_stats() ? 0x585352544153000dull : 0x585352544153000cull;
     /* Older unoptimized modules could repeat NonUniform on a shared index. */
     if (!xs_spv_feature_on("XS_SPV_OPT")) h1 ^= 0x58534e554e490001ull;
     if ((a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) == XS_SHADER_QUAD_MASK_FLAGS && rs)
@@ -1051,7 +1053,20 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     xs_fssm_free(&prog);
     __atomic_fetch_add(&xs_shader_stat_translated, 1, __ATOMIC_RELAXED);
     if (res.unhandled_total)
+    {
+        if (xs_rt_stats() && stage == XS_STAGE_CS)
+        {
+            UINT j;
+            for (j = 0; j < res.gap_count; ++j)
+            {
+                const struct xs_spirv_gap *g = &res.gaps[j];
+                if (g->kind == XS_GAP_UNHANDLED)
+                    WARN("RT_UNHANDLED tag=%08x enc=%u opcode=%x pc=%x count=%u\n",
+                            xs_cur_shader_tag, g->enc, g->op, g->first_pc, g->count);
+            }
+        }
         __atomic_fetch_add(&xs_shader_stat_unhandled, 1, __ATOMIC_RELAXED);
+    }
     __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)((SIZE_T)res.word_count * sizeof(UINT32)), __ATOMIC_RELAXED);
 
     if (info)

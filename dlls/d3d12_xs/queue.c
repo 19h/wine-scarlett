@@ -6400,6 +6400,13 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
             can_async = true;
     }
 
+    if (q->dev->diag_ptr && !(q->present_count % 30) && xs_rt_stats())
+    {
+        volatile UINT32 *stats = q->dev->diag_ptr + 1;
+        WARN("RT_GPU f=%I64u view=%u root=%u narrow=%u wide=%u mapped=%u query=%u hit=%u filtered=%u leaf=%u resumed=%u\n",
+                q->present_count, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], stats[7],
+                stats[8], stats[9]);
+    }
     if (can_async)
     {
         struct xs_held *ph;

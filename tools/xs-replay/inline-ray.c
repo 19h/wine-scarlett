@@ -169,8 +169,8 @@ int main(void)
     pd.CS.pShaderBytecode = rt_spv;
     pd.CS.BytecodeLength = rt_spv_len;
     CHECK(ID3D12Device5_CreateComputePipelineState(device, &pd, &IID_ID3D12PipelineState, (void **)&pipeline));
-    out = make_buffer(24, UAV_STATE, NULL, true);
-    readback = make_buffer(24, D3D12_RESOURCE_STATE_COPY_DEST, NULL, true);
+    out = make_buffer(36, UAV_STATE, NULL, true);
+    readback = make_buffer(36, D3D12_RESOURCE_STATE_COPY_DEST, NULL, true);
     ID3D12GraphicsCommandList4_SetComputeRootSignature(list, pd.pRootSignature);
     ID3D12GraphicsCommandList4_SetPipelineState(list, pipeline);
     ID3D12GraphicsCommandList4_SetComputeRoot32BitConstants(list, 0, 2, &tlas, 0);
@@ -180,7 +180,7 @@ int main(void)
     barrier.Transition.StateBefore = UAV_STATE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     ID3D12GraphicsCommandList4_ResourceBarrier(list, 1, &barrier);
-    ID3D12GraphicsCommandList4_CopyBufferRegion(list, readback, 0, out, 0, 24);
+    ID3D12GraphicsCommandList4_CopyBufferRegion(list, readback, 0, out, 0, 36);
     CHECK(METHOD(cl, 9, close_fn)(cl));
     CHECK(METHOD(xs, 36, fence_fn)(xs, 0, 0, IID_XS(Fence), (void **)&fence));
     METHOD(queue, 10, submit_fn)(queue, 1, (void **)&cl);
@@ -188,9 +188,10 @@ int main(void)
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, event));
     if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) return 3;
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&words));
-    for (i = 0; i < 6; ++i) printf("%08x ", words[i]);
+    for (i = 0; i < 9; ++i) printf("%08x ", words[i]);
     failed = words[0] != 37 || words[1] != 0xdeadbeef || words[2] != 0xdeadbeef
-            || words[3] != 0xdeadbeef || words[4] != 0x40400000 || words[5] != 0x3e800000;
+            || words[3] != 0xdeadbeef || words[4] != 0x40400000 || words[5] != 0x3e800000
+            || words[6] != 0x3f800000 || words[7] != 0x3f800000 || words[8] != 0x40400000;
     puts(failed ? "FAIL" : "PASS");
     ID3D12Resource_Unmap(readback, 0, NULL);
     IUnknown_Release((IUnknown *)cl);

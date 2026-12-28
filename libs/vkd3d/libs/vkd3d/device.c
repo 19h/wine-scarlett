@@ -95,6 +95,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_DEFERRED_HOST_OPERATIONS, KHR_deferred_host_operations),
     VK_EXTENSION(KHR_ACCELERATION_STRUCTURE, KHR_acceleration_structure),
     VK_EXTENSION(KHR_RAY_QUERY, KHR_ray_query),
+    VK_EXTENSION(KHR_RAY_TRACING_POSITION_FETCH, KHR_ray_tracing_position_fetch),
     VK_EXTENSION(KHR_COPY_MEMORY_INDIRECT, KHR_copy_memory_indirect),
     VK_EXTENSION(KHR_EXTERNAL_MEMORY, KHR_external_memory),
     VK_EXTENSION(KHR_DEDICATED_ALLOCATION, KHR_dedicated_allocation),
@@ -1227,6 +1228,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceAccelerationStructureFeaturesKHR as_features;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR as_properties;
     VkPhysicalDeviceRayQueryFeaturesKHR query_features;
+    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR position_features;
     VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR indirect_copy_features;
     VkPhysicalDeviceCopyMemoryIndirectFeaturesNV indirect_copy_nv_features;
     VkPhysicalDeviceCopyMemoryIndirectPropertiesKHR indirect_copy_properties;
@@ -1249,6 +1251,7 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
     {
         vk_prepend_struct(&info->features2, &info->as_features);
         vk_prepend_struct(&info->features2, &info->query_features);
+        vk_prepend_struct(&info->features2, &info->position_features);
     }
 
     if (vulkan_info->KHR_buffer_device_address)
@@ -1375,6 +1378,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->as_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
     info->as_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
     info->query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    info->position_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
     info->indirect_copy_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_KHR;
     info->indirect_copy_nv_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_NV;
     info->indirect_copy_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_PROPERTIES_KHR;
@@ -2092,8 +2096,10 @@ static HRESULT vkd3d_check_device_extensions(struct d3d12_device *device,
             || !vulkan_info->KHR_spirv_1_4 || !vulkan_info->KHR_shader_float_controls
             || !vulkan_info->EXT_descriptor_indexing || !vulkan_info->KHR_get_physical_device_properties2
             || !vulkan_info->KHR_buffer_device_address || !vulkan_info->KHR_deferred_host_operations
-            || !vulkan_info->KHR_acceleration_structure || !vulkan_info->KHR_ray_query)
+            || !vulkan_info->KHR_acceleration_structure || !vulkan_info->KHR_ray_query
+            || !vulkan_info->KHR_ray_tracing_position_fetch)
     {
+        vulkan_info->KHR_ray_tracing_position_fetch = false;
         vulkan_info->KHR_ray_query = false;
         vulkan_info->KHR_acceleration_structure = false;
         vulkan_info->KHR_deferred_host_operations = false;
@@ -2447,6 +2453,7 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     vulkan_info->KHR_ray_query &= vulkan_info->KHR_buffer_device_address
             && physical_device_info->as_features.accelerationStructure
             && physical_device_info->query_features.rayQuery
+            && physical_device_info->position_features.rayTracingPositionFetch
             && physical_device_info->features2.features.shaderInt64;
     vulkan_info->rt_scratch_alignment = physical_device_info->as_properties.minAccelerationStructureScratchOffsetAlignment;
     vulkan_info->KHR_copy_memory_indirect &= vulkan_info->KHR_buffer_device_address

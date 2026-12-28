@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 layout(local_size_x=4) in;
@@ -19,6 +20,11 @@ void main()
     imageStore(results, int(i), uvec4(result));
     if (i == 0 && hit)
     {
+        vec3 vertices[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, vertices);
+        imageStore(results, 6, uvec4(floatBitsToUint(vertices[1].x)));
+        imageStore(results, 7, uvec4(floatBitsToUint(vertices[2].y)));
+        imageStore(results, 8, uvec4(floatBitsToUint(rayQueryGetIntersectionObjectToWorldEXT(q, true)[3].z)));
         imageStore(results, 4, uvec4(floatBitsToUint(rayQueryGetIntersectionTEXT(q, true))));
         imageStore(results, 5, uvec4(floatBitsToUint(rayQueryGetIntersectionBarycentricsEXT(q, true).x)));
     }

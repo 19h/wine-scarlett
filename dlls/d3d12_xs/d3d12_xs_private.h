@@ -61,10 +61,18 @@
 #define XS_DESC_INC_RTV         112u
 #define XS_DESC_INC_DSV         128u
 
+void xs_rt_init_builder(void);
+
 static inline bool xs_hw_rt_requested(void)
 {
     const char *option = XS_GETENV("XS_HW_RT");
     return option && !strcmp(option, "1");
+}
+
+static inline bool xs_rt_stats(void)
+{
+    return xs_hw_rt_requested() && XS_GETENV("XS_RT_STATS")
+            && !XS_GETENV("XS_DIAG_TAGS") && !XS_GETENV("XS_NULL_PAGE_PROBE");
 }
 
 static inline bool xs_host_has_inline_sampler_slots(ID3D12Device2 *device)
@@ -138,6 +146,10 @@ HRESULT xs_priv_set_iface(struct xs_priv_store *s, REFGUID guid, const IUnknown 
 
 /* Forward declarations */
 struct xs_device;
+struct xs_rt_state;
+void xs_rt_destroy(struct xs_device *dev);
+UINT xs_rt_view_id(struct xs_device *dev, UINT64 guest);
+UINT xs_rt_refresh_views(struct xs_device *dev, UINT32 *values, UINT64 *generation);
 struct xs_resource;
 struct xs_heap;
 struct xs_desc_heap;
@@ -146,6 +158,8 @@ struct xs_pso;
 struct xs_fence;
 struct xs_cmd_alloc;
 struct xs_cmd_list;
+void xs_cl_record_va_u64(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 value);
+void xs_cl_prepare_as(struct xs_cmd_list *cl);
 struct xs_cmd_queue;
 struct xs_query_heap;
 struct xs_cmd_sig;
@@ -485,6 +499,10 @@ struct xs_retired_wide_twin
 #define XS_DESC_STRIDE_ELEMS  (XS_DESC_RECORDS_BASE + XS_DESC_TYPED_BASE)
 #define XS_DESC_RAW_RANGE_BASE ((XS_DESC_STRIDE_ELEMS + 3u) & ~3u)
 #define XS_DESC_RAW_RANGE_ELEMS (XS_DESC_RAW_RANGE_BASE + 2u * XS_DESC_WIDE_BASE)
+#define XS_RT_VIEW_COUNT 4096u
+#define XS_RT_VIEW_TAG 0x52540000u
+#define XS_RT_VIEW_BASE XS_DESC_RAW_RANGE_ELEMS
+#define XS_RT_VIEW_END (XS_RT_VIEW_BASE + 2u * XS_RT_VIEW_COUNT)
 
 /* Where a descriptor entry that names a host copy of a raw title texture lives: a slot the title addresses directly
  * (below the ring base of a paged heap, or any slot of another heap of the title), a slot of the paged ring whose
@@ -916,6 +934,7 @@ struct xs_device
     struct xs_priv_store  priv;
     ID3D12Device2        *host_dev;
     ID3D12Device         *host_dev0;
+    struct xs_rt_state   *rt;
     BOOL                  fragment_shader_barycentric;
     BOOL                  packed_b5_uav;
     bool                  shader_subgroup_32;
@@ -1533,6 +1552,7 @@ struct xs_desc_heap
     bool                        stride_vram;
     bool                        stride_gpu_init;
     struct xs_stride_dirty      stride_dirty[8];
+    UINT64                      rt_generation;
     UINT16                     *ring_pt;          /* xbox page -> host page (0 = unmapped), paged heaps only */
     UINT16                     *pool_owner;       /* pool page -> xbox page + 1 (0 = free) */
     UINT32                     *pool_touch;       /* pool page -> last frame touched */
@@ -2032,6 +2052,7 @@ struct xs_cmd_list
     struct xs_priv_store         priv;
     struct xs_device            *dev;
     ID3D12GraphicsCommandList6  *host_cl;
+    UINT64                       rt_scratch, rt_scratch_size;
     struct xs_cmd_alloc         *alloc;
     struct xs_pso               *cur_pso;
     struct xs_root_sig          *cur_gfx_rs;
@@ -2462,6 +2483,7 @@ bool xs_bvh_builder_enabled(void);
 #define XS_PASS_RAY_MISS      0x02u  /* CS_RayMiss_<hash>: dropped for the opaque and transparent layers */
 #define XS_PASS_PROBE_RESOLVE 0x04u  /* CS_ScreenProbes_TemporalResolve: the indirect-light stand-in follows it */
 #define XS_PASS_RADIANCE      0x08u  /* CS_CacheScreenSpaceRadiance: outgoing light from visible surfaces */
+#define XS_PASS_RAY_RESOLVE   0x20u  /* indirect material shading of committed intersections */
 #define XS_PASS_HDR_OUTPUT    0x10u  /* Resolved scene colour before bloom and metering */
 void xs_release_light_views(struct xs_resource *resource);
 bool xs_pso_left_out(const struct xs_pso *p);

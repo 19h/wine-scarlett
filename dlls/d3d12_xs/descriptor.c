@@ -7001,6 +7001,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         D3D12_RESOURCE_DESC rd = {0};
         void *mapped = NULL;
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        if (xs_hw_rt_requested()) metadata_elems = XS_RT_VIEW_END;
         rd.Width = (UINT64)metadata_elems * 4ull;
         rd.Height = 1;
         rd.DepthOrArraySize = 1;
@@ -7052,6 +7053,8 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             for (si = 0; si <= XS_DESC_POOL_PAGES; ++si)
                 h->stride_ptr[XS_DESC_REV_BASE + si] = XS_DESC_MAX_XBOX_PAGES - 1u; /* -> NULL page */
             memset(h->stride_ptr + XS_DESC_RECORDS_BASE, 0, XS_DESC_TYPED_BASE * sizeof(*h->stride_ptr));
+            if (metadata_elems == XS_RT_VIEW_END)
+                memset(h->stride_ptr + XS_RT_VIEW_BASE, 0, XS_RT_VIEW_COUNT * sizeof(UINT64));
             if (vram_ok)
                 xs_stride_mark_dirty_range(h, 0, metadata_elems);
             h->ring_pt = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_MAX_XBOX_PAGES * sizeof(*h->ring_pt));
@@ -7140,7 +7143,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         h->raw_metadata_view = dev->create_raw_metadata_view(dev->host_dev0, h->stride_buf, 0,
                 XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), dst);
     }
-    if (h->ring_pt && (XS_GETENV("XS_DIAG_TAGS") || XS_GETENV("XS_NULL_PAGE_PROBE")))
+    if (h->ring_pt && (XS_GETENV("XS_DIAG_TAGS") || XS_GETENV("XS_NULL_PAGE_PROBE") || xs_rt_stats()))
         xs_desc_diag_attach(dev, h);
 
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
@@ -7908,6 +7911,16 @@ static void xs_desc_create_srv_internal(struct xs_device *dev, struct xs_resourc
     struct xs_desc_heap *hold_snap = NULL;
     bool tried_snapshot = false;
     void *view = NULL;
+    UINT rt_id = 0;
+
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+            && xs_hw_rt_requested())
+    {
+        rt_id = xs_rt_view_id(dev, desc->RaytracingAccelerationStructure.Location);
+        res = NULL;
+        placed_va = 0;
+        desc = NULL;
+    }
 
     /* A placed buffer can overlap a registered image. The VA lookup
      * returns the newest allocation of any dimension. An image cannot
@@ -8303,6 +8316,7 @@ lock_slot:
     h->entries[idx].format = desc ? orig_srv_fmt : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
     h->entries[idx].typed_view = typed_view;
     h->entries[idx].typed_tclass = srv_tclass;
+    if (rt_id) h->entries[idx].buffer_records = XS_RT_VIEW_TAG | rt_id;
     h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, host_idx,
             h->entries[idx].elem_stride, srv_sub_off, &typed_view, srv_tclass);
     if (h->entries[idx].raw_copy)
@@ -9612,17 +9626,27 @@ void xs_desc_copy(struct xs_device *dev,
     }
 }
 
+static void xs_desc_refresh_rt(struct xs_device *dev, struct xs_desc_heap *h)
+{
+    if (h && h->stride_ptr && h->stride_elems == XS_RT_VIEW_END)
+    {
+        UINT count = xs_rt_refresh_views(dev, h->stride_ptr + XS_RT_VIEW_BASE, &h->rt_generation);
+        xs_stride_mark_dirty_range(h, XS_RT_VIEW_BASE, count);
+    }
+}
+
 bool xs_desc_has_dirty_stride(struct xs_device *dev)
 {
     struct xs_desc_heap *const *heaps;
     UINT32 i, count;
     bool locked, dirty = false;
 
-    if (!dev || !dev->has_vram_stride_buf) return false;
+    if (!dev || (!dev->has_vram_stride_buf && !xs_hw_rt_requested())) return false;
     heaps = desc_heap_list(dev, &count, &locked);
     for (i = 0; i < count; ++i)
     {
         struct xs_desc_heap *h = heaps[i];
+        xs_desc_refresh_rt(dev, h);
         if (h && h->stride_vram && xs_stride_pending(h))
         {
             dirty = true;
@@ -9649,6 +9673,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
     for (i = 0; i < count && n_dirty < ARRAY_SIZE(dirty_heaps); ++i)
     {
         struct xs_desc_heap *h = heaps[i];
+        xs_desc_refresh_rt(dev, h);
         if (h && h->stride_vram && h->stride_buf && h->stride_ptr
                 && xs_stride_pending(h))
         {

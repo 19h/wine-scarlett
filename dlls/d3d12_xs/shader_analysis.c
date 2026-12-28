@@ -415,10 +415,7 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool cs_ma
         }
         else
         {
-            bool wide_src = (in->op == 0x04u || in->op == 0x06u || in->op == 0x07u || in->op == 0x0fu
-                    || in->op == 0x10u || in->op == 0x15u || (in->op >= 0x16u && in->op <= 0x1du)
-                    || in->op == 0x2fu || in->op == 0x30u || in->op == 0x31u || in->op == 0x34u
-                    || in->op == 0x38u || in->op == 0x39u || in->op == 0x3au || in->op == 0x3du || in->op == 0x3eu);
+            bool wide_src = xs_vector_alu_wide(in);
             bool preserves_dst = in->sdwa_valid || in->dpp_mode != 0
                     || in->op == 0x0au /* v_cvt_f16_f32 (wr_v_f16_half) */
                     || (in->op >= 0x50u && in->op <= 0x67u); /* 16-bit half-preserving ops */
@@ -510,17 +507,7 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool cs_ma
             bool is_carry_out = (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au
                     || in->op == 0x30fu || in->op == 0x310u || in->op == 0x319u
                     || in->op == 0x16du || in->op == 0x16eu || in->op == 0x176u || in->op == 0x177u);
-            bool wide_op = (in->op == 0x160u || in->op == 0x170u
-                    || in->op == 0x176u || in->op == 0x177u || in->op == 0x16du || in->op == 0x16eu
-                    || in->op == 0x183u || in->op == 0x186u || in->op == 0x187u
-                    || in->op == 0x18fu || in->op == 0x190u || in->op == 0x195u
-                    || (in->op >= 0x197u && in->op <= 0x19au)
-                    || in->op == 0x1afu || in->op == 0x1b1u || in->op == 0x1b4u
-                    || in->op == 0x1b8u || in->op == 0x1bcu || in->op == 0x1bdu
-                    || in->op == 0x252u || (in->op >= 0x264u && in->op <= 0x268u)
-                    || in->op == 0x285u || in->op == 0x286u || in->op == 0x287u
-                    || (in->op >= 0x289u && in->op <= 0x291u)
-                    || (in->op >= 0x2ffu && in->op <= 0x301u));
+            bool wide_op = xs_vector_alu_wide(in);
             bool reads_dst = (in->op == 0x102u || in->op == 0x106u || in->op == 0x10du
                     || in->op == 0x11fu || in->op == 0x12bu || in->op == 0x136u
                     || in->op == 0x13cu); /* dot2c/mac_legacy/dot4c/mac/fmac_f32/fmac_f16/pk_fmac_f16 */

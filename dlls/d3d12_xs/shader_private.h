@@ -358,6 +358,28 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
 #define XS_INST_SSAMP_UNIFORM   0x40u
 #define XS_INST_MIMG_FLOAT_ONLY 0x80u
 
+static inline bool xs_vector_alu_wide(const struct xs_gfx10_inst *in)
+{
+    if (in->enc == GFX10_ENC_VOP1)
+        return (in->op == 0x04u || in->op == 0x06u || in->op == 0x07u || in->op == 0x0fu
+                || in->op == 0x10u || in->op == 0x15u || (in->op >= 0x16u && in->op <= 0x1du)
+                || in->op == 0x2fu || in->op == 0x30u || in->op == 0x31u || in->op == 0x34u
+                || in->op == 0x38u || in->op == 0x39u || in->op == 0x3au || in->op == 0x3du || in->op == 0x3eu);
+    if (in->enc == GFX10_ENC_VOP3)
+        return (in->op == 0x160u || in->op == 0x170u
+                || in->op == 0x176u || in->op == 0x177u || in->op == 0x16du || in->op == 0x16eu
+                || in->op == 0x183u || in->op == 0x186u || in->op == 0x187u
+                || in->op == 0x18fu || in->op == 0x190u || in->op == 0x195u
+                || (in->op >= 0x197u && in->op <= 0x19au)
+                || in->op == 0x1afu || in->op == 0x1b1u || in->op == 0x1b4u
+                || in->op == 0x1b8u || in->op == 0x1bcu || in->op == 0x1bdu
+                || in->op == 0x252u || (in->op >= 0x264u && in->op <= 0x268u)
+                || in->op == 0x285u || in->op == 0x286u || in->op == 0x287u
+                || (in->op >= 0x289u && in->op <= 0x291u)
+                || (in->op >= 0x2ffu && in->op <= 0x301u));
+    return false;
+}
+
 struct xs_reg_live
 {
     UINT64 s[2]; /* SGPR 0..105 */

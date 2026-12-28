@@ -129,6 +129,7 @@ struct vkd3d_vulkan_info
     bool KHR_deferred_host_operations;
     bool KHR_acceleration_structure;
     bool KHR_ray_query;
+    bool KHR_ray_tracing_position_fetch;
     uint32_t rt_scratch_alignment;
     bool KHR_copy_memory_indirect;
     bool mesh_batch;

@@ -1549,7 +1549,9 @@ static void xs_pso_classify(struct xs_pso *p)
     }
     if (!p->is_bvh_builder && xs_blob_find(&p->cs, "\\XboxBvhBuilder\\"))
         p->is_bvh_builder = true;
-    if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations"))
+    if (xs_blob_find(&p->cs, "CS_RaytracingResolve"))
+        p->pass_class |= xs_hw_rt_requested() ? XS_PASS_RAY_RESOLVE : XS_PASS_LEFT_OUT;
+    if (xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations"))
         p->pass_class |= XS_PASS_LEFT_OUT;
     if (xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled"))
     {
@@ -1589,12 +1591,12 @@ static void xs_pso_classify(struct xs_pso *p)
         p->pass_class |= XS_PASS_HDR_OUTPUT;
     if (p->is_bvh_builder || p->pass_class)
     {
-        static LONG n_cls[6];
+        static LONG n_cls[7];
         UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 :
                 (p->pass_class & XS_PASS_RAY_MISS) ? 2 : (p->pass_class & XS_PASS_RADIANCE) ? 4 :
-                (p->pass_class & XS_PASS_HDR_OUTPUT) ? 5 : 3;
+                (p->pass_class & XS_PASS_HDR_OUTPUT) ? 5 : (p->pass_class & XS_PASS_RAY_RESOLVE) ? 6 : 3;
         LONG n = InterlockedIncrement(&n_cls[c]);
-        static const char *const names[] = { "structure builder", "left out", "ray miss", "probe resolve", "radiance", "HDR output" };
+        static const char *const names[] = { "structure builder", "left out", "ray miss", "probe resolve", "radiance", "HDR output", "ray resolve" };
         if (n <= 2 || !(n & (n - 1)))
             WARN("PASS_CLASS %s #%ld (%Iu bytes)%s\n", names[c], (long)n, (SIZE_T)p->cs.size,
                     xs_pso_left_out(p) ? ": never built, never run" : "");
@@ -4293,6 +4295,17 @@ static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p
 
     if (!dev || !p) return;
 
+    /* The GPU supplies the work counts for a series of indirect material
+     * dispatches. Waiting for each pipeline to start compiling on first
+     * use serializes that entire series on the recording thread. */
+    if (p->pass_class & XS_PASS_RAY_RESOLVE)
+    {
+        if (!InterlockedCompareExchange(&p->urgent_queued, 1, 0)
+                && !xs_device_enqueue_ring(dev, p, 1u, false))
+            InterlockedExchange(&p->urgent_queued, 0);
+        return;
+    }
+
     /* A scene builds its head blend-shape mapping once. Start that pipeline at
      * creation so it has a chance to finish before the first dispatch. */
     if (p->is_compute && xs_blob_find(&p->cs, "CS_ComputeBlendshapeMappings_"))
@@ -4603,6 +4616,7 @@ void xs_device_release(struct xs_device *dev)
         if (xs_sparse_finish(dev))
         {
             xs_device_drain_retired_resources(dev, true);
+            xs_rt_destroy(dev);
             xs_sparse_destroy(dev);
             xs_device_destroy_mem_pools(dev);
             xs_device_destroy_uploads(dev);
@@ -5832,6 +5846,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     struct xs_device *dev;
     struct xs_dlssg_state *dlssg = NULL;
     ID3D12Device2 *host_dev = NULL;
+    UINT heavy_workers = 4;
     ULONG mode;
     bool lockhart;
     HRESULT hr;
@@ -5849,6 +5864,29 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         ERR("Host D3D12CreateDevice failed hr=%#x\n", (unsigned)hr);
         if (dlssg) { struct xs_device tmp = {0}; tmp.dlssg = dlssg; xs_dlssg_shutdown(&tmp); }
         return hr;
+    }
+
+    if (xs_hw_rt_requested())
+    {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {0};
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes = {0};
+        ID3D12Device5 *host5;
+
+        inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        inputs.NumDescs = 1;
+        if (SUCCEEDED(ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device5, (void **)&host5)))
+        {
+            ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(host5, &inputs, &sizes);
+            ID3D12Device5_Release(host5);
+        }
+        if (!sizes.ResultDataMaxSizeInBytes)
+        {
+            ERR("XS_HW_RT requires host acceleration structures and inline ray queries.\n");
+            ID3D12Device2_Release(host_dev);
+            if (dlssg) { struct xs_device tmp = {0}; tmp.dlssg = dlssg; xs_dlssg_shutdown(&tmp); }
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        if (params) xs_rt_init_builder();
     }
 
     dev = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*dev));
@@ -5903,7 +5941,9 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->pso_ready_lock);
     InitializeConditionVariable(&dev->pso_ready_cv);
     InitializeCriticalSection(&dev->pso_giant_lock);
-    dev->pso_host_sem = CreateSemaphoreW(NULL, 4, 4, NULL);
+    if (xs_hw_rt_requested() && XS_GETENV("XS_RT_COMPILE_WORKERS"))
+        heavy_workers = min(12, max(1, atoi(XS_GETENV("XS_RT_COMPILE_WORKERS"))));
+    dev->pso_host_sem = CreateSemaphoreW(NULL, heavy_workers, heavy_workers, NULL);
     {
         /* Giant compiles run one at a time: a cold-cache host OOM (7ac43c50200), and two at once took the game to
          * 54 GB RSS with no host memory left on a 61 GB machine (2026-12-04). XS_GIANT_PARALLEL=n allows n. */
@@ -6016,7 +6056,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     xs_device_init_compute_batch(dev);
     xs_device_init_watch_scatter(dev);
     if (XS_GETENV("XS_AMBIENT") && !strcmp(XS_GETENV("XS_AMBIENT"), "screen")
-            && !xs_bvh_builder_enabled() && xs_single_queue_mode())
+            && !xs_hw_rt_requested() && !xs_bvh_builder_enabled() && xs_single_queue_mode())
     {
         HRESULT light_hr = xs_screen_light_init(&dev->screen_light, dev->host_dev0, xs_host_D3D12SerializeRootSignature);
         if (FAILED(light_hr))
@@ -6102,10 +6142,10 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         {
             HANDLE h;
             dev->precompile_args[ti].dev = dev;
-            /* 0..1: fast urgent-only (<1M); 2..10: fast urgent+precompile (<1M);
-             * 11..14: heavy (1..4M, 4 concurrent); 15 (and 14.. for XS_GIANT_PARALLEL > 1): giant (>=4M). */
+            /* Reserve the first two for urgent jobs and the last for giant
+             * jobs. The heavy queue also handles material resolve shaders. */
             if (ti >= 16u - (UINT)min(max(dev->giant_workers, 1), 4)) dev->precompile_args[ti].role = 4u;
-            else if (ti >= 11u) dev->precompile_args[ti].role = 3u;
+            else if (ti >= 15u - heavy_workers) dev->precompile_args[ti].role = 3u;
             else if (ti < 2u) dev->precompile_args[ti].role = 0u;
             else dev->precompile_args[ti].role = 1u;
             /* The driver's shader compiler recurses deeply on large translated shaders: give it far more than

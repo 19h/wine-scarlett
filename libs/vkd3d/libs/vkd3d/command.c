@@ -9656,7 +9656,7 @@ static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRA
     }
     vkd3d_as_barrier(list, true);
     range_ptr = ranges;
-    VK_CALL(vkCmdBuildAccelerationStructuresKHR(list->vk_command_buffer, 1, &info, &range_ptr));
+    VK_WORK(vkCmdBuildAccelerationStructuresKHR, NULL, 1, info.type, info.mode, 1, &info, &range_ptr);
     vkd3d_as_barrier(list, false);
     ok = true;
 done:
@@ -9698,7 +9698,7 @@ HRESULT vkd3d_refit_batch(ID3D12GraphicsCommandList6 *iface, unsigned int count,
             goto done;
     }
     vkd3d_as_barrier(list, true);
-    VK_CALL(vkCmdBuildAccelerationStructuresKHR(list->vk_command_buffer, count, infos, ranges));
+    VK_WORK(vkCmdBuildAccelerationStructuresKHR, NULL, count, infos[0].type, infos[0].mode, count, infos, ranges);
     vkd3d_as_barrier(list, false);
     hr = S_OK;
 done:
@@ -9753,7 +9753,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
     copy.src = src->handle;
     copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
     vkd3d_as_barrier(list, true);
-    VK_CALL(vkCmdCopyAccelerationStructureKHR(list->vk_command_buffer, &copy));
+    VK_WORK(vkCmdCopyAccelerationStructureKHR, NULL, copy.mode, src->type, src->size, &copy);
     vkd3d_as_barrier(list, false);
 }
 

@@ -3313,25 +3313,16 @@ HRESULT xs_device_acquire_initial_host_alloc(struct xs_device *dev, D3D12_COMMAN
 HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *a)
 {
     struct xs_host_alloc *old_ha, *new_ha = NULL;
-    UINT64 safe_epoch = 0;
-    bool have_safe = false;
     HRESULT hr;
 
     if (!a || !a->dev) return E_INVALIDARG;
-    if (a->pooled_alloc && __atomic_load_n(&a->pooled_alloc->last_submit_epoch, __ATOMIC_ACQUIRE))
-    {
-        safe_epoch = xs_device_gpu_safe_epoch(a->dev);
-        have_safe = true;
-    }
 
     AcquireSRWLockExclusive(&a->alloc_lock);
     old_ha = a->pooled_alloc;
     if (old_ha && !ReadAcquire(&old_ha->recording) && ReadAcquire(&old_ha->leases) == 1 && !old_ha->chained)
     {
         UINT64 sub = (UINT64)__atomic_load_n(&old_ha->last_submit_epoch, __ATOMIC_ACQUIRE);
-        if (sub && !have_safe)
-            safe_epoch = xs_device_gpu_safe_epoch(a->dev);
-        if (!sub || sub <= safe_epoch)
+        if (!sub || sub <= xs_device_gpu_safe_epoch(a->dev))
         {
             hr = S_OK;
             if (InterlockedExchange(&old_ha->dirty, 0))
@@ -3340,6 +3331,7 @@ HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *a)
             {
                 if (old_ha->rt_scratch_lease) xs_rt_return_scratch(a->dev, &old_ha->rt_scratch_lease);
                 __atomic_store_n(&old_ha->last_submit_epoch, 0, __ATOMIC_RELEASE);
+                xs_cmd_alloc_reset_snapshots(a);
                 ReleaseSRWLockExclusive(&a->alloc_lock);
                 return S_OK;
             }
@@ -3348,6 +3340,7 @@ HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *a)
     if (old_ha)
         xs_cmd_alloc_handoff_to_host_alloc(a, old_ha);
     a->pooled_alloc = NULL;
+    a->host_alloc = NULL;
     ReleaseSRWLockExclusive(&a->alloc_lock);
 
     if (old_ha)
@@ -3411,7 +3404,7 @@ void xs_cmd_alloc_set_host_name(struct xs_cmd_alloc *a, LPCWSTR name)
 static HRESULT xs_cmd_alloc_claim_for_recording(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
         struct xs_cmd_alloc *a, struct xs_host_alloc **out)
 {
-    struct xs_host_alloc *ha = NULL, *prev_ha = NULL, *extra = NULL;
+    struct xs_host_alloc *ha = NULL;
     HRESULT hr;
 
     *out = NULL;
@@ -3444,21 +3437,13 @@ static HRESULT xs_cmd_alloc_claim_for_recording(struct xs_device *dev, D3D12_COM
     InterlockedIncrement(&ha->leases); /* 1 for a->pooled_alloc, 1 for the opened recording */
 
     AcquireSRWLockExclusive(&a->alloc_lock);
-    prev_ha = a->pooled_alloc;
-    if (!prev_ha || ReadAcquire(&prev_ha->recording))
-    {
-        ha->chained = prev_ha; /* inherits a->pooled_alloc's existing +1 lease on prev_ha */
-        a->pooled_alloc = ha;
-        a->host_alloc = ha->alloc;
-    }
-    else
-    {
-        /* Another thread attached an idle allocator while we allocated ha; drop ha's attachment lease. */
-        extra = ha;
-    }
+    /* A recording may have closed while we obtained ha. Even an idle
+     * predecessor can have pending submissions using the same snapshots.
+     * Transfer its attachment lease to the chain so reset waits for both. */
+    ha->chained = a->pooled_alloc;
+    a->pooled_alloc = ha;
+    a->host_alloc = ha->alloc;
     ReleaseSRWLockExclusive(&a->alloc_lock);
-    if (extra)
-        xs_host_alloc_release_lease(extra);
     *out = ha;
     return S_OK;
 }
@@ -6416,9 +6401,9 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if (q->dev->diag_ptr && !(q->present_count % 30) && xs_rt_stats())
     {
         volatile UINT32 *stats = q->dev->diag_ptr + 1;
-        WARN("RT_GPU f=%I64u view=%u root=%u narrow=%u wide=%u mapped=%u query=%u hit=%u filtered=%u leaf=%u resumed=%u\n",
+        WARN("RT_GPU f=%I64u view=%u root=%u narrow=%u wide=%u mapped=%u query=%u hit=%u filtered=%u leaf=%u resumed=%u invalid=%u\n",
                 q->present_count, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], stats[7],
-                stats[8], stats[9]);
+                stats[8], stats[9], stats[10]);
     }
     if (can_async)
     {

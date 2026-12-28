@@ -28,13 +28,16 @@ python3 inline-ray-report.py "$title_log" "$capture_directory/corpus"
 
 RT_INST measures input mapping. RT_GPU samples cumulative 32-bit counters
 every 30 presents. The report accounts for one wrap per sample. Query counts
-include continuations after rejected surfaces. Hits count hardware triangle
+include continuations after rejected surfaces. The invalid counter tracks
+otherwise eligible queries rejected for nonfinite origin or direction, or
+an invalid restart distance. Hits count hardware triangle
 intersections before the guest tests them. Leaf counts track guest traversal
 of those triangles. EIPK checks the X component of indirect dispatch records
 at command-list boundaries. It cannot establish pixel correctness or the
 other two dimensions. Check the actual frames as well.
 
-The bridge refits compatible in-place BLAS updates. Independent refits
+The bridge refits compatible in-place BLAS updates. It retains prebuild
+sizes with the geometry layout across refits and clones. Independent refits
 within one builder call can share a Vulkan build command. Repeated
 destinations, scratch reuse and dependent operations end the group.
 The host allocator retains GPU scratch slices until retirement. Large

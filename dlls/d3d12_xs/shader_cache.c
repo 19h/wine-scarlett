@@ -383,7 +383,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
     if (stage == XS_STAGE_CS && xs_hw_rt_requested())
-        h1 ^= xs_rt_stats() ? 0x585352544153000dull : 0x585352544153000cull;
+        h1 ^= xs_rt_stats() ? 0x585352544153000full : 0x585352544153000eull;
     /* Older unoptimized modules could repeat NonUniform on a shared index. */
     if (!xs_spv_feature_on("XS_SPV_OPT")) h1 ^= 0x58534e554e490001ull;
     if ((a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) == XS_SHADER_QUAD_MASK_FLAGS && rs)

@@ -1591,6 +1591,13 @@ or ambiguous frame returns status 1. Incomplete ranges, duplicate frames,
 multi-frame samples, non-world records and discontinuous clocks fail with
 status 2. Use at least one full group of frames.
 
+With `XS_FRAME_CLOCK=1`, add `--misses` to list each missed frame, its
+duration in ticks, the excess time and the minimum frame rate for the range.
+The comparison uses integer ticks before rounding. Combine with `--uploads`
+for per-frame counters and `--queue-overlap` for submission IDs and coverage.
+Concurrent submissions can overlap. Use the per-frame `timed_ms` union when
+accounting for elapsed time. Timestamp intervals may include waits.
+
 Add `--uploads` to compare upload work over the full interval, the slowest
 one percent of frames by wall time and the worst rolling window. The report
 includes mean and 95th percentile milliseconds, mean calls per frame and

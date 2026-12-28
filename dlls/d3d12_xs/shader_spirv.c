@@ -12063,6 +12063,13 @@ static UINT32 rt_ray_operand(const struct xs_gfx10_inst *in, UINT32 i)
     return in->mimg_nsa_count ? in->mimg_vaddrs[i] : in->vaddr + i;
 }
 
+static UINT32 rt_finite_component(struct spv_ctx *c, UINT32 value)
+{
+    UINT32 bits = emit_bitcast(c, c->t_u32, value);
+    UINT32 magnitude = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+    return emit_binop(c, SpvOpULessThan, c->t_bool, magnitude, const_u32(c, 0x7f800000u));
+}
+
 static void emit_rt_query(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 {
     UINT32 zero = const_u32(c, 0), one = const_u32(c, 1);
@@ -12072,7 +12079,7 @@ static void emit_rt_query(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     UINT32 pointer, id, valid, index, query, accel, tmax, o, d, proceed, kind, is_hit, face, bary, sign, t;
     bool wide = in->op == 0xe7;
     UINT32 first = wide ? 2 : 1, mask;
-    UINT32 node, triangle, resume, box, tmin, next, active, candidate, opaque;
+    UINT32 node, triangle, resume, box, tmin, next, active, candidate, opaque, finite;
 
     if (!c->rt_ptr) rt_query_types(c);
     query = alloc_fn_var(c, c->rt_ptr, 0);
@@ -12100,11 +12107,19 @@ static void emit_rt_query(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     tmax = rd_v_f32(c, rt_ray_operand(in, first));
     valid = emit_binop(c, SpvOpLogicalAnd, c->t_bool, valid,
             emit_binop(c, SpvOpFOrdGreaterThan, c->t_bool, tmax, tmin));
+    /* OpRayQueryInitializeKHR requires finite coordinates. Keep invalid
+     * lanes on the existing miss path, including on traversal restart. */
+    finite = emit_binop(c, SpvOpULessThan, c->t_bool, emit_bitcast(c, c->t_u32, tmin), const_u32(c, 0x7f800000u));
     for (i = 0; i < 3; ++i)
     {
         origin[i] = rd_v_f32(c, rt_ray_operand(in, first + 1 + i));
         direction[i] = rd_v_f32(c, rt_ray_operand(in, first + 4 + i));
+        finite = emit_binop(c, SpvOpLogicalAnd, c->t_bool, finite, rt_finite_component(c, origin[i]));
+        finite = emit_binop(c, SpvOpLogicalAnd, c->t_bool, finite, rt_finite_component(c, direction[i]));
     }
+    if (xs_rt_stats()) rt_count(c, 10, emit_binop(c, SpvOpLogicalAnd, c->t_bool, valid,
+            emit_unop(c, SpvOpLogicalNot, c->t_bool, finite)));
+    valid = emit_binop(c, SpvOpLogicalAnd, c->t_bool, valid, finite);
     o = mimg_pack_f32(c, origin, 3);
     d = mimg_pack_f32(c, direction, 3);
     for (i = 0; i < 4; ++i)
@@ -12157,7 +12172,9 @@ static void emit_rt_query(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     result[3] = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, bary, 1));
     for (i = 0; i < 4; ++i)
         emit_store(c, rt_attr(c, 27 + i), emit_binop(c, SpvOpBitwiseXor, c->t_u32, result[i], sign));
-    emit_store(c, rt_attr(c, 31), emit_binop(c, SpvOpIAdd, c->t_u32, result[0], one));
+    /* The next representable distance after either signed zero is +minsubnormal. */
+    next = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, result[0], const_u32(c, 0x7fffffffu));
+    emit_store(c, rt_attr(c, 31), emit_binop(c, SpvOpIAdd, c->t_u32, next, one));
     emit_store(c, vars[0], const_u32(c, 8));
     emit_store(c, vars[1], const_u32(c, 28));
     opaque = emit_binop(c, SpvOpINotEqual, c->t_bool, emit_load(c, c->t_u32, candidate), result[0]);

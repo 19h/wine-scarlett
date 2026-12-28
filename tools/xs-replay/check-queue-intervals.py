@@ -61,6 +61,28 @@ def report(log):
 
 
 class TimingTests(unittest.TestCase):
+    def test_deadlines(self):
+        records = [(i * 454545, (i + 1) * 454545, 10000000) for i in range(22)]
+        a, b, hz = records[-1]
+        records[-1] = (a, b + 1, hz)
+        result = budget["summarize"](records, [], 700, 22, None, list_misses=True)
+        self.assertEqual([row["frame"] for row in result["misses"]], [721])
+        self.assertEqual(result["frames"]["over_budget"], 1)
+        with self.assertRaisesRegex(ValueError, "XS_FRAME_CLOCK"):
+            budget["summarize"]([(0, 455, 0)] * 22, [], 700, 22, None, list_misses=True)
+
+    def test_missed_submissions(self):
+        queues = QueueTrace()
+        lines = queues.observe(trace().encode().splitlines(True))
+        records, spans = budget["read"](lines, 1, 10, None)
+        result = budget["summarize"](records, spans, 1, 10, None, queue=queues, list_misses=True)
+        row, = result["misses"]
+        self.assertEqual(row["excess_ms"], 20)
+        self.assertEqual(row["timed_ms"], 49)
+        self.assertEqual(sum(s["overlap_ms"] for s in row["submissions"]), 56)
+        self.assertEqual(row["pending_only_ms"] + row["uncovered_upload_ms"]
+                         + row["uncovered_other_ms"] + row["timed_ms"], row["ms"])
+
     def test_partition(self):
         result = report(trace())
         q = result["queue_overlap"]
@@ -135,6 +157,9 @@ class TimingTests(unittest.TestCase):
                 self.assertEqual(q["all"]["tagged_uploads"]["prefix_ms"], 2.3)
 
     def test_interleaved(self):
+        warning = "Warning: program compiled against libxml 215 using older 209\n"
+        log = tagged_trace().replace("extra=0", "extra=" + 2 * warning + "0", 1)
+        self.assertEqual(report(log)["queue_overlap"]["rejoined"], 1)
         record = span("a", 1, -10, 0, 20)
         debug = "4000.003:00ac:warn:xs:submit CPUZONE XS_FT_UP_TEX 11 22\n"
         for i in range(1, len(record) - 1):

@@ -775,21 +775,19 @@ static HRESULT WINAPI xs_ca_SetPrivateData(struct xs_cmd_alloc *a, REFGUID g, UI
 static HRESULT WINAPI xs_ca_SetPrivateDataInterface(struct xs_cmd_alloc *a, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&a->priv, g, d); }
 static HRESULT WINAPI xs_ca_SetName(struct xs_cmd_alloc *a, LPCWSTR n) { xs_cmd_alloc_set_host_name(a, n); return S_OK; }
 static void WINAPI xs_ca_GetDevice(struct xs_cmd_alloc *a, REFIID riid, void **out) { if (out) { xs_device_addref(a->dev); *out = a->dev; } }
+/* Called under alloc_lock while the old generation still owns the pages. */
+void xs_cmd_alloc_reset_snapshots(struct xs_cmd_alloc *a)
+{
+    xs_mirror_pages_reset(a);
+    a->scratch_used = 0;
+    xs_reset_indirect_upload_pages(a);
+    a->ia_snapshot.size = 0;
+    xs_cmd_alloc_release_indirect_sources(a);
+}
+
 static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
 {
-    HRESULT hr = xs_cmd_alloc_reset_host(a);
-
-    if (SUCCEEDED(hr))
-    {
-        xs_mirror_pages_reset(a);
-        AcquireSRWLockExclusive(&a->alloc_lock);
-        a->scratch_used = 0;
-        xs_reset_indirect_upload_pages(a);
-        a->ia_snapshot.size = 0;
-        xs_cmd_alloc_release_indirect_sources(a);
-        ReleaseSRWLockExclusive(&a->alloc_lock);
-    }
-    return hr;
+    return xs_cmd_alloc_reset_host(a);
 }
 static void WINAPI xs_ca_SetAllocatorCallbackX(struct xs_cmd_alloc *a, void *cb, UINT64 ctx) {}
 

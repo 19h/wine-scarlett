@@ -9,7 +9,8 @@ SPAN = re.compile(rb"VKSPAN q=([\da-fA-F]+) seq=(\d+) cpu=(\d+) begin=(\d+) end=
                   rb"(?: up=(\d+) prefix=(\d+) extra=(\d+))?")
 ZONE = re.compile(rb"\bCPUZONE XS_FT_(\w+) (\d+) (\d+)\b")
 WINE = re.compile(rb"(\d+)\.\d{3}:[\da-fA-F]+:(?:warn|fixme|trace|err):")
-OTHER = re.compile(rb"vkd3d:[\da-fA-F]+:(?:warn|fixme|trace|err):vkd3d:|WAIT_EDGE ")
+OTHER = re.compile(rb"vkd3d:[\da-fA-F]+:(?:warn|fixme|trace|err):vkd3d:|WAIT_EDGE "
+                   rb"|Warning: program compiled against libxml \d+ using older \d+\r?$")
 PHASES = (b"UP_COLLECT", b"UP_LOCK", b"UP_HEAPS", b"UP_FULLSCAN", b"WW_QUERY", b"WW_BUFFER", b"WW_DESC", b"UP_TEX")
 
 
@@ -117,12 +118,13 @@ class QueueTrace:
         elif row.startswith((b"VKSPAN", b"VKCAL")):
             raise ValueError("Malformed queue record")
 
-    def intervals(self, records):
+    def intervals(self, records, misses=None):
         first, last, hz = records[0][0], records[-1][1], records[0][2]
         if not hz or not self.submissions or self.submissions.keys() != self.clocks.keys():
             raise ValueError("Queue overlap needs FRAME_T QPC, VKCAL and VKSPAN for each queue")
         timed, pending = [], []
         self.prefixes, self.bodies = [], []
+        ends = [r[1] for r in records] if misses is not None else None
         self.max_bracket = self.max_early = self.max_drift = 0
         for queue, rows in self.submissions.items():
             anchors = self.clocks[queue]
@@ -168,6 +170,15 @@ class QueueTrace:
                 self.max_early = max(self.max_early, sent - a)
                 if b > a:
                     timed.append((a, b))
+                    if misses is not None:
+                        i = bisect_right(ends, a)
+                        while i < len(records) and records[i][0] < b:
+                            if i in misses:
+                                duration = min(b, ends[i]) - max(a, records[i][0])
+                                spans = misses[i].setdefault("submissions", [])
+                                spans.append({"queue": queue.decode(), "sequence": seq,
+                                              "overlap_ms": round(duration * 1000 / hz, 4)})
+                            i += 1
                     if boundary is not None:
                         mid = a if boundary == begin else b if boundary == end else convert(boundary)[0]
                         if mid > a:
@@ -180,8 +191,8 @@ class QueueTrace:
             raise ValueError("Incomplete queue coverage")
         return merged(timed), merged(pending)
 
-    def report(self, records, fps, overlap, cohorts):
-        timed, pending = self.intervals(records)
+    def report(self, records, fps, overlap, cohorts, misses=None):
+        timed, pending = self.intervals(records, misses)
         begin, end, rate = records[0][0], records[-1][1], records[0][2]
         uploads = list(intersection([(begin, end)], merged(self.zones[b"UPLOADS"])))
         if not uploads:
@@ -216,6 +227,12 @@ class QueueTrace:
             # this one uploads. Only remove time outside the union of bodies.
             exclusive = [g - b for g, b in zip(gpu, body)]
             combined = [u + e for u, e in zip(uncovered, exclusive)]
+
+        if misses is not None:
+            for i, row in misses.items():
+                for name, values in (("timed", gpu), ("pending_only", waiting),
+                                     ("uncovered_upload", uncovered), ("uncovered_other", other)):
+                    row[name + "_ms"] = round(values[i] * 1000 / rate, 4)
 
         def summary(indices):
             def mean(values):

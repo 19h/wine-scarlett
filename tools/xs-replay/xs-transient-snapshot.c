@@ -413,6 +413,7 @@ int main(void)
         if (owned)
         {
             struct xs_cmd_list *list = work[0].list;
+            struct xs_host_alloc *owner;
             const BYTE *replacement;
 
             source[0] ^= 0x40;
@@ -420,13 +421,23 @@ int main(void)
             EXPECT(bind_snapshot(list, source, SOURCE_BYTES) != va);
             EXPECT(updated[0] != source[0]);
             CHECK(METHOD(list, 9, close_fn)(list));
+            owner = list->alloc->pooled_alloc;
             CHECK(METHOD(allocators[0], 8, close_fn)(allocators[0]));
+            /* A closed recording leases its pages until the list is
+             * reopened. A replacement pool must detach the old uploads
+             * without invalidating the snapshot still held by the list. */
+            if (owner != list->alloc->pooled_alloc)
+            {
+                EXPECT(!list->alloc->indirect_uploads);
+                EXPECT(updated[0] == (source[0] ^ 0x40));
+                EXPECT(!memcmp(updated + 1, source + 1, SOURCE_BYTES - 1));
+            }
             CHECK(METHOD(list, 10, reset_fn)(list, allocators[0], NULL));
             va = bind_snapshot(list, source, SOURCE_BYTES);
-            EXPECT(va == work[0].addresses[0]);
+            if (owner == list->alloc->pooled_alloc) EXPECT(va == work[0].addresses[0]);
             replacement = snapshot_data(list, va, SOURCE_BYTES, &resource, &offset);
             EXPECT(replacement && !memcmp(replacement, source, SOURCE_BYTES));
-            puts("The command allocator reused its upload pages after reset.");
+            puts("Upload snapshots matched across allocator reset.");
         }
     }
 

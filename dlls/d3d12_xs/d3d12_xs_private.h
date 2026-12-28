@@ -1946,6 +1946,7 @@ bool xs_waits_enabled(void);
 HRESULT xs_device_acquire_initial_host_alloc(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
         struct xs_cmd_alloc *alloc);
 HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *alloc);
+void xs_cmd_alloc_reset_snapshots(struct xs_cmd_alloc *alloc);
 void xs_cmd_alloc_release_host(struct xs_cmd_alloc *alloc);
 void xs_cmd_alloc_set_host_name(struct xs_cmd_alloc *alloc, LPCWSTR name);
 HRESULT xs_device_open_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,

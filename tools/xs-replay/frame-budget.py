@@ -110,7 +110,7 @@ def upload_summary(uploads, indices, names):
     return result
 
 
-def summarize(records, spans, first, fps, zone, uploads=None, queue=None):
+def summarize(records, spans, first, fps, zone, uploads=None, queue=None, list_misses=False):
     hz = records[0][2]
     rate = hz or 10000
     ticks = [b - a for a, b, _ in records]
@@ -147,9 +147,24 @@ def summarize(records, spans, first, fps, zone, uploads=None, queue=None):
         "slowest_frames": [{"frame": first + i, "ms": ms(ticks[i])} for i in slow[:5]],
         "slowest_percent": {"count": len(tail), "mean_ms": ms(sum(ticks[i] for i in tail) / len(tail))},
     }
+    misses = None
+    if list_misses:
+        if not hz:
+            raise ValueError("--misses requires XS_FRAME_CLOCK=1 for exact deadlines")
+        misses = {}
+        for i, t in enumerate(ticks):
+            if t * fps <= rate:
+                continue
+            row = {"frame": first + i, "ticks": t, "ms": ms(t), "excess_ms": ms((t * fps - rate) / fps)}
+            if uploads is not None:
+                row["counters_ms"] = {name: v[0] for name, v in uploads[i][0].items()}
+            misses[i] = row
+        result["misses"] = list(misses.values())
+        result["ticks_per_second"] = rate
+        result["minimum_fps"] = round(rate / max(ticks), 6)
     if queue is not None:
         result["queue_overlap"] = queue.report(records, fps, overlap, {
-            "all": range(n), "slowest_percent": tail, "worst_window": range(worst, worst + fps)})
+            "all": range(n), "slowest_percent": tail, "worst_window": range(worst, worst + fps)}, misses)
     if zone:
         covered = overlap(records, spans)
         result["zone"] = {"name": zone.decode(), "total_ms": ms(sum(covered)),
@@ -176,6 +191,7 @@ def main():
     parser.add_argument("--uploads", action="store_true", help="Report nested upload counters by wall-time cohort")
     parser.add_argument("--queue-overlap", action="store_true",
                         help="Intersect upload zones with calibrated VKCAL/VKSPAN queue coverage")
+    parser.add_argument("--misses", action="store_true", help="List every late QPC frame with optional counters and queue spans")
     parser.add_argument("--check", action="store_true", help="Exit 1 on any missed or ambiguous deadline")
     args = parser.parse_args()
     first, last = args.frames
@@ -191,7 +207,7 @@ def main():
             queue = QueueTrace()
             lines = queue.observe(lines)
         records, spans = read(lines, first, last, zone, uploads)
-        result = summarize(records, spans, first, args.fps, zone, uploads, queue)
+        result = summarize(records, spans, first, args.fps, zone, uploads, queue, args.misses)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

@@ -148,6 +148,8 @@ HRESULT xs_priv_set_iface(struct xs_priv_store *s, REFGUID guid, const IUnknown 
 struct xs_device;
 struct xs_rt_state;
 void xs_rt_destroy(struct xs_device *dev);
+UINT64 xs_rt_borrow_scratch(struct xs_device *dev, UINT64 *lease);
+void xs_rt_return_scratch(struct xs_device *dev, UINT64 *lease);
 UINT xs_rt_view_id(struct xs_device *dev, UINT64 guest);
 UINT xs_rt_refresh_views(struct xs_device *dev, UINT32 *values, UINT64 *generation);
 struct xs_resource;
@@ -1950,6 +1952,7 @@ HRESULT xs_device_open_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE 
         struct xs_cmd_alloc *alloc, ID3D12PipelineState *pso, struct xs_host_list **out);
 HRESULT xs_host_list_reopen(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
         struct xs_cmd_alloc *alloc, ID3D12PipelineState *pso, struct xs_host_list *recording);
+UINT64 xs_host_rt_scratch(struct xs_cmd_list *cl);
 HRESULT xs_host_list_close(struct xs_host_list *recording);
 void xs_host_list_release_alloc(struct xs_host_list *recording);
 HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,

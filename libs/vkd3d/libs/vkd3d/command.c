@@ -9557,7 +9557,9 @@ static void vkd3d_as_barrier(struct d3d12_command_list *list, bool before)
 
 static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out, struct d3d12_command_list *list,
-        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *build)
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *build,
+        VkAccelerationStructureBuildGeometryInfoKHR *batch_info,
+        const VkAccelerationStructureBuildRangeInfoKHR **batch_range)
 {
     VkAccelerationStructureBuildGeometryInfoKHR info = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     VkAccelerationStructureBuildSizesInfoKHR sizes = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
@@ -9645,6 +9647,13 @@ static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRA
     if (!(info.dstAccelerationStructure = vkd3d_as_view(device, build->DestAccelerationStructureData,
             sizes.accelerationStructureSize, info.type)))
         goto done;
+    if (batch_info)
+    {
+        *batch_info = info;
+        *batch_range = ranges;
+        vkd3d_free(counts);
+        return true;
+    }
     vkd3d_as_barrier(list, true);
     range_ptr = ranges;
     VK_CALL(vkCmdBuildAccelerationStructuresKHR(list->vk_command_buffer, 1, &info, &range_ptr));
@@ -9661,7 +9670,45 @@ void vkd3d_as_prebuild(struct d3d12_device *device, const D3D12_BUILD_RAYTRACING
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out)
 {
     memset(out, 0, sizeof(*out));
-    vkd3d_as_build(device, in, out, NULL, NULL);
+    vkd3d_as_build(device, in, out, NULL, NULL, NULL, NULL);
+}
+
+/* Private XS entry point. The caller supplies independent in-place BLAS
+ * refits with disjoint scratch slices. Prepare all of them before recording
+ * so a rejected batch can be retried through the ordinary D3D12 path. */
+HRESULT vkd3d_refit_batch(ID3D12GraphicsCommandList6 *iface, unsigned int count,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *builds)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkAccelerationStructureBuildGeometryInfoKHR infos[64];
+    const VkAccelerationStructureBuildRangeInfoKHR *ranges[64];
+    HRESULT hr = E_INVALIDARG;
+    unsigned int i;
+
+    if (!count || count > ARRAY_SIZE(infos) || !builds || !list->is_recording
+            || list->type == D3D12_COMMAND_LIST_TYPE_COPY) return E_INVALIDARG;
+    for (i = 0; i < count; ++i)
+    {
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *b = &builds[i];
+        if (b->Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+                || !(b->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
+                || b->SourceAccelerationStructureData != b->DestAccelerationStructureData
+                || !vkd3d_as_build(list->device, &b->Inputs, NULL, list, b, &infos[i], &ranges[i]))
+            goto done;
+    }
+    vkd3d_as_barrier(list, true);
+    VK_CALL(vkCmdBuildAccelerationStructuresKHR(list->vk_command_buffer, count, infos, ranges));
+    vkd3d_as_barrier(list, false);
+    hr = S_OK;
+done:
+    while (i)
+    {
+        --i;
+        vkd3d_free((void *)ranges[i]);
+        vkd3d_free((void *)infos[i].pGeometries);
+    }
+    return hr;
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
@@ -9672,7 +9719,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
 
     if (!list->device->vk_info.KHR_ray_query) return;
     if (count || !desc || !list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
-            || !vkd3d_as_build(list->device, &desc->Inputs, NULL, list, desc))
+            || !vkd3d_as_build(list->device, &desc->Inputs, NULL, list, desc, NULL, NULL))
         d3d12_command_list_mark_as_invalid(list, "Unsupported or invalid acceleration structure build.");
 }
 

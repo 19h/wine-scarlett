@@ -34,7 +34,7 @@ typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 static ID3D12Device5 *device;
 static ID3D12GraphicsCommandList4 *list;
-static ID3D12Resource *buffers[12];
+static ID3D12Resource *buffers[16];
 static unsigned int used;
 
 static ID3D12Resource *make_buffer(UINT64 size, D3D12_RESOURCE_STATES state, const void *src, bool host)
@@ -74,7 +74,7 @@ static UINT64 build(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in, UIN
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc = {0};
     ID3D12Resource *as, *scratch, *clone;
 
-    if (updated_instances) in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     METHOD(xs, 102, size_fn)(xs, &in, &sizes);
     printf("AS type %u size %llu scratch %llu\n", in.Type, sizes.ResultDataMaxSizeInBytes, sizes.ScratchDataSizeInBytes);
     if (!xs_hw_rt_requested())
@@ -103,12 +103,32 @@ static UINT64 build(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in, UIN
     clone = buffer(sizes.ResultDataMaxSizeInBytes, AS_STATE, NULL);
     METHOD(cl, 121, copy_fn)(cl, VA(clone), VA(as),
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+    {
+        HRESULT (CDECL *refit)(ID3D12GraphicsCommandList6 *, UINT,
+                const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC updates[2];
+        D3D12_RAYTRACING_GEOMETRY_DESC geo = *in.pGeometryDescs;
+        const float moved[] = {0,0,0, 1,0,0, 0,1,0};
+        ID3D12Resource *v = buffer(sizeof(moved), D3D12_RESOURCE_STATE_GENERIC_READ, moved);
+        ID3D12Resource *temp = buffer(sizes.UpdateScratchDataSizeInBytes + 255, UAV_STATE, NULL);
+
+        geo.Triangles.VertexBuffer.StartAddress = VA(v);
+        desc.Inputs.pGeometryDescs = &geo;
+        desc.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        desc.SourceAccelerationStructureData = VA(as);
+        updates[0] = updates[1] = desc;
+        updates[1].SourceAccelerationStructureData = updates[1].DestAccelerationStructureData = VA(clone);
+        updates[1].ScratchAccelerationStructureData = (VA(temp) + 255) & ~255ull;
+        refit = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_refit_batch");
+        if (!refit || SUCCEEDED(refit(cl->host_cl, 0, updates))) exit(5);
+        CHECK(refit(cl->host_cl, 2, updates));
+    }
     return VA(clone);
 }
 
 int main(void)
 {
-    float vertices[] = {0,0,0, 1,0,0, 0,1,0};
+    float vertices[] = {0,0,2, 1,0,2, 0,1,2};
     UINT16 indices[] = {0,1,2};
     D3D12_RAYTRACING_GEOMETRY_DESC geo = {0};
     D3D12_RAYTRACING_INSTANCE_DESC inst = {0};

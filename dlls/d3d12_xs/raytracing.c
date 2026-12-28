@@ -87,13 +87,18 @@ struct rt_entry
     BOOL top;
     BOOL ready;
     UINT view;
+    UINT build_flags, geometry_count;
+    D3D12_RAYTRACING_GEOMETRY_DESC *layout;
 };
 
 struct xs_rt_state
 {
     ID3D12Device5 *device;
+    HRESULT (CDECL *refit_batch)(ID3D12GraphicsCommandList6 *, UINT, const xs_build *);
     SRWLOCK lock;
     struct rt_storage *storage;
+    ID3D12Resource *scratch;
+    UINT64 scratch_busy;
     struct rt_entry *buckets[16384];
     UINT64 allocated;
     UINT views;
@@ -112,6 +117,7 @@ static struct xs_rt_state *rt_get(struct xs_device *dev)
         free(rt);
         return NULL;
     }
+    rt->refit_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_refit_batch");
     if ((old = InterlockedCompareExchangePointer((void **)&dev->rt, rt, NULL)))
     {
         ID3D12Device5_Release(rt->device);
@@ -133,6 +139,7 @@ void xs_rt_destroy(struct xs_device *dev)
         while ((e = rt->buckets[i]))
         {
             rt->buckets[i] = e->next;
+            free(e->layout);
             free(e);
         }
     while ((block = rt->storage))
@@ -141,9 +148,54 @@ void xs_rt_destroy(struct xs_device *dev)
         ID3D12Resource_Release(block->resource);
         free(block);
     }
+    if (rt->scratch) ID3D12Resource_Release(rt->scratch);
     ID3D12Device5_Release(rt->device);
     free(rt);
     dev->rt = NULL;
+}
+
+/* Bound the resident scratch pool. Large builds and exhausted pools
+ * continue to use individual allocator-backed reservations. */
+#define RT_SCRATCH_SLICE (1ull << 20)
+
+UINT64 xs_rt_borrow_scratch(struct xs_device *dev, UINT64 *lease)
+{
+    struct xs_rt_state *rt = dev->rt;
+    UINT64 va = 0;
+    DWORD slot;
+
+    AcquireSRWLockExclusive(&rt->lock);
+    if (!rt->scratch)
+    {
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+        D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 64 * RT_SCRATCH_SLICE,
+                .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+
+        if (FAILED(ID3D12Device5_CreateCommittedResource(rt->device, &heap, 0, &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL, &IID_ID3D12Resource, (void **)&rt->scratch)))
+            goto done;
+    }
+    if (BitScanForward64(&slot, ~rt->scratch_busy))
+    {
+        rt->scratch_busy |= 1ull << slot;
+        *lease |= 1ull << slot;
+        va = ID3D12Resource_GetGPUVirtualAddress(rt->scratch) + slot * RT_SCRATCH_SLICE;
+    }
+done:
+    ReleaseSRWLockExclusive(&rt->lock);
+    return va;
+}
+
+void xs_rt_return_scratch(struct xs_device *dev, UINT64 *lease)
+{
+    struct xs_rt_state *rt = dev ? dev->rt : NULL;
+
+    if (!rt) return;
+    AcquireSRWLockExclusive(&rt->lock);
+    rt->scratch_busy &= ~*lease;
+    *lease = 0;
+    ReleaseSRWLockExclusive(&rt->lock);
 }
 
 static struct rt_entry **rt_slot(struct xs_rt_state *rt, UINT64 guest)
@@ -251,13 +303,37 @@ done:
     return va;
 }
 
-static void rt_publish(struct xs_rt_state *rt, UINT64 guest, UINT64 host)
+static void rt_publish(struct xs_rt_state *rt, UINT64 guest, UINT64 host, const xs_inputs *inputs, UINT64 clone)
 {
     struct rt_entry *e;
 
     AcquireSRWLockExclusive(&rt->lock);
     if ((e = *rt_slot(rt, guest)) && (!host || host == e->host))
     {
+        const D3D12_RAYTRACING_GEOMETRY_DESC *layout = NULL;
+        const struct rt_entry *src;
+        UINT count = 0, flags = 0;
+
+        if (host && !e->top && inputs && (inputs->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE))
+        {
+            flags = inputs->Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            count = inputs->NumDescs;
+            layout = inputs->pGeometryDescs;
+        }
+        else if (clone && (src = *rt_slot(rt, clone)) && src->ready && src->layout)
+        {
+            flags = src->build_flags;
+            count = src->geometry_count;
+            layout = src->layout;
+        }
+        if (e->geometry_count != count)
+        {
+            free(e->layout);
+            e->layout = count ? malloc(count * sizeof(*layout)) : NULL;
+            e->geometry_count = e->layout ? count : 0;
+        }
+        if (e->layout) memcpy(e->layout, layout, count * sizeof(*layout));
+        e->build_flags = flags;
         e->ready = !!host;
         if (e->view && rt->addresses[e->view] != (e->top ? host : 0))
         {
@@ -303,10 +379,13 @@ static bool rt_positions(struct xs_cmd_list *cl, D3D12_RAYTRACING_GEOMETRY_TRIAN
     float *out;
     UINT i;
 
-    if (stride < 8 || stride % 4 || bytes > UINT_MAX || !rt_snapshot(&header, source, sizeof(header))) return false;
+    /* StartAddress points to the first quantised vertex. The two
+     * float3 records and axis selector immediately precede it. */
+    if (stride < 8 || stride % 4 || bytes > UINT_MAX || source < sizeof(header)
+            || !rt_snapshot(&header, source - sizeof(header), sizeof(header))) return false;
     if (!(out = rt_upload(cl, 12ull * t->VertexCount, &t->VertexBuffer.StartAddress))) return false;
     if (!(values = malloc(bytes))) return false;
-    if (!rt_snapshot(values, source + sizeof(header), bytes))
+    if (!rt_snapshot(values, source, bytes))
     {
         free(values);
         return false;
@@ -452,7 +531,65 @@ static bool rt_instances(struct xs_rt_state *rt, struct xs_cmd_list *cl, xs_inpu
     return true;
 }
 
-static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest)
+/* PERFORM_UPDATE promises unchanged index data and primitive activity.
+ * The host still needs a compatible previous build. Upload addresses may
+ * rotate, so compare the translated geometry layout, not its backing. */
+static bool rt_can_refit(struct xs_rt_state *rt, const xs_build *d)
+{
+    const xs_inputs *in = &d->Inputs;
+    const struct rt_entry *e;
+    UINT i;
+    bool ok = false;
+
+    AcquireSRWLockShared(&rt->lock);
+    e = *rt_slot(rt, d->SourceAccelerationStructureData);
+    if (e && e->ready && e->layout && e->host == d->DestAccelerationStructureData
+            && e->geometry_count == in->NumDescs && e->build_flags == in->Flags)
+    {
+        for (i = 0; i < in->NumDescs; ++i)
+        {
+            const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *a = &e->layout[i].Triangles;
+            const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *b = &in->pGeometryDescs[i].Triangles;
+            if (e->layout[i].Flags != in->pGeometryDescs[i].Flags || a->IndexFormat != b->IndexFormat
+                    || a->VertexFormat != b->VertexFormat || a->VertexCount != b->VertexCount
+                    || a->IndexCount != b->IndexCount || !!a->Transform3x4 != !!b->Transform3x4
+                    || a->VertexBuffer.StrideInBytes != b->VertexBuffer.StrideInBytes)
+                break;
+        }
+        ok = i == in->NumDescs;
+    }
+    ReleaseSRWLockShared(&rt->lock);
+    return ok;
+}
+
+struct rt_refits
+{
+    xs_build builds[64];
+    UINT count;
+    UINT64 used;
+};
+
+static void rt_flush_refits(struct xs_cmd_list *cl, struct rt_refits *pending)
+{
+    static LONG batches;
+    UINT i;
+
+    if (!pending || !pending->count) return;
+    xs_cl_prepare_as(cl);
+    if (pending->count == 1 || FAILED(cl->dev->rt->refit_batch(cl->host_cl, pending->count, pending->builds)))
+    {
+        for (i = 0; i < pending->count; ++i)
+            ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, &pending->builds[i], 0, NULL);
+    }
+    else if (InterlockedIncrement(&batches) <= 4)
+        WARN("RT_REFIT_BATCH count=%u scratch=%I64u\n", pending->count, pending->used);
+    for (i = 0; i < pending->count; ++i)
+        free((void *)pending->builds[i].Inputs.pGeometryDescs);
+    pending->count = 0;
+    pending->used = 0;
+}
+
+static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_refits *pending)
 {
     struct xs_rt_state *rt = rt_get(cl->dev);
     xs_build d = *guest;
@@ -467,13 +604,17 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest)
     LONG n;
 
     if (!rt || !cl->host_cl || !cl->alloc || !cl->is_recording || !dst) return false;
+    if (top || guest->SourceAccelerationStructureData != dst
+            || !(guest->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE))
+        rt_flush_refits(cl, pending);
     if (!in->NumDescs || in->DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY) goto fail;
-    /* The guest owns the compacted representation. Rebuild from its full
-     * geometry on every request, including updates and rehydrations. */
+    /* Rehydrate and incompatible updates always have full geometry. */
     in->Flags &= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY;
-    d.SourceAccelerationStructureData = 0;
+    if (!top && (guest->Inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)))
+        in->Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     if (top)
     {
         reason = "instances";
@@ -494,6 +635,23 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest)
     if (!sizes.ResultDataMaxSizeInBytes) goto fail;
     reason = "storage";
     if (!(d.DestAccelerationStructureData = rt_reserve(rt, dst, sizes.ResultDataMaxSizeInBytes, top))) goto fail;
+    if (!top && (guest->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
+            && guest->SourceAccelerationStructureData == dst && rt_can_refit(rt, &d))
+    {
+        static LONG updates;
+        LONG update = InterlockedIncrement(&updates);
+        d.SourceAccelerationStructureData = d.DestAccelerationStructureData;
+        in->Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        sizes.ScratchDataSizeInBytes = sizes.UpdateScratchDataSizeInBytes;
+        if (!(update & (update - 1)))
+            WARN("RT_REFIT n=%ld f=%I64u geometries=%u\n", update, cl->dev->dbg_present_count, in->NumDescs);
+    }
+    else d.SourceAccelerationStructureData = 0;
+    if (!d.SourceAccelerationStructureData || cl->rt_scratch_size < sizes.ScratchDataSizeInBytes)
+        rt_flush_refits(cl, pending);
+    if (!cl->rt_scratch_size && sizes.ScratchDataSizeInBytes && sizes.ScratchDataSizeInBytes <= RT_SCRATCH_SLICE
+            && (cl->rt_scratch = xs_host_rt_scratch(cl)))
+        cl->rt_scratch_size = RT_SCRATCH_SLICE;
     if (cl->rt_scratch_size < sizes.ScratchDataSizeInBytes)
     {
         UINT64 capacity = (sizes.ScratchDataSizeInBytes + 65535) & ~65535ull;
@@ -502,9 +660,27 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest)
         cl->rt_scratch_size = capacity;
     }
     d.ScratchAccelerationStructureData = cl->rt_scratch;
-    xs_cl_prepare_as(cl);
-    ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, &d, 0, NULL);
-    rt_publish(rt, dst, d.DestAccelerationStructureData);
+    if (pending && rt->refit_batch && d.SourceAccelerationStructureData)
+    {
+        /* Reservations never overlap. A repeated destination or reuse of
+         * scratch requires the previous group to complete first. Refits
+         * leave the published host address and geometry layout unchanged. */
+        for (i = 0; i < pending->count; ++i)
+            if (pending->builds[i].DestAccelerationStructureData == d.DestAccelerationStructureData) break;
+        if (i < pending->count || pending->count == ARRAY_SIZE(pending->builds)
+                || sizes.ScratchDataSizeInBytes > cl->rt_scratch_size - pending->used)
+            rt_flush_refits(cl, pending);
+        d.ScratchAccelerationStructureData += pending->used;
+        pending->used += (sizes.ScratchDataSizeInBytes + 255) & ~255ull;
+        pending->builds[pending->count++] = d;
+        geometry = NULL;
+    }
+    else
+    {
+        xs_cl_prepare_as(cl);
+        ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, &d, 0, NULL);
+        rt_publish(rt, dst, d.DestAccelerationStructureData, in, 0);
+    }
     n = InterlockedIncrement(&recorded[top]);
     if (n <= 4 || !(n & (n - 1)))
         WARN("RT_RECORD top=%d n=%ld f=%I64u va=%I64x host=%I64x result=%I64u scratch=%I64u\n", top,
@@ -513,10 +689,11 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest)
     free(geometry);
     return true;
 fail:
+    rt_flush_refits(cl, pending);
     n = InterlockedIncrement(&failed);
     if (n <= 12 || !(n & (n - 1)))
         WARN("RT_REJECT n=%ld top=%d va=%I64x reason=%s\n", n, top, dst, reason);
-    rt_publish(rt, dst, 0);
+    rt_publish(rt, dst, 0, NULL, 0);
     free(geometry);
     return false;
 }
@@ -539,17 +716,18 @@ static void rt_clone(struct xs_cmd_list *cl, UINT64 dst, UINT64 src)
     ReleaseSRWLockShared(&rt->lock);
     if (!from || !(to = rt_reserve(rt, dst, size, top)))
     {
-        rt_publish(rt, dst, 0);
+        rt_publish(rt, dst, 0, NULL, 0);
         return;
     }
     xs_cl_prepare_as(cl);
     ID3D12GraphicsCommandList6_CopyRaytracingAccelerationStructure(cl->host_cl, to, from,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
-    rt_publish(rt, dst, to);
+    rt_publish(rt, dst, to, NULL, src);
 }
 
 static void WINAPI rt_build(void *builder, struct xs_cmd_list *cl, UINT count, const struct xs_rt_batch *batch)
 {
+    struct rt_refits pending = {0};
     UINT i;
     for (i = 0; i < count; ++i) rt_inspect(cl, &batch[i].desc, FALSE, batch[i].count);
     for (i = 0; i < count; ++i)
@@ -558,7 +736,8 @@ static void WINAPI rt_build(void *builder, struct xs_cmd_list *cl, UINT count, c
         xs_sizes sizes = {0};
         UINT j;
 
-        if (!rt_record(cl, &b->desc) || !b->count || !b->post) continue;
+        if (b->count) rt_flush_refits(cl, &pending);
+        if (!rt_record(cl, &b->desc, b->count || count < 2 ? NULL : &pending) || !b->count || !b->post) continue;
         /* Compaction currently clones the complete structure. Report the
          * guest footprint of that clone, never the size of the unrelated
          * native storage allocation. Publish alongside other GPU writes. */
@@ -581,6 +760,7 @@ static void WINAPI rt_build(void *builder, struct xs_cmd_list *cl, UINT count, c
                         post->DestBuffer, sizes.ResultDataMaxSizeInBytes);
         }
     }
+    rt_flush_refits(cl, &pending);
 }
 
 static HRESULT WINAPI rt_rehydrate(void *builder, struct xs_cmd_list *cl, UINT count,
@@ -588,7 +768,7 @@ static HRESULT WINAPI rt_rehydrate(void *builder, struct xs_cmd_list *cl, UINT c
 {
     UINT i;
     for (i = 0; i < count; ++i) rt_inspect(cl, &batch[i], TRUE, 0);
-    for (i = 0; i < count; ++i) rt_record(cl, &batch[i]);
+    for (i = 0; i < count; ++i) rt_record(cl, &batch[i], NULL);
     return S_OK;
 }
 

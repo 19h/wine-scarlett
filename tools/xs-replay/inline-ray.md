@@ -34,7 +34,12 @@ of those triangles. EIPK checks the X component of indirect dispatch records
 at command-list boundaries. It cannot establish pixel correctness or the
 other two dimensions. Check the actual frames as well.
 
-The bridge rebuilds from geometry for updates and rehydrations. Compact
+The bridge refits compatible in-place BLAS updates. Independent refits
+within one builder call can share a Vulkan build command. Repeated
+destinations, scratch reuse and dependent operations end the group.
+The host allocator retains GPU scratch slices until retirement. Large
+builds and pool exhaustion use allocator-backed upload reservations.
+Other updates and rehydrations rebuild from geometry. Compact
 copies currently use full clones and report the full guest footprint.
 Acceleration storage is retained until device destruction. The shader path
 handles compute BVH32 and BVH64 triangle traversal. It does not cover
@@ -67,8 +72,10 @@ XS_HW_RT=1 "$build/wine" ./rtxs28.exe
 
 The disabled test checks the legacy XS estimate and zero host sizes. With RT
 enabled, the fixture calls the XS device and command list tables for sizing,
-building, cloning and updating. It clones indexed triangle geometry, builds a
-top level with that clone, then updates its transform from z=8 to z=3. A raw
+building, cloning and updating. It clones indexed triangle geometry,
+refits both the original and clone together from z=2 to z=0 through the
+private backend entry point, builds a top level with the clone, then
+updates its transform from z=8 to z=3. A raw
 compute pipeline on the same host list consumes the top level by device
 address. The XS queue and fence publish the result. Expect
 

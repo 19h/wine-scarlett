@@ -9193,6 +9193,7 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
     hr = cl->host_recording ? xs_host_list_close(cl->host_recording)
             : ID3D12GraphicsCommandList6_Close(cl->host_cl);
     if (FAILED(hr)) ERR("piece %u of list %p did not close: hr=%#x\n", cl->part_count, cl, (unsigned)hr);
+    cl->rt_scratch = cl->rt_scratch_size = 0;
     /* only one list records on a host allocator at a time: the closed piece has made room */
     if (FAILED(xs_device_open_host_list(cl->dev, cl->host_type, cl->alloc, NULL, &next)))
     {

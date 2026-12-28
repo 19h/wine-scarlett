@@ -3071,6 +3071,7 @@ struct xs_host_alloc
     ID3D12CommandAllocator *alloc;
     struct xs_host_alloc *next;
     struct xs_host_alloc *chained;
+    UINT64 rt_scratch_lease;
     D3D12_COMMAND_LIST_TYPE type;
     volatile LONG leases;
     volatile LONG recording;
@@ -3083,6 +3084,15 @@ struct xs_host_alloc
     UINT64 mirror_pages[192];
     struct xs_mirror_spill_ref *mirror_spills;
 };
+
+/* Only one list records on this host allocator at once. Closed lists can
+ * still overlap on the GPU, so give each recording its own slice. */
+UINT64 xs_host_rt_scratch(struct xs_cmd_list *cl)
+{
+    struct xs_host_alloc *ha = cl->host_recording ? cl->host_recording->host_alloc : NULL;
+
+    return ha ? xs_rt_borrow_scratch(cl->dev, &ha->rt_scratch_lease) : 0;
+}
 
 static UINT xs_cl_pool_index(D3D12_COMMAND_LIST_TYPE t)
 {
@@ -3099,6 +3109,7 @@ static void xs_host_alloc_clear_handoff(struct xs_host_alloc *ha)
     struct xs_host_alloc *chained;
 
     if (!ha) return;
+    if (ha->rt_scratch_lease) xs_rt_return_scratch(ha->dev, &ha->rt_scratch_lease);
     if (ha->indirect_uploads)
     {
         struct xs_indirect_upload *u = ha->indirect_uploads;
@@ -3165,7 +3176,8 @@ static void xs_host_alloc_release_lease(struct xs_host_alloc *ha)
     }
     t = xs_cl_pool_index(ha->type);
     clean = !ReadAcquire(&ha->dirty) && !__atomic_load_n(&ha->last_submit_epoch, __ATOMIC_ACQUIRE)
-            && !ha->indirect_uploads && !ha->indirect_sources && !ha->has_mirror_handoff && !ha->chained;
+            && !ha->indirect_uploads && !ha->indirect_sources && !ha->has_mirror_handoff && !ha->chained
+            && !ha->rt_scratch_lease;
     AcquireSRWLockExclusive(&s_host_alloc_lock);
     ha->next = NULL;
     if (clean)
@@ -3326,6 +3338,7 @@ HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *a)
                 hr = ID3D12CommandAllocator_Reset(old_ha->alloc);
             if (SUCCEEDED(hr))
             {
+                if (old_ha->rt_scratch_lease) xs_rt_return_scratch(a->dev, &old_ha->rt_scratch_lease);
                 __atomic_store_n(&old_ha->last_submit_epoch, 0, __ATOMIC_RELEASE);
                 ReleaseSRWLockExclusive(&a->alloc_lock);
                 return S_OK;

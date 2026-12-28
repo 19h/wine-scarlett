@@ -2,6 +2,7 @@
  * The builder ABI is separate from ID3D12GraphicsCommandList4. */
 #include "d3d12_xs_private.h"
 #include "wine/exception.h"
+#include "wine/rbtree.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -80,21 +81,78 @@ struct rt_storage
     UINT64 va, used, capacity;
 };
 
-struct rt_entry
+struct rt_blas_view
 {
-    struct rt_entry *next;
-    UINT64 guest, host, capacity;
+    UINT64 host, capacity;
+};
+
+/* A BLAS owns one immutable Vulkan view. A TLAS owns the views referenced
+ * by its instance array, including masked instances. Cloning a TLAS shares
+ * that array. Neither the backing buffer nor the view is destroyed here. */
+struct rt_owner
+{
+    struct rb_entry idle;
+    UINT64 host, capacity;
+    UINT refs, count;
+    bool published;
+    struct rt_owner *children[];
+};
+
+/* A recording can change the name-to-view mapping before it reaches
+ * the queue. Keep the previous definition available until submission,
+ * so dropping a speculative list can roll back that change. */
+struct rt_binding
+{
+    struct rt_binding *previous;
+    struct rt_owner *owner;
+    UINT refs;
+    bool submitted, discarded;
+    UINT64 host, capacity, extent;
     BOOL top;
-    BOOL ready;
-    UINT view;
     UINT build_flags, geometry_count;
     xs_sizes sizes;
     D3D12_RAYTRACING_GEOMETRY_DESC *layout;
 };
 
+struct rt_entry
+{
+    struct rt_entry *next;
+    UINT64 guest, end;
+    struct rt_blas_view *views;
+    struct rt_binding *current, *submitted, *resident;
+    UINT64 submitted_epoch, resident_epoch;
+    struct rb_entry range;
+    UINT view;
+    bool displaced;
+};
+
+struct rt_use
+{
+    struct rt_entry *dst;
+    struct rt_binding *binding;
+};
+
+struct xs_rt_work
+{
+    struct xs_rt_state *rt;
+    struct rt_use *uses;
+    UINT refs, count, capacity;
+    bool submitted;
+};
+
+struct rt_submission
+{
+    struct rt_submission *next;
+    struct xs_rt_work *work;
+    UINT64 epoch, serial, wait;
+    bool captured;
+};
+
 struct xs_rt_state
 {
     ID3D12Device5 *device;
+    HRESULT (CDECL *build)(ID3D12GraphicsCommandList6 *, const xs_build *, UINT64);
+    HRESULT (CDECL *clone)(ID3D12GraphicsCommandList6 *, UINT64, UINT64);
     HRESULT (CDECL *refit_batch)(ID3D12GraphicsCommandList6 *, UINT, const xs_build *);
     SRWLOCK lock;
     struct rt_storage *storage;
@@ -105,11 +163,38 @@ struct xs_rt_state
     UINT views;
     UINT64 generation;
     UINT64 addresses[XS_RT_VIEW_COUNT];
+    struct rb_tree idle, ranges;
+    struct rt_submission *head, *tail;
+    UINT64 applied;
+    bool recycle;
+    UINT64 n_idle, n_reused, b_reused, b_idle, n_displaced, n_late, n_work, n_submit;
 };
+
+static int rt_compare_idle(const void *key, const struct rb_entry *node)
+{
+    const struct rt_owner *a = key, *b = RB_ENTRY_VALUE(node, struct rt_owner, idle);
+
+    if (a->capacity != b->capacity) return a->capacity < b->capacity ? -1 : 1;
+    return a->host == b->host ? 0 : a->host < b->host ? -1 : 1;
+}
+
+/* Only nonempty, disjoint, half-open guest intervals enter this tree.
+ * The query is a new published range and can intersect multiple entries. */
+static int rt_compare_range(const void *key, const struct rb_entry *node)
+{
+    const struct rt_entry *a = key, *b = RB_ENTRY_VALUE(node, struct rt_entry, range);
+
+    if (a->end <= b->guest) return -1;
+    if (a->guest >= b->end) return 1;
+    return 0;
+}
+
+static void rt_free_tracking(struct xs_rt_state *rt);
 
 static struct xs_rt_state *rt_get(struct xs_device *dev)
 {
     struct xs_rt_state *rt, *old;
+    HMODULE backend;
 
     if ((rt = __atomic_load_n(&dev->rt, __ATOMIC_ACQUIRE))) return rt;
     if (!(rt = calloc(1, sizeof(*rt)))) return NULL;
@@ -118,7 +203,13 @@ static struct xs_rt_state *rt_get(struct xs_device *dev)
         free(rt);
         return NULL;
     }
-    rt->refit_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_refit_batch");
+    backend = GetModuleHandleW(L"wined3d.dll");
+    rt->build = (void *)GetProcAddress(backend, "vkd3d_build_as_sized");
+    rt->clone = (void *)GetProcAddress(backend, "vkd3d_clone_as");
+    rt->refit_batch = (void *)GetProcAddress(backend, "vkd3d_refit_batch");
+    rb_init(&rt->idle, rt_compare_idle);
+    rb_init(&rt->ranges, rt_compare_range);
+    rt->recycle = rt->build && rt->clone;
     if ((old = InterlockedCompareExchangePointer((void **)&dev->rt, rt, NULL)))
     {
         ID3D12Device5_Release(rt->device);
@@ -136,11 +227,12 @@ void xs_rt_destroy(struct xs_device *dev)
     UINT i;
 
     if (!rt) return;
+    rt_free_tracking(rt);
     for (i = 0; i < ARRAY_SIZE(rt->buckets); ++i)
         while ((e = rt->buckets[i]))
         {
             rt->buckets[i] = e->next;
-            free(e->layout);
+            free(e->views);
             free(e);
         }
     while ((block = rt->storage))
@@ -206,6 +298,317 @@ static struct rt_entry **rt_slot(struct xs_rt_state *rt, UINT64 guest)
     return p;
 }
 
+/* All ownership transitions use rt->lock. A command list can be held,
+ * submitted repeatedly or discarded. Recording alone is never evidence
+ * that the old contents of a guest range have been overwritten. */
+static void rt_stop_reuse(struct xs_rt_state *rt)
+{
+    if (rt->recycle) WARN("Incomplete RT lifetime information, retaining all subsequent views.\n");
+    rt->recycle = false;
+}
+
+static struct rt_owner *rt_retain(struct rt_owner *owner)
+{
+    if (owner) ++owner->refs;
+    return owner;
+}
+
+static void rt_release(struct xs_rt_state *rt, struct rt_owner *owner)
+{
+    UINT i;
+
+    if (!owner || --owner->refs) return;
+    if (owner->host && owner->published && rt->recycle)
+    {
+        if (!rb_put(&rt->idle, owner, &owner->idle))
+        {
+            rt->n_idle++;
+            rt->b_idle += owner->capacity;
+            return;
+        }
+        rt_stop_reuse(rt);
+    }
+    for (i = 0; i < owner->count; ++i) rt_release(rt, owner->children[i]);
+    free(owner);
+}
+
+static struct rt_owner *rt_new_owner(struct xs_rt_state *rt, UINT children)
+{
+    struct rt_owner *owner;
+
+    if (!rt->recycle) return NULL;
+    if (!(owner = calloc(1, sizeof(*owner) + (SIZE_T)children * sizeof(*owner->children))))
+    {
+        rt_stop_reuse(rt);
+        return NULL;
+    }
+    owner->refs = 1;
+    return owner;
+}
+
+static struct rt_binding *rt_binding_get(struct rt_binding *binding)
+{
+    if (binding) ++binding->refs;
+    return binding;
+}
+
+static void rt_binding_put(struct xs_rt_state *rt, struct rt_binding *binding)
+{
+    while (binding && !--binding->refs)
+    {
+        struct rt_binding *previous = binding->previous;
+
+        rt_release(rt, binding->owner);
+        free(binding->layout);
+        free(binding);
+        binding = previous;
+    }
+}
+
+static void rt_update_view(struct xs_rt_state *rt, struct rt_entry *e)
+{
+    UINT64 address = e->current && e->current->top ? e->current->host : 0;
+
+    if (e->view && rt->addresses[e->view] != address)
+    {
+        rt->addresses[e->view] = address;
+        ++rt->generation;
+    }
+}
+
+static void rt_prune(struct xs_rt_state *rt, struct rt_entry *e)
+{
+    struct rt_binding *b = e->current;
+
+    while (b && b->discarded) b = b->previous;
+    if (!b || b->submitted) b = e->submitted;
+    if (b != e->current)
+    {
+        rt_binding_get(b);
+        rt_binding_put(rt, e->current);
+        e->current = b;
+    }
+    rt_update_view(rt, e);
+}
+
+static void rt_note(struct xs_rt_state *rt, struct xs_cmd_list *cl, struct rt_entry *dst,
+        struct rt_binding *binding)
+{
+    struct xs_host_list *rec = cl->host_recording;
+    struct xs_rt_work *work;
+    struct rt_use *use;
+
+    if (!rt->recycle) return;
+    if (!rec || !binding->owner) goto fail;
+    if (!(work = rec->rt_work))
+    {
+        if (!(work = calloc(1, sizeof(*work)))) goto fail;
+        work->rt = rt;
+        work->refs = 1;
+        rec->rt_work = work;
+        ++rt->n_work;
+    }
+    if (work->count == work->capacity)
+    {
+        UINT capacity = work->capacity ? 2 * work->capacity : 8;
+        struct rt_use *uses;
+
+        if (capacity <= work->capacity || !(uses = realloc(work->uses, (SIZE_T)capacity * sizeof(*uses)))) goto fail;
+        work->uses = uses;
+        work->capacity = capacity;
+    }
+    use = &work->uses[work->count++];
+    *use = (struct rt_use){.dst = dst, .binding = rt_binding_get(binding)};
+    return;
+fail:
+    rt_stop_reuse(rt);
+}
+
+static void rt_drop_work(struct xs_rt_work *work)
+{
+    UINT i;
+
+    if (--work->refs) return;
+    for (i = 0; i < work->count; ++i)
+    {
+        const struct rt_use *use = &work->uses[i];
+
+        if (use->dst && !work->submitted)
+        {
+            use->binding->discarded = true;
+            rt_prune(work->rt, use->dst);
+        }
+        rt_binding_put(work->rt, use->binding);
+    }
+    --work->rt->n_work;
+    free(work->uses);
+    free(work);
+}
+
+void xs_rt_discard(struct xs_rt_work *work)
+{
+    struct xs_rt_state *rt = work->rt;
+
+    AcquireSRWLockExclusive(&rt->lock);
+    rt_drop_work(work);
+    ReleaseSRWLockExclusive(&rt->lock);
+}
+
+void xs_rt_submit(struct xs_rt_work *work, UINT64 epoch)
+{
+    struct xs_rt_state *rt = work->rt;
+    struct rt_submission *s, **link;
+    UINT i;
+
+    AcquireSRWLockExclusive(&rt->lock);
+    work->submitted = true;
+    for (i = 0; i < work->count; ++i)
+    {
+        const struct rt_use *use = &work->uses[i];
+        struct rt_entry *dst = use->dst;
+
+        if (!dst) continue;
+        use->binding->submitted = true;
+        rt_binding_put(rt, use->binding->previous);
+        use->binding->previous = NULL;
+        if (epoch >= dst->submitted_epoch)
+        {
+            rt_binding_put(rt, dst->submitted);
+            dst->submitted = rt_binding_get(use->binding);
+            dst->submitted_epoch = epoch;
+            dst->displaced = false;
+        }
+        rt_prune(rt, dst);
+    }
+    if (!rt->recycle) goto done;
+    if (!epoch || epoch <= rt->applied || !(s = calloc(1, sizeof(*s))))
+    {
+        rt_stop_reuse(rt);
+        goto done;
+    }
+    ++work->refs;
+    ++rt->n_submit;
+    s->work = work;
+    s->epoch = epoch;
+    if (rt->tail && rt->tail->epoch > epoch)
+    {
+        for (link = &rt->head; *link && (*link)->epoch <= epoch; link = &(*link)->next) ;
+        s->next = *link;
+        *link = s;
+    }
+    else
+    {
+        if (rt->tail) rt->tail->next = s;
+        else rt->head = s;
+        rt->tail = s;
+    }
+done:
+    ReleaseSRWLockExclusive(&rt->lock);
+}
+
+/* Retire the submitted generation only. A newer recording for the same
+ * address, including an in-place rebuild, may already be visible to CPU
+ * lookups. Its owner is independent of the retired generation. */
+static void rt_complete_write(struct xs_rt_state *rt, const struct rt_use *use, UINT64 epoch)
+{
+    struct rt_entry *e = use->dst;
+    struct rb_entry *node;
+
+    if (e->end) rb_remove(&rt->ranges, &e->range);
+    rt_binding_put(rt, e->resident);
+    e->resident = rt_binding_get(use->binding);
+    e->resident_epoch = epoch;
+    e->end = e->resident->extent ? e->guest + e->resident->extent : 0;
+    if (!e->end) return;
+    while ((node = rb_get(&rt->ranges, e)))
+    {
+        struct rt_entry *old = RB_ENTRY_VALUE(node, struct rt_entry, range);
+
+        rb_remove(&rt->ranges, node);
+        old->end = 0;
+        if (old->submitted == old->resident && old->submitted_epoch == old->resident_epoch)
+        {
+            rt_binding_put(rt, old->submitted);
+            old->submitted = NULL;
+            old->displaced = true;
+            ++rt->n_displaced;
+            rt_prune(rt, old);
+        }
+        rt_binding_put(rt, old->resident);
+        old->resident = NULL;
+    }
+    rb_put(&rt->ranges, e, &e->range);
+}
+
+void xs_rt_retire(struct xs_device *dev, const struct xs_retire_window *window)
+{
+    struct xs_rt_state *rt = __atomic_load_n(&dev->rt, __ATOMIC_ACQUIRE);
+    struct rt_submission *s;
+    UINT i;
+
+    if (!rt) return;
+    AcquireSRWLockExclusive(&rt->lock);
+    /* Freeze both cutoffs once. Let all older CPU handoffs reach their
+     * queues, then wait for every such submission across the device. */
+    for (s = rt->head; s; s = s->next)
+    {
+        if (!s->captured)
+        {
+            if (s->epoch > window->submitted) break;
+            s->serial = window->serial;
+            s->captured = true;
+        }
+        if (!s->wait && s->serial <= window->handed_off)
+            s->wait = max(s->epoch, window->submitted);
+    }
+    while ((s = rt->head) && s->wait && s->wait <= window->completed)
+    {
+        if (rt->recycle)
+            for (i = 0; i < s->work->count; ++i)
+                if (s->work->uses[i].dst) rt_complete_write(rt, &s->work->uses[i], s->epoch);
+        rt->applied = s->epoch;
+        rt->head = s->next;
+        if (!rt->head) rt->tail = NULL;
+        rt_drop_work(s->work);
+        free(s);
+        --rt->n_submit;
+    }
+    if (XS_GETENV("XS_RT_ARENA_STATS") && !(dev->dbg_present_count % 128))
+        WARN("RT_ARENA f=%I64u on=%d alloc=%I64u idle=%I64u/%I64u reused=%I64u/%I64u"
+                " displaced=%I64u late=%I64u work=%I64u submit=%I64u applied=%I64u\n",
+                dev->dbg_present_count, rt->recycle, rt->allocated, rt->n_idle, rt->b_idle, rt->n_reused,
+                rt->b_reused, rt->n_displaced, rt->n_late, rt->n_work, rt->n_submit, rt->applied);
+    ReleaseSRWLockExclusive(&rt->lock);
+}
+
+static void rt_free_tracking(struct xs_rt_state *rt)
+{
+    struct rt_submission *s;
+    struct rb_entry *node;
+    struct rt_entry *e;
+    UINT i;
+
+    rt->recycle = false;
+    while ((s = rt->head))
+    {
+        rt->head = s->next;
+        rt_drop_work(s->work);
+        free(s);
+    }
+    for (i = 0; i < ARRAY_SIZE(rt->buckets); ++i)
+        for (e = rt->buckets[i]; e; e = e->next)
+        {
+            rt_binding_put(rt, e->current);
+            rt_binding_put(rt, e->submitted);
+            rt_binding_put(rt, e->resident);
+        }
+    while ((node = rt->idle.root))
+    {
+        rb_remove(&rt->idle, node);
+        free(RB_ENTRY_VALUE(node, struct rt_owner, idle));
+    }
+}
+
 UINT xs_rt_view_id(struct xs_device *dev, UINT64 guest)
 {
     struct xs_rt_state *rt;
@@ -223,7 +626,7 @@ UINT xs_rt_view_id(struct xs_device *dev, UINT64 guest)
     if (e && !e->view && rt->views + 1 < XS_RT_VIEW_COUNT)
     {
         e->view = ++rt->views;
-        rt->addresses[e->view] = e->ready && e->top ? e->host : 0;
+        rt->addresses[e->view] = e->current && e->current->top ? e->current->host : 0;
         ++rt->generation;
         if (e->view < 24) WARN("RT_VIEW id=%u guest=%I64x host=%I64x\n", e->view, guest, rt->addresses[e->view]);
     }
@@ -249,42 +652,30 @@ UINT xs_rt_refresh_views(struct xs_device *dev, UINT32 *values, UINT64 *generati
     return words;
 }
 
-static UINT64 rt_reserve(struct xs_rt_state *rt, UINT64 guest, UINT64 bytes, BOOL top)
+/* rt->lock is held. Only the next address is aligned. The padding
+ * after the view cannot be used to grow an existing Vulkan object. */
+static UINT64 rt_allocate(struct xs_rt_state *rt, UINT64 bytes)
 {
     struct rt_storage *block;
-    struct rt_entry **slot, *e;
-    UINT64 va = 0;
+    UINT64 va, allocation;
 
-    if (!guest || !bytes || bytes > UINT_MAX) return 0;
-    bytes = (bytes + 255) & ~255ull;
-    AcquireSRWLockExclusive(&rt->lock);
-    slot = rt_slot(rt, guest);
-    if (!(e = *slot))
-    {
-        if (!(e = calloc(1, sizeof(*e)))) goto done;
-        e->guest = guest;
-        *slot = e;
-    }
-    if (e->capacity >= bytes && e->top == top)
-    {
-        va = e->host;
-        goto done;
-    }
-    block = rt->storage;
-    if (!block || block->capacity - block->used < bytes)
+    allocation = (bytes + 255) & ~255ull;
+    for (block = rt->storage; block; block = block->next)
+        if (block->capacity - block->used >= allocation) break;
+    if (!block)
     {
         D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
-        D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = max(bytes, 16ull << 20),
+        D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = max(allocation, 16ull << 20),
                 .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
                 .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
 
-        if (!(block = calloc(1, sizeof(*block)))) goto done;
+        if (!(block = calloc(1, sizeof(*block)))) return 0;
         if (FAILED(ID3D12Device5_CreateCommittedResource(rt->device, &heap, 0, &desc,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, NULL,
                 &IID_ID3D12Resource, (void **)&block->resource)))
         {
             free(block);
-            goto done;
+            return 0;
         }
         block->capacity = desc.Width;
         block->va = ID3D12Resource_GetGPUVirtualAddress(block->resource);
@@ -294,56 +685,180 @@ static UINT64 rt_reserve(struct xs_rt_state *rt, UINT64 guest, UINT64 bytes, BOO
         TRACE("RT_STORAGE total=%I64u\n", rt->allocated);
     }
     va = block->va + block->used;
-    block->used += bytes;
-    e->host = va;
-    e->capacity = bytes;
-    e->top = top;
-    e->ready = FALSE;
-done:
-    ReleaseSRWLockExclusive(&rt->lock);
+    block->used += allocation;
     return va;
 }
 
-static void rt_publish(struct xs_rt_state *rt, UINT64 guest, UINT64 host, const xs_inputs *inputs,
-        const xs_sizes *sizes, UINT64 clone)
+/* Avoid passing an unrelated large allocation down a chain of clones.
+ * Rebuilds can change class. Updates always keep the published view. */
+static UINT rt_view_class(UINT size)
 {
+    return size > 1 ? 32 - __builtin_clz(size - 1) : 0;
+}
+
+/* Only take a whole, previously published view. Matching a larger class
+ * would make subsequent clones inherit that class's high water mark. */
+static struct rt_owner *rt_take_idle(struct xs_rt_state *rt, UINT64 bytes)
+{
+    struct rb_entry *n = rt->idle.root;
+    struct rt_owner *best = NULL;
+
+    while (n)
+    {
+        struct rt_owner *p = RB_ENTRY_VALUE(n, struct rt_owner, idle);
+
+        if (p->capacity < bytes) n = n->right;
+        else
+        {
+            best = p;
+            n = n->left;
+        }
+    }
+    if (!best || rt_view_class(bytes) != rt_view_class(best->capacity)) return NULL;
+    rb_remove(&rt->idle, &best->idle);
+    rt->n_idle--;
+    rt->b_idle -= best->capacity;
+    rt->n_reused++;
+    rt->b_reused += best->capacity;
+    return rt_retain(best);
+}
+
+/* Prepare a private definition. Never expose a failed reservation as a
+ * valid instance or return an uncreated Vulkan view to the idle tree. */
+static struct rt_binding *rt_reserve(struct xs_rt_state *rt, UINT64 guest, UINT64 bytes, BOOL top, bool grow)
+{
+    struct rt_entry **slot, *e;
+    struct rt_binding *b, *old;
+    struct rt_blas_view *view = NULL;
+    UINT64 va = 0, capacity = bytes;
+
+    if (!guest || !bytes || bytes > UINT_MAX || !(b = calloc(1, sizeof(*b)))) return NULL;
+    b->refs = 1;
+    b->top = top;
+    AcquireSRWLockExclusive(&rt->lock);
+    slot = rt_slot(rt, guest);
+    if (!(e = *slot))
+    {
+        if (!(e = calloc(1, sizeof(*e)))) goto done;
+        e->guest = guest;
+        *slot = e;
+    }
+    old = e->current;
+    if (old && old->top != top) old = NULL;
+    if (old && old->capacity >= bytes && (top || rt_view_class(old->capacity) == rt_view_class(bytes)))
+        goto inplace;
+    if (!top && rt->recycle)
+    {
+        if ((b->owner = rt_take_idle(rt, bytes)))
+        {
+            va = b->owner->host;
+            capacity = b->owner->capacity;
+            goto done;
+        }
+    }
+    else if (!top && old && rt_view_class(old->capacity) != rt_view_class(bytes))
+    {
+        /* Older backends cannot confirm view creation. Reuse only within
+         * a guest name, as before. */
+        if (!e->views) e->views = calloc(rt_view_class(UINT_MAX) + 1, sizeof(*e->views));
+        if (e->views)
+        {
+            view = &e->views[rt_view_class(bytes)];
+            if (view->capacity >= bytes)
+            {
+                va = view->host;
+                capacity = view->capacity;
+                goto replace;
+            }
+        }
+        else if (old->capacity >= bytes) goto inplace;
+    }
+
+    /* A TLAS may add a few instances at a time. Only a sized build can
+     * request extra space. Never treat suballocation padding as capacity. */
+    if (top && grow && old && old->capacity <= UINT_MAX / 2)
+        capacity = max(bytes, 2 * old->capacity);
+    if (!(va = rt_allocate(rt, capacity)))
+    {
+        if (old && old->capacity >= bytes) goto inplace;
+        if (capacity == bytes || !(va = rt_allocate(rt, bytes))) goto done;
+        capacity = bytes;
+    }
+    if (!top && (b->owner = rt_new_owner(rt, 0)))
+    {
+        b->owner->host = va;
+        b->owner->capacity = capacity;
+    }
+replace:
+    if (view)
+    {
+        e->views[rt_view_class(old->capacity)] = (struct rt_blas_view){old->host, old->capacity};
+        *view = (struct rt_blas_view){0};
+    }
+    goto done;
+
+inplace:
+    if (!top) b->owner = rt_retain(old->owner);
+    va = old->host;
+    capacity = old->capacity;
+done:
+    ReleaseSRWLockExclusive(&rt->lock);
+    if (!va)
+    {
+        free(b);
+        return NULL;
+    }
+    b->host = va;
+    b->capacity = capacity;
+    return b;
+}
+
+static void rt_publish(struct xs_cmd_list *cl, UINT64 guest, struct rt_binding *b, const xs_inputs *inputs,
+        const xs_sizes *sizes, const struct rt_binding *clone, UINT64 extent)
+{
+    struct xs_rt_state *rt = cl->dev->rt;
     struct rt_entry *e;
 
-    AcquireSRWLockExclusive(&rt->lock);
-    if ((e = *rt_slot(rt, guest)) && (!host || host == e->host))
+    if (b)
     {
         const D3D12_RAYTRACING_GEOMETRY_DESC *layout = NULL;
-        const struct rt_entry *src;
-        UINT count = 0, flags = 0;
+        UINT count = 0;
 
-        if (host && !e->top && inputs && (inputs->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE))
+        if (!b->top && inputs && (inputs->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE))
         {
-            flags = inputs->Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            b->build_flags = inputs->Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
             count = inputs->NumDescs;
             layout = inputs->pGeometryDescs;
-            e->sizes = *sizes;
+            b->sizes = *sizes;
         }
-        else if (clone && (src = *rt_slot(rt, clone)) && src->ready && src->layout)
+        else if (clone && clone->layout)
         {
-            flags = src->build_flags;
-            count = src->geometry_count;
-            layout = src->layout;
-            e->sizes = src->sizes;
+            b->build_flags = clone->build_flags;
+            count = clone->geometry_count;
+            layout = clone->layout;
+            b->sizes = clone->sizes;
         }
-        if (e->geometry_count != count)
+        if (count && (b->layout = malloc(count * sizeof(*layout))))
         {
-            free(e->layout);
-            e->layout = count ? malloc(count * sizeof(*layout)) : NULL;
-            e->geometry_count = e->layout ? count : 0;
+            b->geometry_count = count;
+            memcpy(b->layout, layout, count * sizeof(*layout));
         }
-        if (e->layout) memcpy(e->layout, layout, count * sizeof(*layout));
-        e->build_flags = flags;
-        e->ready = !!host;
-        if (e->view && rt->addresses[e->view] != (e->top ? host : 0))
+        b->extent = !b->top && extent <= ~guest ? extent : 0;
+    }
+
+    AcquireSRWLockExclusive(&rt->lock);
+    if ((e = *rt_slot(rt, guest)))
+    {
+        if (b)
         {
-            rt->addresses[e->view] = e->top ? host : 0;
-            ++rt->generation;
+            e->displaced = false;
+            if (b->owner) b->owner->published = true;
+            rt_note(rt, cl, e, b);
         }
+        if (b && rt->recycle && e->current && !e->current->submitted) b->previous = e->current;
+        else rt_binding_put(rt, e->current);
+        e->current = b;
+        rt_update_view(rt, e);
     }
     ReleaseSRWLockExclusive(&rt->lock);
 }
@@ -498,7 +1013,7 @@ static bool rt_geometry(struct xs_cmd_list *cl, D3D12_RAYTRACING_GEOMETRY_DESC *
     return true;
 }
 
-static bool rt_instances(struct xs_rt_state *rt, struct xs_cmd_list *cl, xs_inputs *in)
+static bool rt_instances(struct xs_rt_state *rt, struct xs_cmd_list *cl, xs_inputs *in, struct rt_owner **owner)
 {
     D3D12_RAYTRACING_INSTANCE_DESC local[16], *instances = local;
     void *upload;
@@ -516,27 +1031,31 @@ static bool rt_instances(struct xs_rt_state *rt, struct xs_cmd_list *cl, xs_inpu
         if (instances != local) free(instances);
         return false;
     }
-    AcquireSRWLockShared(&rt->lock);
+    AcquireSRWLockExclusive(&rt->lock);
+    *owner = rt_new_owner(rt, in->NumDescs);
     for (i = 0; i < in->NumDescs; ++i)
     {
         D3D12_RAYTRACING_INSTANCE_DESC *instance = &instances[i];
         struct rt_entry *e = *rt_slot(rt, instance->AccelerationStructure);
 
         instance->Flags &= 15;
-        if (e && e->ready && !e->top)
+        if (e && e->current && !e->current->top)
         {
-            instance->AccelerationStructure = e->host;
+            if (*owner) (*owner)->children[(*owner)->count++] = rt_retain(e->current->owner);
+            instance->AccelerationStructure = e->current->host;
             ++mapped;
             active += !!instance->InstanceMask;
         }
         else
         {
+            if (e && e->displaced && ++rt->n_late < 10)
+                WARN("RT_DISPLACED instance %I64x\n", e->guest);
             missing += !!instance->AccelerationStructure;
             instance->AccelerationStructure = 0;
             instance->InstanceMask = 0;
         }
     }
-    ReleaseSRWLockShared(&rt->lock);
+    ReleaseSRWLockExclusive(&rt->lock);
     memcpy(upload, instances, size);
     if (instances != local) free(instances);
     n = InterlockedIncrement(&calls);
@@ -549,16 +1068,18 @@ static bool rt_instances(struct xs_rt_state *rt, struct xs_cmd_list *cl, xs_inpu
 /* PERFORM_UPDATE promises unchanged index data and primitive activity.
  * The host still needs a compatible previous build. Upload addresses may
  * rotate, so compare the translated geometry layout, not its backing. */
-static bool rt_prepare_refit(struct xs_rt_state *rt, xs_build *d, xs_sizes *sizes)
+static bool rt_prepare_refit(struct xs_rt_state *rt, struct xs_cmd_list *cl, xs_build *d, xs_sizes *sizes)
 {
     const xs_inputs *in = &d->Inputs;
-    const struct rt_entry *e;
+    const struct rt_entry *entry;
+    struct rt_binding *e;
     UINT i;
     bool ok = false;
 
-    AcquireSRWLockShared(&rt->lock);
-    e = *rt_slot(rt, d->SourceAccelerationStructureData);
-    if (e && e->ready && !e->top && e->layout
+    AcquireSRWLockExclusive(&rt->lock);
+    entry = *rt_slot(rt, d->SourceAccelerationStructureData);
+    if (entry && entry->displaced && ++rt->n_late < 10) WARN("RT_DISPLACED refit %I64x\n", entry->guest);
+    if (entry && (e = entry->current) && !e->top && e->layout
             && e->geometry_count == in->NumDescs && e->build_flags == in->Flags)
     {
         for (i = 0; i < in->NumDescs; ++i)
@@ -578,19 +1099,30 @@ static bool rt_prepare_refit(struct xs_rt_state *rt, xs_build *d, xs_sizes *size
         {
             d->DestAccelerationStructureData = e->host;
             *sizes = e->sizes;
+            rt_note(rt, cl, NULL, e);
             ok = true;
         }
     }
-    ReleaseSRWLockShared(&rt->lock);
+    ReleaseSRWLockExclusive(&rt->lock);
     return ok;
 }
 
 struct rt_refits
 {
     xs_build builds[64];
+    UINT64 guests[64];
     UINT count;
     UINT64 used;
 };
+
+static bool rt_record_build(struct xs_cmd_list *cl, const xs_build *build, UINT64 view_size)
+{
+    struct xs_rt_state *rt = cl->dev->rt;
+
+    if (rt->build) return SUCCEEDED(rt->build(cl->host_cl, build, view_size));
+    ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, build, 0, NULL);
+    return true;
+}
 
 static void rt_flush_refits(struct xs_cmd_list *cl, struct rt_refits *pending)
 {
@@ -602,7 +1134,12 @@ static void rt_flush_refits(struct xs_cmd_list *cl, struct rt_refits *pending)
     if (pending->count == 1 || FAILED(cl->dev->rt->refit_batch(cl->host_cl, pending->count, pending->builds)))
     {
         for (i = 0; i < pending->count; ++i)
-            ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, &pending->builds[i], 0, NULL);
+        {
+            if (rt_record_build(cl, &pending->builds[i], 0)) continue;
+            WARN("RT_REJECT refit va=%I64x host=%I64x\n", pending->guests[i],
+                    pending->builds[i].DestAccelerationStructureData);
+            rt_publish(cl, pending->guests[i], NULL, NULL, NULL, NULL, 0);
+        }
     }
     else if (InterlockedIncrement(&batches) <= 4)
         WARN("RT_REFIT_BATCH count=%u scratch=%I64u\n", pending->count, pending->used);
@@ -612,15 +1149,17 @@ static void rt_flush_refits(struct xs_cmd_list *cl, struct rt_refits *pending)
     pending->used = 0;
 }
 
-static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_refits *pending)
+static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_refits *pending, UINT64 extent)
 {
     struct xs_rt_state *rt = rt_get(cl->dev);
     xs_build d = *guest;
     xs_inputs *in = &d.Inputs;
     xs_sizes sizes = {0};
     D3D12_RAYTRACING_GEOMETRY_DESC *geometry = NULL;
+    struct rt_owner *owner = NULL;
+    struct rt_binding *binding = NULL;
     BOOL top = in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-    UINT64 dst = guest->DestAccelerationStructureData;
+    UINT64 dst = guest->DestAccelerationStructureData, view_size = 0;
     UINT i;
     const char *reason = "layout";
     static LONG failed, recorded[2];
@@ -641,7 +1180,7 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_r
     if (top)
     {
         reason = "instances";
-        if (!rt_instances(rt, cl, in)) goto fail;
+        if (!rt_instances(rt, cl, in, &owner)) goto fail;
     }
     else
     {
@@ -654,7 +1193,7 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_r
             if (!rt_geometry(cl, &geometry[i])) goto fail;
     }
     if (!top && (guest->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
-            && guest->SourceAccelerationStructureData == dst && rt_prepare_refit(rt, &d, &sizes))
+            && guest->SourceAccelerationStructureData == dst && rt_prepare_refit(rt, cl, &d, &sizes))
     {
         static LONG updates;
         LONG update = InterlockedIncrement(&updates);
@@ -671,7 +1210,14 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_r
         reason = "prebuild";
         if (!sizes.ResultDataMaxSizeInBytes) goto fail;
         reason = "storage";
-        if (!(d.DestAccelerationStructureData = rt_reserve(rt, dst, sizes.ResultDataMaxSizeInBytes, top))) goto fail;
+        if (!(binding = rt_reserve(rt, dst, sizes.ResultDataMaxSizeInBytes, top, !!rt->build))) goto fail;
+        if (top)
+        {
+            binding->owner = owner;
+            owner = NULL;
+        }
+        d.DestAccelerationStructureData = binding->host;
+        view_size = binding->capacity;
     }
     if (!d.SourceAccelerationStructureData || cl->rt_scratch_size < sizes.ScratchDataSizeInBytes)
         rt_flush_refits(cl, pending);
@@ -698,14 +1244,17 @@ static bool rt_record(struct xs_cmd_list *cl, const xs_build *guest, struct rt_r
             rt_flush_refits(cl, pending);
         d.ScratchAccelerationStructureData += pending->used;
         pending->used += (sizes.ScratchDataSizeInBytes + 255) & ~255ull;
+        pending->guests[pending->count] = dst;
         pending->builds[pending->count++] = d;
         geometry = NULL;
     }
     else
     {
         xs_cl_prepare_as(cl);
-        ID3D12GraphicsCommandList6_BuildRaytracingAccelerationStructure(cl->host_cl, &d, 0, NULL);
-        rt_publish(rt, dst, d.DestAccelerationStructureData, in, &sizes, 0);
+        reason = "host build";
+        if (!rt_record_build(cl, &d, view_size)) goto fail;
+        if (!d.SourceAccelerationStructureData)
+            rt_publish(cl, dst, binding, in, &sizes, NULL, extent);
     }
     n = InterlockedIncrement(&recorded[top]);
     if (n <= 4 || !(n & (n - 1)))
@@ -719,7 +1268,11 @@ fail:
     n = InterlockedIncrement(&failed);
     if (n <= 12 || !(n & (n - 1)))
         WARN("RT_REJECT n=%ld top=%d va=%I64x reason=%s\n", n, top, dst, reason);
-    rt_publish(rt, dst, 0, NULL, NULL, 0);
+    AcquireSRWLockExclusive(&rt->lock);
+    rt_release(rt, owner);
+    rt_binding_put(rt, binding);
+    ReleaseSRWLockExclusive(&rt->lock);
+    rt_publish(cl, dst, NULL, NULL, NULL, NULL, 0);
     free(geometry);
     return false;
 }
@@ -728,27 +1281,50 @@ static void rt_clone(struct xs_cmd_list *cl, UINT64 dst, UINT64 src)
 {
     struct xs_rt_state *rt = rt_get(cl->dev);
     struct rt_entry *e;
-    UINT64 from = 0, to, size = 0;
-    BOOL top = FALSE;
+    struct rt_binding *from = NULL, *to = NULL;
 
     if (!rt || !cl->host_cl || !cl->is_recording || src == dst) return;
-    AcquireSRWLockShared(&rt->lock);
-    if ((e = *rt_slot(rt, src)) && e->ready)
-    {
-        from = e->host;
-        top = e->top;
-        size = e->capacity;
-    }
-    ReleaseSRWLockShared(&rt->lock);
-    if (!from || !(to = rt_reserve(rt, dst, size, top)))
-    {
-        rt_publish(rt, dst, 0, NULL, NULL, 0);
-        return;
-    }
+    AcquireSRWLockExclusive(&rt->lock);
+    if ((e = *rt_slot(rt, src)) && (from = rt_binding_get(e->current)))
+        rt_note(rt, cl, NULL, from);
+    else if (e && e->displaced && ++rt->n_late < 10) WARN("RT_DISPLACED clone %I64x\n", e->guest);
+    ReleaseSRWLockExclusive(&rt->lock);
+    if (!from || !(to = rt_reserve(rt, dst, from->capacity, from->top, false))) goto fail;
     xs_cl_prepare_as(cl);
-    ID3D12GraphicsCommandList6_CopyRaytracingAccelerationStructure(cl->host_cl, to, from,
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
-    rt_publish(rt, dst, to, NULL, NULL, src);
+    if (rt->clone)
+    {
+        if (FAILED(rt->clone(cl->host_cl, to->host, from->host)))
+        {
+            WARN("RT_REJECT clone va=%I64x src=%I64x host=%I64x from=%I64x\n", dst, src, to->host, from->host);
+            goto fail;
+        }
+    }
+    else
+        ID3D12GraphicsCommandList6_CopyRaytracingAccelerationStructure(cl->host_cl, to->host, from->host,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+    if (from->top)
+    {
+        AcquireSRWLockExclusive(&rt->lock);
+        to->owner = rt_retain(from->owner);
+        ReleaseSRWLockExclusive(&rt->lock);
+    }
+    rt_publish(cl, dst, to, NULL, NULL, from, from->extent);
+    to = NULL;
+    goto done;
+
+fail:
+    rt_publish(cl, dst, NULL, NULL, NULL, NULL, 0);
+done:
+    AcquireSRWLockExclusive(&rt->lock);
+    rt_binding_put(rt, to);
+    rt_binding_put(rt, from);
+    ReleaseSRWLockExclusive(&rt->lock);
+}
+
+static bool rt_reports_size(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post)
+{
+    return post->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
+            || post->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE;
 }
 
 static void WINAPI rt_build(void *builder, struct xs_cmd_list *cl, UINT count, const struct xs_rt_batch *batch)
@@ -760,21 +1336,27 @@ static void WINAPI rt_build(void *builder, struct xs_cmd_list *cl, UINT count, c
     {
         const struct xs_rt_batch *b = &batch[i];
         xs_sizes sizes = {0};
+        UINT64 extent = 0;
         UINT j;
 
         if (b->count) rt_flush_refits(cl, &pending);
-        if (!rt_record(cl, &b->desc, b->count || count < 2 ? NULL : &pending) || !b->count || !b->post) continue;
         /* Compaction currently clones the complete structure. Report the
          * guest footprint of that clone, never the size of the unrelated
          * native storage allocation. Publish alongside other GPU writes. */
-        original_sizes(builder, &b->desc.Inputs, b->stream.size ? &b->stream : NULL, &sizes);
+        if (b->count && b->post)
+        {
+            original_sizes(builder, &b->desc.Inputs, b->stream.size ? &b->stream : NULL, &sizes);
+            for (j = 0; j < b->count; ++j)
+                if (b->post[j].DestBuffer && rt_reports_size(&b->post[j]))
+                    extent = sizes.ResultDataMaxSizeInBytes;
+        }
+        if (!rt_record(cl, &b->desc, b->count || count < 2 ? NULL : &pending, extent) || !b->count || !b->post) continue;
         for (j = 0; j < b->count; ++j)
         {
             const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post = b->post + j;
             static LONG reports;
 
-            if (post->InfoType != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
-                    && post->InfoType != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE)
+            if (!rt_reports_size(post))
             {
                 FIXME("Unhandled acceleration structure postbuild type %u.\n", post->InfoType);
                 continue;
@@ -794,7 +1376,7 @@ static HRESULT WINAPI rt_rehydrate(void *builder, struct xs_cmd_list *cl, UINT c
 {
     UINT i;
     for (i = 0; i < count; ++i) rt_inspect(cl, &batch[i], TRUE, 0);
-    for (i = 0; i < count; ++i) rt_record(cl, &batch[i], NULL);
+    for (i = 0; i < count; ++i) rt_record(cl, &batch[i], NULL, 0);
     return S_OK;
 }
 

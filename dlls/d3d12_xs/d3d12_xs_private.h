@@ -147,6 +147,15 @@ HRESULT xs_priv_set_iface(struct xs_priv_store *s, REFGUID guid, const IUnknown 
 /* Forward declarations */
 struct xs_device;
 struct xs_rt_state;
+struct xs_rt_work;
+struct xs_retire_window
+{
+    UINT64 serial, handed_off, submitted, completed;
+    UINT32 delayed_cpu, delayed_gpu;
+};
+void xs_rt_submit(struct xs_rt_work *work, UINT64 epoch);
+void xs_rt_discard(struct xs_rt_work *work);
+void xs_rt_retire(struct xs_device *dev, const struct xs_retire_window *window);
 void xs_rt_destroy(struct xs_device *dev);
 UINT64 xs_rt_borrow_scratch(struct xs_device *dev, UINT64 *lease);
 void xs_rt_return_scratch(struct xs_device *dev, UINT64 *lease);
@@ -1042,6 +1051,8 @@ struct xs_device
     struct xs_host_alloc       *host_alloc_free[4];
     struct xs_host_alloc       *host_alloc_retire_head[4];
     struct xs_host_alloc       *host_alloc_retire_tail[4];
+    struct xs_host_chunk       *host_chunks[4];
+    UINT32                     host_chunk_count[4];
     LONG                       ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age,
                                ws_signals_held;      /* per frame, printed by FRAME_T */
     LONG                       desc_evictions, desc_evictions_old; /* paged heap evictions; of pages idle > 60 frames */
@@ -1927,6 +1938,7 @@ struct xs_host_list
     UINT64 page_frame;
     INT8 dlssg_mv_slot; /* XS_DLSSG: mv_pool index recorded on this piece, or -1 */
     INT8 dlssg_hl_slot; /* XS_DLSSG: hl_pool index recorded on this piece, or -1 */
+    struct xs_rt_work *rt_work;
 };
 bool xs_submit_page_refresh_enabled(void);
 void xs_note_table_pages(struct xs_host_list *recording, struct xs_desc_heap *h, UINT32 first, UINT32 count);

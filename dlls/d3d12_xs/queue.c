@@ -3065,10 +3065,18 @@ bool xs_waits_enabled(void)
 static SRWLOCK s_cl_pool_lock = SRWLOCK_INIT;
 static SRWLOCK s_host_alloc_lock = SRWLOCK_INIT;
 
+struct xs_host_chunk
+{
+    ID3D12CommandAllocator *alloc;
+    struct xs_host_chunk *next;
+};
+
 struct xs_host_alloc
 {
     struct xs_device *dev;
     ID3D12CommandAllocator *alloc;
+    struct xs_host_chunk *chunks;
+    UINT32 list_count;
     struct xs_host_alloc *next;
     struct xs_host_alloc *chained;
     UINT64 rt_scratch_lease;
@@ -3138,10 +3146,107 @@ static void xs_host_alloc_clear_handoff(struct xs_host_alloc *ha)
     }
 }
 
+/* The Vulkan pool behind a D3D12 allocator retains its command buffers.
+ * A long recording sequence on one guest allocator should not make every
+ * later short sequence reset all those buffers. Keep a small base with
+ * each lease and borrow additional allocators for longer sequences. */
+enum
+{
+    XS_HOST_BASE_LISTS = 4,
+    XS_HOST_CHUNK_LISTS = 32,
+    XS_HOST_CACHED_CHUNKS = 64,
+};
+
+static void xs_host_chunk_destroy(struct xs_host_chunk *chunk)
+{
+    ID3D12CommandAllocator_Release(chunk->alloc);
+    HeapFree(GetProcessHeap(), 0, chunk);
+}
+
+/* The caller owns ha's exclusive recording claim. Even when it has to
+ * change the backing allocator, the host list keeps the same logical
+ * lease and participates in the same submission and snapshot lifetime. */
+static ID3D12CommandAllocator *xs_host_alloc_for_recording(struct xs_host_alloc *ha)
+{
+    const char *enabled = XS_GETENV("XS_COMMAND_CHUNKS");
+    struct xs_device *dev = ha->dev;
+    struct xs_host_chunk *chunk;
+    UINT t;
+
+    if (!enabled || strcmp(enabled, "1")) return ha->alloc;
+    if (ha->list_count >= (ha->chunks ? XS_HOST_CHUNK_LISTS : XS_HOST_BASE_LISTS))
+    {
+        t = xs_cl_pool_index(ha->type);
+        AcquireSRWLockExclusive(&s_host_alloc_lock);
+        if ((chunk = dev->host_chunks[t]))
+        {
+            dev->host_chunks[t] = chunk->next;
+            --dev->host_chunk_count[t];
+        }
+        ReleaseSRWLockExclusive(&s_host_alloc_lock);
+
+        if (!chunk && (chunk = HeapAlloc(GetProcessHeap(), 0, sizeof(*chunk))))
+        {
+            if (FAILED(ID3D12Device2_CreateCommandAllocator(dev->host_dev, ha->type,
+                    &IID_ID3D12CommandAllocator, (void **)&chunk->alloc)))
+            {
+                HeapFree(GetProcessHeap(), 0, chunk);
+                chunk = NULL;
+            }
+        }
+        /* The existing allocator remains usable if growth fails. */
+        if (!chunk) return ha->chunks ? ha->chunks->alloc : ha->alloc;
+        chunk->next = ha->chunks;
+        ha->chunks = chunk;
+        ha->list_count = 0;
+    }
+    ++ha->list_count;
+    return ha->chunks ? ha->chunks->alloc : ha->alloc;
+}
+
+/* Called only after both lease retirement and GPU completion, including
+ * all predecessors sharing the snapshots. Publish only reset allocators.
+ * A failed reset must leave the lease dirty even on the in-place path. */
+static HRESULT xs_host_alloc_reset(struct xs_host_alloc *ha)
+{
+    struct xs_device *dev = ha->dev;
+    struct xs_host_chunk *chunk;
+    UINT t = xs_cl_pool_index(ha->type);
+    HRESULT hr;
+
+    if (!ReadAcquire(&ha->dirty)) return S_OK;
+    if (FAILED(hr = ID3D12CommandAllocator_Reset(ha->alloc))) return hr;
+    while ((chunk = ha->chunks))
+    {
+        if (FAILED(hr = ID3D12CommandAllocator_Reset(chunk->alloc))) return hr;
+        ha->chunks = chunk->next;
+        AcquireSRWLockExclusive(&s_host_alloc_lock);
+        if (dev->host_chunk_count[t] < XS_HOST_CACHED_CHUNKS)
+        {
+            chunk->next = dev->host_chunks[t];
+            dev->host_chunks[t] = chunk;
+            ++dev->host_chunk_count[t];
+            chunk = NULL;
+        }
+        ReleaseSRWLockExclusive(&s_host_alloc_lock);
+        if (chunk) xs_host_chunk_destroy(chunk);
+    }
+    ha->list_count = 0;
+    InterlockedExchange(&ha->dirty, 0);
+    return S_OK;
+}
+
 static void xs_host_alloc_destroy(struct xs_host_alloc *ha)
 {
+    struct xs_host_chunk *chunk;
+
     if (!ha) return;
     xs_host_alloc_clear_handoff(ha);
+    while ((chunk = ha->chunks))
+    {
+        ha->chunks = chunk->next;
+        xs_host_chunk_destroy(chunk);
+    }
     if (ha->alloc) ID3D12CommandAllocator_Release(ha->alloc);
     HeapFree(GetProcessHeap(), 0, ha);
 }
@@ -3238,10 +3343,7 @@ static HRESULT xs_device_obtain_clean_host_alloc(struct xs_device *dev, D3D12_CO
     if (ha)
     {
         xs_host_alloc_clear_handoff(ha);
-        hr = S_OK;
-        if (InterlockedExchange(&ha->dirty, 0))
-            hr = ID3D12CommandAllocator_Reset(ha->alloc);
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(xs_host_alloc_reset(ha)))
         {
             ha->leases = 1;
             ha->recording = 0;
@@ -3324,10 +3426,7 @@ HRESULT xs_cmd_alloc_reset_host(struct xs_cmd_alloc *a)
         UINT64 sub = (UINT64)__atomic_load_n(&old_ha->last_submit_epoch, __ATOMIC_ACQUIRE);
         if (!sub || sub <= xs_device_gpu_safe_epoch(a->dev))
         {
-            hr = S_OK;
-            if (InterlockedExchange(&old_ha->dirty, 0))
-                hr = ID3D12CommandAllocator_Reset(old_ha->alloc);
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(xs_host_alloc_reset(old_ha)))
             {
                 if (old_ha->rt_scratch_lease) xs_rt_return_scratch(a->dev, &old_ha->rt_scratch_lease);
                 __atomic_store_n(&old_ha->last_submit_epoch, 0, __ATOMIC_RELEASE);
@@ -3453,6 +3552,7 @@ static void xs_host_alloc_note_submit(struct xs_host_list *recording, UINT64 epo
     struct xs_host_alloc *ha;
     LONG64 cur;
 
+    if (recording && recording->rt_work) xs_rt_submit(recording->rt_work, epoch);
     if (!recording || !epoch || !(ha = recording->host_alloc)) return;
     cur = __atomic_load_n(&ha->last_submit_epoch, __ATOMIC_ACQUIRE);
     while ((UINT64)cur < epoch)
@@ -3480,6 +3580,11 @@ void xs_host_list_release_alloc(struct xs_host_list *recording)
     struct xs_host_alloc *ha;
 
     if (!recording) return;
+    if (recording->rt_work)
+    {
+        xs_rt_discard(recording->rt_work);
+        recording->rt_work = NULL;
+    }
     if (InterlockedExchange(&recording->alloc_recording, 0) && recording->host_alloc)
         InterlockedDecrement(&recording->host_alloc->recording);
     if ((ha = recording->host_alloc))
@@ -3556,7 +3661,7 @@ HRESULT xs_device_open_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE 
     *out = NULL;
     hr = xs_cmd_alloc_claim_for_recording(dev, host_type, alloc, &ha);
     if (FAILED(hr)) return hr;
-    hr = xs_device_open_host_list_on_raw(dev, host_type, ha->alloc, pso, &recording);
+    hr = xs_device_open_host_list_on_raw(dev, host_type, xs_host_alloc_for_recording(ha), pso, &recording);
     if (FAILED(hr))
     {
         InterlockedDecrement(&ha->recording);
@@ -3583,7 +3688,7 @@ HRESULT xs_host_list_reopen(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_
     recording->page_count = 0;
     if (dev && dev->dlssg)
         xs_dlssg_on_recording_reset(dev, recording);
-    hr = ID3D12GraphicsCommandList6_Reset(recording->list, ha->alloc, pso);
+    hr = ID3D12GraphicsCommandList6_Reset(recording->list, xs_host_alloc_for_recording(ha), pso);
     if (FAILED(hr))
     {
         InterlockedDecrement(&ha->recording);
@@ -3772,6 +3877,13 @@ void xs_device_destroy_host_list_pool(struct xs_device *dev)
             xs_host_alloc_destroy(ha);
         }
         dev->host_alloc_retire_tail[t] = NULL;
+        while (dev->host_chunks[t])
+        {
+            struct xs_host_chunk *chunk = dev->host_chunks[t];
+            dev->host_chunks[t] = chunk->next;
+            xs_host_chunk_destroy(chunk);
+        }
+        dev->host_chunk_count[t] = 0;
     }
 }
 

@@ -13091,6 +13091,25 @@ struct xs_compact_buffer
     HRESULT (CDECL *bind)(ID3D12Resource *, ID3D12Heap *, UINT64, UINT64);
 };
 
+/* Sampled images can fill the local budget before the GPU-written buffer
+ * pool reaches steady state. Reserve only the shortfall on new image
+ * blocks. Existing local slices remain eligible in both pools. Count the
+ * actual backing, including driver fallback, under pool_lock. */
+static UINT64 xs_pool_growth_budget_locked(struct xs_device *dev, UINT pool_idx, UINT64 budget)
+{
+    const struct xs_mem_pool *buffers = &dev->mem_pools[1];
+    const char *option = XS_GETENV("XS_LOCAL_BUFFER_POOL_MB");
+    UINT64 target, local = 0;
+    UINT i;
+
+    if (pool_idx || !option || *option < '0' || *option > '9') return budget;
+    target = min((UINT64)strtoul(option, NULL, 10) << 20, budget);
+    for (i = 0; i < buffers->block_count && local < target; ++i)
+        if (buffers->blocks[i].heap && !buffers->blocks[i].sysmem)
+            local += buffers->blocks[i].size;
+    return budget - (local < target ? target - local : 0);
+}
+
 static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r,
         const D3D12_RESOURCE_DESC *clean, D3D12_RESOURCE_STATES init_state,
         const D3D12_CLEAR_VALUE *cv_ptr, enum xs_pool_allocation allocation, const struct xs_compact_buffer *compact)
@@ -13176,22 +13195,25 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     {
         D3D12_HEAP_DESC hd;
         ID3D12Heap *new_heap = NULL;
+        UINT64 budget;
         bool spill, local_raw = false;
 
         if (reuse_local) return E_NOINTERFACE;
+        budget = upload ? 0 : xs_vram_budget();
 
         /* Sleep outside pool_lock. While this thread grows the pool, other
          * callers can still take or return slices in existing blocks. */
         AcquireSRWLockExclusive(&dev->pool_growth[pool_idx]);
         EnterCriticalSection(&dev->pool_lock);
         heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, last, &blk_idx, &aligned_off, &sysmem);
+        if (!heap && !upload) budget = xs_pool_growth_budget_locked(dev, pool_idx, budget);
         LeaveCriticalSection(&dev->pool_lock);
         if (heap) goto growth_done;
 
         /* Pool blocks count against the video-memory budget like every other title resource: past it a new
          * block is created in system memory (lazily created textures of raw views all come through here and
          * used to fill the card to the last byte). */
-        spill = !upload && (UINT64)dev->vram_placed_bytes + XS_POOL_BLOCK_SIZE > xs_vram_budget();
+        spill = !upload && (UINT64)dev->vram_placed_bytes + XS_POOL_BLOCK_SIZE > budget;
         if (spill && compact)
         {
             hr = E_NOINTERFACE;
@@ -13490,12 +13512,6 @@ static bool xs_retired_settled(const struct xs_retired_host_res *entry, ULONGLON
             && (now_frame >= entry->retire_frame + grace_frames || now_ms - entry->retire_ms >= 15000);
 }
 
-struct xs_retire_window
-{
-    UINT64 serial, handed_off, submitted, completed;
-    UINT32 delayed_cpu, delayed_gpu;
-};
-
 static void xs_retire_snapshot(struct xs_device *dev, struct xs_retire_window *window)
 {
     struct xs_submission_ticket *ticket;
@@ -13549,7 +13565,11 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
      * read old data there, whereas a destroyed VkBuffer/VkImage faults the GPU (MMU / Xid 31). */
     if (grace_frames == ~0ull) { const char *e = XS_GETENV("XS_RELEASE_FRAMES"); grace_frames = (e && *e) ? strtoull(e, NULL, 0) : 240; }
     now_frame = dev->dbg_present_count;
-    if (!force_all) xs_retire_snapshot(dev, &window);
+    if (!force_all)
+    {
+        xs_retire_snapshot(dev, &window);
+        xs_rt_retire(dev, &window);
+    }
 
     xs_dev_lock_enter(&dev->lock);
     if (!dev->retired_res)

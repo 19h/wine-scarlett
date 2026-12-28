@@ -27,7 +27,12 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853439cu /* Group single-entry mesh loops before output allocation. */
+#define SHADER_CACHE_VERSION 0x5853439du /* Pressure-aware LICM, page-table descriptor lookup, KHR vote. */
+/* Keep the query translator's revision separate from instrumentation and
+ * the base compiler. The previous RT keys also named experimental optimized
+ * queries without the finite-ray and forward-progress checks. */
+#define RT_SHADER_CACHE_VERSION 0x5853525451470001ull
+#define RT_SHADER_CACHE_STATS   0x0000000080000000ull
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -383,7 +388,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
     if (stage == XS_STAGE_CS && xs_hw_rt_requested())
-        h1 ^= xs_rt_stats() ? 0x585352544153000full : 0x585352544153000eull;
+        h1 ^= RT_SHADER_CACHE_VERSION ^ (xs_rt_stats() ? RT_SHADER_CACHE_STATS : 0);
     /* Older unoptimized modules could repeat NonUniform on a shared index. */
     if (!xs_spv_feature_on("XS_SPV_OPT")) h1 ^= 0x58534e554e490001ull;
     if ((a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) == XS_SHADER_QUAD_MASK_FLAGS && rs)
@@ -414,6 +419,14 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_INLINE_HELPERS", "XS_SPV_RDNA_FLOAT", "XS_SPV_FAST_MUL_LEGACY",
             "XS_MS_DYNAMIC_OUT", "XS_SPV_CS_TILE_OPT", "XS_SPV_RELAX_FP_MODE",
             "XS_SPV_OPT_BALLOT_SELF", "XS_SPV_FINITE_MUL_LEGACY", "XS_SPV_OPT_MUL_LEGACY",
+            "XS_SPV_CS_FAST_MUL_LEGACY", "XS_SPV_MS_FAST_MUL_LEGACY",
+            "XS_SPV_PS_FAST_MUL_LEGACY", "XS_SPV_FAST_FP", "XS_SPV_IF_CONVERT",
+            "XS_SPV_IMG_LOAD_DIRECT", "XS_SPV_INLINE_WIDE_SRV", "XS_SPV_KHR_VOTE",
+            "XS_SPV_LICM_AUTO", "XS_SPV_LICM_LOADS_HDR", "XS_SPV_LICM_NO_LOADS",
+            "XS_SPV_MUL_LEGACY_KEEP_TEX", "XS_SPV_OPT_DOM_LOADS", "XS_SPV_OPT_LICM",
+            "XS_SPV_OUTLINE_HEAP_IDX", "XS_SPV_SSBO_ALIGNED", "XS_SPV_TABLE_PAGE_LAZY",
+            "XS_SPV_TABLE_PAGE_OPT", "XS_SPV_TABLE_PAGE_PT", "XS_SPV_TRUST_STRIDE",
+            "XS_SPV_W64_UNFOLD", "XS_SPV_WIDE_BYTE_SRV", "XS_SPV_XLATE_BRANCHLESS",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)

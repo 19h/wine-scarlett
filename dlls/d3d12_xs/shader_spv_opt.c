@@ -228,6 +228,8 @@ enum
     OP_GroupNonUniformShuffleDown = 348,
     OP_GroupNonUniformQuadBroadcast = 365,
     OP_GroupNonUniformQuadSwap = 366,
+    OP_SubgroupAllKHR          = 4428,
+    OP_SubgroupAnyKHR          = 4429,
     OP_EmitMeshTasksEXT        = 5294,
     OP_SetMeshOutputsEXT       = 5295,
 
@@ -264,6 +266,13 @@ enum
     DEC_NoContraction  = 42,
     DEC_NonUniform     = 5300,
 };
+
+/* Subgroup-wide vote ops in both their Vulkan 1.1 and SPV_KHR_subgroup_vote forms. */
+static bool is_group_vote_op(UINT16 op)
+{
+    return op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
+            || op == OP_SubgroupAllKHR || op == OP_SubgroupAnyKHR;
+}
 
 /* Per-ID metadata flags */
 #define IDF_CONST_U32      0x0001u
@@ -603,6 +612,7 @@ struct opt_fn
     bool has_mem_write;
     bool is_mul_legacy;
     bool dead;
+    UINT8 licm_policy; /* 0 unset, 1 preheader loads, 2 loop-header loads, 3 skip load hoist */
 };
 
 struct opt_ginst
@@ -1351,6 +1361,7 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                         || op == OP_ImageRead || op == OP_SetMeshOutputsEXT || op == OP_EmitMeshTasksEXT
                         || (op >= OP_AtomicLoad && op <= OP_AtomicXor)
                         || (op >= OP_GroupNonUniformAll && op <= OP_GroupNonUniformQuadSwap)
+                        || is_group_vote_op(op)
                         || (op >= OP_DPdx && op <= OP_DPdyCoarse)
                         || op == OP_ImageSampleImplicitLod || op == OP_ImageSampleDrefImplicit
                         || op == OP_ImageSampleProjImplicit)
@@ -2893,6 +2904,38 @@ static UINT32 get_nonempty_mask(const struct spv_mod *m, const struct opt_fn *fn
     return 0;
 }
 
+/* Select(c, X(Select(c, x, y)), z) where X is Bitcast/CopyObject: under c the
+ * inner select chooses x (or y for the false arm), so X(chosen) can replace the
+ * arm whenever that value already exists in the outer result type. A round-trip
+ * Bitcast through a same-width type cancels back to its source. */
+static UINT32 resolve_select_cast_arm(const struct spv_mod *m, const struct opt_fn *fn,
+        UINT32 arm, UINT32 cond, bool take_true, UINT32 dst_type)
+{
+    UINT16 op = 0, iop = 0, cop = 0;
+    const UINT32 *aw, *iw, *cw;
+    UINT32 inner, chosen, v;
+    UINT32 depth;
+
+    aw = get_fn_def(m, fn, arm, &op, NULL);
+    if (!aw || aw[1] != dst_type) return 0;
+    if (op != OP_Bitcast && op != OP_CopyObject) return 0;
+    inner = aw[3];
+    iw = get_fn_def(m, fn, inner, &iop, NULL);
+    if (!iw || iop != OP_Select || iw[3] != cond) return 0;
+    chosen = take_true ? iw[4] : iw[5];
+    for (depth = 0; depth < 4u; ++depth)
+    {
+        if (chosen >= m->id_cap) return 0;
+        if (m->id_type[chosen] == dst_type) return chosen;
+        cw = get_fn_def(m, fn, chosen, &cop, NULL);
+        if (!cw || (cop != OP_Bitcast && cop != OP_CopyObject)) return 0;
+        v = cw[3];
+        if (v == chosen) return 0;
+        chosen = v;
+    }
+    return 0;
+}
+
 /* Try to simplify a single instruction in-place or return a replacement SSA ID (0 = no replacement).
  * May also mutate instruction words in place (e.g. Select(Not(c), a, b) -> Select(c, b, a)). */
 static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt_inst *in, bool *mutated_out)
@@ -3290,6 +3333,30 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
             *mutated_out = true;
             return 0;
         }
+        /* Look through Bitcast(Select(c,x,y)) on an arm when the selected
+         * value already exists in the outer result type. */
+        if (aw && (aop == OP_Bitcast || aop == OP_CopyObject))
+        {
+            UINT32 rep = resolve_select_cast_arm(m, fn, a, cond, true, w[1]);
+            if (rep && rep != a)
+            {
+                if (rep == b) return rep;
+                w[4] = rep;
+                *mutated_out = true;
+                return 0;
+            }
+        }
+        if (bw && (bop == OP_Bitcast || bop == OP_CopyObject))
+        {
+            UINT32 rep = resolve_select_cast_arm(m, fn, b, cond, false, w[1]);
+            if (rep && rep != b)
+            {
+                if (rep == a) return rep;
+                w[5] = rep;
+                *mutated_out = true;
+                return 0;
+            }
+        }
         return 0;
     }
 
@@ -3639,6 +3706,56 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
         }
     }
 
+    if (is_group_vote_op(op) && (wc == 4u || wc == 5u))
+    {
+        UINT32 pred = (op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny) ? w[4] : w[3];
+        UINT16 pop = 0;
+        const UINT32 *pw;
+        bool bv;
+        if (is_const_bool(m, pred, &bv)) return mod_get_const_bool(m, bv);
+        if (id_is_uniform(m, pred)) return pred;
+        pw = get_fn_def(m, fn, pred, &pop, NULL);
+        if (pw && is_group_vote_op(pop))
+        {
+            /* A vote's result is identical in every active invocation; voting it again in the
+             * same block cannot change it. */
+            UINT32 inner = pw[2];
+            if (inner < m->bound && m->id_fdef_inst[inner] >= 0
+                    && fn->insts[m->id_fdef_inst[inner]].bb == in->bb)
+                return inner;
+        }
+    }
+
+    /* A broadcast/shuffle of a subgroup-uniform value is that value. */
+    if ((op == OP_GroupNonUniformBroadcastFirst && wc == 5)
+            || (op == OP_GroupNonUniformBroadcast && wc == 6)
+            || (op == OP_GroupNonUniformQuadBroadcast && wc == 6))
+    {
+        if (w[4] < m->id_cap && id_is_uniform(m, w[4])) return w[4];
+    }
+
+    /* Same-BB subgroup operation CSE. Active-invocation masks are constant
+     * within a block, so identical group operations produce the same result. */
+    if ((op >= OP_GroupNonUniformAll && op <= OP_GroupNonUniformQuadSwap) || is_group_vote_op(op))
+    {
+        INT32 prev_i;
+        for (prev_i = in->prev; prev_i >= 0; prev_i = fn->insts[prev_i].prev)
+        {
+            const struct opt_inst *pin = &fn->insts[prev_i];
+            const UINT32 *pw;
+            UINT32 k;
+            bool same = true;
+            if (pin->dead || pin->op != op || pin->wc != wc) continue;
+            pw = m->wp.data + pin->w_off;
+            if (pw[1] != w[1]) continue;
+            for (k = 3; k < wc; ++k)
+            {
+                if (pw[k] != w[k]) { same = false; break; }
+            }
+            if (same) return pw[2];
+        }
+    }
+
     return 0;
 }
 
@@ -3700,6 +3817,193 @@ static bool inst_gvn_equal(const struct spv_mod *m, const struct opt_inst *a, co
     }
     for (k = 3; k < a->wc; ++k)
         if (wa[k] != wb[k]) return false;
+    return true;
+}
+
+static bool select_type_ok(const struct spv_mod *m, UINT32 tid)
+{
+    INT32 gi;
+    UINT16 op;
+    if (tid >= m->id_cap) return false;
+    gi = m->id_gdef[tid];
+    if (gi < 0) return false;
+    op = m->ginsts[gi].op;
+    if (op == OP_TypeBool || op == OP_TypeInt || op == OP_TypeFloat) return true;
+    if (op == OP_TypeVector)
+    {
+        UINT32 comp = m->wp.data[m->ginsts[gi].w_off + 2];
+        INT32 cgi;
+        if (comp >= m->id_cap) return false;
+        cgi = m->id_gdef[comp];
+        if (cgi < 0) return false;
+        op = m->ginsts[cgi].op;
+        return op == OP_TypeBool || op == OP_TypeInt || op == OP_TypeFloat;
+    }
+    return false;
+}
+
+static bool value_avail_at_header(const struct spv_mod *m, const struct opt_fn *fn, UINT32 val, UINT32 hb)
+{
+    INT32 fi, ii;
+    if (val >= m->id_cap) return false;
+    fi = m->id_fdef_fn[val];
+    if (fi < 0) return true; /* module-scope constant/undef/global */
+    if (fi != (INT32)(fn - m->fns)) return false;
+    ii = m->id_fdef_inst[val];
+    if (ii < 0) return true; /* function parameter */
+    if (fn->insts[ii].dead) return false;
+    if (fn->insts[ii].bb == hb) return true;
+    return bb_dominates(fn, fn->insts[ii].bb, hb);
+}
+
+static bool fn_if_convert_phis(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 n = fn->bb_cnt, b;
+    bool changed = false;
+
+    if (n < 3u || m->id_cap == 0) return true;
+
+    for (b = 0; b < n; ++b)
+    {
+        UINT32 preds[2], hb;
+        UINT32 mlbl = fn->bbs[b].label_id;
+        INT32 ii;
+
+        if (fn->bbs[b].pred_cnt != 2u) continue;
+        if (fn->bbs[b].rpo_idx == UINT32_MAX) continue;
+        preds[0] = fn->preds[fn->bbs[b].pred_off];
+        preds[1] = fn->preds[fn->bbs[b].pred_off + 1u];
+        if (preds[0] == preds[1]) continue;
+
+        for (hb = 0; hb < n; ++hb)
+        {
+            struct opt_bb *hbb = &fn->bbs[hb];
+            INT32 last;
+            const UINT32 *hw;
+            UINT32 cond, tl, fl, other, tlbl, flbl;
+            bool converted = false;
+
+            if (hb == b || hbb->merge_bb != b) continue;
+            last = hbb->last;
+            if (last < 0) continue;
+            if (fn->insts[last].op != OP_BranchConditional || fn->insts[last].wc < 4u) continue;
+            hw = m->wp.data + fn->insts[last].w_off;
+            cond = hw[1];
+            tl = hw[2];
+            fl = hw[3];
+            if (tl == fl) continue;
+            if (cond >= m->id_cap || (m->t_bool && m->id_type[cond] != m->t_bool)) continue;
+
+            /* One arm branches straight to the merge; the other executes a
+             * structured region whose single exit block is the merge's other
+             * predecessor.  Both incoming values must be available before the
+             * branch, so selecting at the merge is independent of the arm CFG. */
+            if ((tl == mlbl) == (fl == mlbl)) continue;
+            if (preds[0] == hb) other = preds[1];
+            else if (preds[1] == hb) other = preds[0];
+            else continue;
+            if (other >= n || other == hb || other == b) continue;
+            if (fn->bbs[other].last < 0) continue;
+            if (fn->insts[fn->bbs[other].last].op != OP_Branch) continue;
+            if (m->wp.data[fn->insts[fn->bbs[other].last].w_off + 1] != mlbl) continue;
+            if (tl == mlbl)
+            {
+                tlbl = hbb->label_id;
+                flbl = fn->bbs[other].label_id;
+            }
+            else
+            {
+                tlbl = fn->bbs[other].label_id;
+                flbl = hbb->label_id;
+            }
+
+            {
+                UINT32 *cand = NULL, cand_cnt = 0, cand_cap = 0, ci;
+                INT32 before = -1;
+
+                for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+                {
+                    struct opt_inst *in = &fn->insts[ii];
+                    const UINT32 *w;
+                    UINT32 wc, k, tid, vt = 0, vf = 0;
+                    bool ft = false, ff = false;
+
+                    if (in->op != OP_Phi)
+                    {
+                        before = ii;
+                        break;
+                    }
+                    if (in->dead) continue;
+                    w = m->wp.data + in->w_off;
+                    wc = in->wc;
+                    if (wc < 5u) continue;
+                    tid = w[1];
+                    if (!select_type_ok(m, tid)) continue;
+                    for (k = 3; k + 1u < wc; k += 2u)
+                    {
+                        if (w[k + 1u] == tlbl) { vt = w[k]; ft = true; }
+                        if (w[k + 1u] == flbl) { vf = w[k]; ff = true; }
+                    }
+                    if (!ft || !ff) continue;
+                    if (!value_avail_at_header(m, fn, vt, hb)
+                            || !value_avail_at_header(m, fn, vf, hb))
+                        continue;
+                    if (cand_cnt >= cand_cap)
+                    {
+                        UINT32 ncap = cand_cap ? cand_cap * 2u : 16u;
+                        UINT32 *nc = cand ? HeapReAlloc(GetProcessHeap(), 0, cand, ncap * sizeof(UINT32))
+                                          : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(UINT32));
+                        if (!nc)
+                        {
+                            HeapFree(GetProcessHeap(), 0, cand);
+                            return false;
+                        }
+                        cand = nc;
+                        cand_cap = ncap;
+                    }
+                    cand[cand_cnt++] = (UINT32)ii;
+                }
+
+                for (ci = 0; ci < cand_cnt; ++ci)
+                {
+                    struct opt_inst *in = &fn->insts[cand[ci]];
+                    const UINT32 *w = m->wp.data + in->w_off;
+                    UINT32 nw[6], noff;
+
+                    nw[0] = (6u << 16) | OP_Select;
+                    nw[1] = w[1];
+                    nw[2] = w[2];
+                    nw[3] = cond;
+                    nw[4] = 0;
+                    nw[5] = 0;
+                    {
+                        UINT32 k;
+                        for (k = 3; k + 1u < in->wc; k += 2u)
+                        {
+                            if (w[k + 1u] == tlbl) nw[4] = w[k];
+                            if (w[k + 1u] == flbl) nw[5] = w[k];
+                        }
+                    }
+                    noff = wp_alloc(&m->wp, nw, 6);
+                    if (noff == UINT32_MAX)
+                    {
+                        HeapFree(GetProcessHeap(), 0, cand);
+                        return false;
+                    }
+                    bb_unlink_inst(fn, cand[ci]);
+                    in->op = OP_Select;
+                    in->wc = 6;
+                    in->w_off = noff;
+                    bb_insert_before(fn, b, before, (INT32)cand[ci]);
+                    changed = true;
+                    converted = true;
+                }
+                HeapFree(GetProcessHeap(), 0, cand);
+            }
+            if (converted) break;
+        }
+    }
+    if (changed && changed_out) *changed_out = true;
     return true;
 }
 
@@ -3831,6 +4135,7 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
                 if (in->op != OP_Phi)
                 {
                     bool allow_facts = !((in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap)
+                            || is_group_vote_op(in->op)
                             || (in->op >= OP_DPdx && in->op <= OP_FwidthCoarse)
                             || in->op == OP_ImageSampleImplicitLod || in->op == OP_ImageSampleDrefImplicit
                             || in->op == OP_ImageSampleProjImplicit);
@@ -4038,6 +4343,10 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
     const UINT32 *w = m->wp.data + in->w_off;
     UINT16 op = in->op;
 
+    if (xs_spv_feature_opt_in("XS_SPV_LICM_NO_LOADS")
+            && (op == OP_Load || op == OP_ImageFetch || op == OP_FunctionCall))
+        return false;
+
     /* Never hoist divisions (potential div-by-zero if conditional) or side-effecting ops */
     if (op == OP_UDiv || op == OP_SDiv || op == OP_UMod) return false;
     if (op == OP_Load)
@@ -4087,10 +4396,259 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
     return is_gvn_pure_inst(m, fn, in);
 }
 
+static bool licm_load_is_uniform(struct spv_mod *m, struct opt_fn *fn, UINT32 ptr)
+{
+    UINT32 depth;
+
+    for (depth = 0; depth < 8u; ++depth)
+    {
+        UINT16 pop = 0;
+        const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
+        if (!pw) break;
+        if (pop != OP_AccessChain && pop != OP_CopyObject && pop != OP_Bitcast) break;
+        ptr = pw[3];
+    }
+    if (ptr < m->id_cap && m->id_gdef[ptr] >= 0)
+    {
+        const struct opt_ginst *gi = &m->ginsts[m->id_gdef[ptr]];
+        return gi->op == OP_Variable && gi->wc >= 4u && m->wp.data[gi->w_off + 3] == SC_Uniform;
+    }
+    return false;
+}
+
+/* Count distinct loop-invariant OpLoads that LICM can hoist, and whether
+ * any reads a Uniform (UBO) descriptor. Used to choose a pressure-aware
+ * placement strategy without mutating the CFG. */
+struct licm_scan_ctx
+{
+    struct spv_mod *m;
+    struct opt_fn *fn;
+    INT32 fi;
+    UINT32 hdr, merge, cont, pre;
+    UINT32 *loc_bb;
+    UINT8 *state; /* 0 unset, 1 visiting, 2 invariant, 3 not invariant */
+};
+
+static bool licm_scan_hoist(struct licm_scan_ctx *s, UINT32 k)
+{
+    struct opt_inst *in = &s->fn->insts[k];
+    const UINT32 *w;
+    UINT32 bi = s->loc_bb[k], z;
+    bool uncond;
+
+    if (bi == s->pre) return true;
+    if (bi >= s->fn->bb_cnt) { s->state[k] = 3; return false; }
+    if (s->state[k] == 2) return true;
+    if (s->state[k]) return false;
+    if (bi == s->merge || !bb_dominates(s->fn, s->hdr, bi)
+            || (s->merge < s->fn->bb_cnt && bb_dominates(s->fn, s->merge, bi)))
+    {
+        /* Defined outside the loop body: invariant exactly when it already
+         * dominates the preheader, matching the real LICM operand check. */
+        if (!bb_dominates(s->fn, bi, s->pre))
+        {
+            s->state[k] = 3;
+            return false;
+        }
+        s->state[k] = 2;
+        return true;
+    }
+    w = s->m->wp.data + in->w_off;
+    if (!inst_res_id(w) || in->wc < 2u) { s->state[k] = 3; return false; }
+    uncond = (bi == s->hdr) || (s->cont < s->fn->bb_cnt && bb_dominates(s->fn, bi, s->cont));
+    if (!is_licm_safe_inst(s->m, s->fn, in, uncond))
+    {
+        s->state[k] = 3;
+        return false;
+    }
+    s->state[k] = 1;
+    for (z = 1; z < in->wc; ++z)
+    {
+        UINT32 op_id;
+        if (!is_id_operand(w, in->wc, z, false)) continue;
+        op_id = w[z];
+        if (op_id < s->m->id_cap && s->m->id_fdef_fn[op_id] == s->fi
+                && s->m->id_fdef_inst[op_id] >= 0)
+        {
+            if (!licm_scan_hoist(s, (UINT32)s->m->id_fdef_inst[op_id]))
+            {
+                s->state[k] = 3;
+                return false;
+            }
+        }
+    }
+    s->state[k] = 2;
+    s->loc_bb[k] = s->pre;
+    return true;
+}
+
+static void fn_licm_scan_loads(struct spv_mod *m, struct opt_fn *fn,
+        UINT32 *hoist_count, bool *has_uniform)
+{
+    UINT32 i, k, total_loads = 0;
+    INT32 fi = (INT32)(fn - m->fns);
+    UINT32 *loc_bb, *cand;
+    UINT8 *is_pre, *state;
+
+    *hoist_count = 0;
+    *has_uniform = false;
+    if (!fn->inst_cnt || !fn->bb_cnt) return;
+    for (k = 0; k < fn->inst_cnt; ++k)
+        if (!fn->insts[k].dead && fn->insts[k].op == OP_Load) total_loads++;
+    if (total_loads < 8u)
+    {
+        *hoist_count = total_loads;
+        return;
+    }
+    loc_bb = HeapAlloc(GetProcessHeap(), 0, fn->inst_cnt * sizeof(*loc_bb));
+    cand = HeapAlloc(GetProcessHeap(), 0, fn->inst_cnt * sizeof(*cand));
+    state = HeapAlloc(GetProcessHeap(), 0, fn->inst_cnt * sizeof(*state));
+    is_pre = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt * sizeof(*is_pre));
+    if (!loc_bb || !cand || !state || !is_pre)
+    {
+        HeapFree(GetProcessHeap(), 0, loc_bb);
+        HeapFree(GetProcessHeap(), 0, cand);
+        HeapFree(GetProcessHeap(), 0, state);
+        HeapFree(GetProcessHeap(), 0, is_pre);
+        return;
+    }
+    for (i = 0; i < fn->inst_cnt; ++i)
+        loc_bb[i] = fn->insts[i].bb;
+
+    for (i = fn->rpo_cnt; i-- > 0; )
+    {
+        UINT32 hdr = fn->rpo[i];
+        UINT32 merge, cont, pre = UINT32_MAX, out_preds = 0, cand_cnt = 0;
+
+        if (!fn->bbs[hdr].is_loop_hdr) continue;
+        merge = fn->bbs[hdr].merge_bb;
+        cont = fn->bbs[hdr].cont_bb;
+        for (k = 0; k < fn->bbs[hdr].pred_cnt; ++k)
+        {
+            UINT32 p = fn->preds[fn->bbs[hdr].pred_off + k];
+            if (!bb_dominates(fn, hdr, p))
+            {
+                pre = p;
+                out_preds++;
+            }
+        }
+        if (out_preds != 1u || pre >= fn->bb_cnt) continue;
+        if (fn->bbs[pre].last < 0 || fn->insts[fn->bbs[pre].last].op != OP_Branch) continue;
+        {
+            INT32 pprev = fn->insts[fn->bbs[pre].last].prev;
+            if (pprev >= 0 && (fn->insts[pprev].op == OP_SelectionMerge
+                    || fn->insts[pprev].op == OP_LoopMerge))
+                continue;
+        }
+        is_pre[pre] = 1;
+
+        /* A preexisting Uniform load disqualifies the header strategy no
+         * matter how many loads are hoisted, so skip the simulation. */
+        {
+            INT32 ii;
+            for (ii = fn->bbs[pre].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                struct opt_inst *in = &fn->insts[ii];
+                if (!in->dead && in->op == OP_Load && in->wc >= 4u
+                        && licm_load_is_uniform(m, fn, m->wp.data[in->w_off + 3]))
+                {
+                    *has_uniform = true;
+                    *hoist_count = total_loads;
+                    goto done;
+                }
+            }
+        }
+
+        for (k = 0; k < fn->inst_cnt; ++k)
+        {
+            UINT32 bi = loc_bb[k];
+            if (fn->insts[k].dead || bi >= fn->bb_cnt) continue;
+            if (bi == merge || !bb_dominates(fn, hdr, bi)) continue;
+            if (merge < fn->bb_cnt && bb_dominates(fn, merge, bi)) continue;
+            cand[cand_cnt++] = k;
+        }
+        if (!cand_cnt) continue;
+
+        {
+            struct licm_scan_ctx ctx;
+            UINT32 ci;
+            memset(state, 0, fn->inst_cnt * sizeof(*state));
+            ctx.m = m;
+            ctx.fn = fn;
+            ctx.fi = fi;
+            ctx.hdr = hdr;
+            ctx.merge = merge;
+            ctx.cont = cont;
+            ctx.pre = pre;
+            ctx.loc_bb = loc_bb;
+            ctx.state = state;
+            for (ci = 0; ci < cand_cnt; ++ci)
+                licm_scan_hoist(&ctx, cand[ci]);
+        }
+    }
+
+    /* Count every live load that ends in a loop preheader, including loads
+     * already present there, and note whether any reads a UBO descriptor. */
+    for (k = 0; k < fn->inst_cnt; ++k)
+    {
+        struct opt_inst *in = &fn->insts[k];
+        UINT32 bi = loc_bb[k];
+        if (in->dead || in->op != OP_Load || bi >= fn->bb_cnt || !is_pre[bi]) continue;
+        (*hoist_count)++;
+        if (in->wc >= 4u && licm_load_is_uniform(m, fn, m->wp.data[in->w_off + 3]))
+            *has_uniform = true;
+    }
+
+done:
+    HeapFree(GetProcessHeap(), 0, loc_bb);
+    HeapFree(GetProcessHeap(), 0, cand);
+    HeapFree(GetProcessHeap(), 0, state);
+    HeapFree(GetProcessHeap(), 0, is_pre);
+}
+
 static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 {
-    UINT32 i;
+    UINT32 i, loop_cnt = 0;
     INT32 fi = (INT32)(fn - m->fns);
+    const char *hdr_env;
+    bool force_hdr, auto_hdr = false, auto_skip_loads = false;
+
+    if (!xs_spv_feature_on("XS_SPV_OPT_LICM")) return true;
+
+    hdr_env = getenv("XS_SPV_LICM_LOADS_HDR");
+    force_hdr = hdr_env && hdr_env[0] && strcmp(hdr_env, "0") != 0;
+    for (i = 0; i < fn->bb_cnt; ++i)
+        if (fn->bbs[i].is_loop_hdr) loop_cnt++;
+    if (!hdr_env && xs_spv_feature_on("XS_SPV_LICM_AUTO"))
+    {
+        if (!fn->licm_policy)
+        {
+            if (loop_cnt > 20u)
+            {
+                /* Many nested/sequential loops: hoisted metadata would stay live
+                 * across the whole function; keep loads local to each loop.
+                 * Load-dense functions still benefit from hoisting, so only
+                 * apply the pressure limit when the load count is modest. */
+                UINT32 loads = 0;
+                for (i = 0; i < fn->inst_cnt; ++i)
+                    if (!fn->insts[i].dead && fn->insts[i].op == OP_Load) loads++;
+                fn->licm_policy = loads <= 1024u ? 3 : 1;
+            }
+            else if (!loop_cnt)
+            {
+                fn->licm_policy = 1;
+            }
+            else
+            {
+                UINT32 hoisted = 0;
+                bool has_uniform = false;
+                fn_licm_scan_loads(m, fn, &hoisted, &has_uniform);
+                fn->licm_policy = (hoisted >= 8u && !has_uniform) ? 2 : 1;
+            }
+        }
+        auto_skip_loads = (fn->licm_policy == 3);
+        auto_hdr = (fn->licm_policy == 2);
+    }
 
     /* Iterate RPO in reverse (innermost loops first so values can cascade outwards!) */
     for (i = fn->rpo_cnt; i-- > 0; )
@@ -4141,10 +4699,20 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                     const UINT32 *w = m->wp.data + in->w_off;
                     UINT32 wc = in->wc, rid;
                     bool inv = true;
+                    bool load_inst, mem_inst;
+                    UINT32 target;
                     nxt = in->next;
 
+                    load_inst = in->op == OP_Load;
+                    mem_inst = load_inst || in->op == OP_ImageFetch || in->op == OP_FunctionCall;
+                    if (auto_skip_loads && mem_inst) continue;
                     rid = inst_res_id(w);
                     if (!rid || !is_licm_safe_inst(m, fn, in, uncond)) continue;
+                    if ((force_hdr || auto_hdr) && load_inst)
+                        target = hdr;
+                    else
+                        target = pre;
+                    if (target == bi) continue;
 
                     for (k = 1; k < wc; ++k)
                     {
@@ -4154,14 +4722,14 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                         if (op_id < m->id_cap && m->id_fdef_fn[op_id] == fi && m->id_fdef_inst[op_id] >= 0)
                         {
                             UINT32 def_bb = fn->insts[m->id_fdef_inst[op_id]].bb;
-                            if (!bb_dominates(fn, def_bb, pre)) { inv = false; break; }
+                            if (!bb_dominates(fn, def_bb, target)) { inv = false; break; }
                         }
                     }
                     if (inv)
                     {
-                        INT32 ins_pt = bb_term_insert_point(fn, pre);
+                        INT32 ins_pt = bb_term_insert_point(fn, target);
                         bb_unlink_inst(fn, ii);
-                        bb_insert_before(fn, pre, ins_pt, ii);
+                        bb_insert_before(fn, target, ins_pt, ii);
                         moved = true;
                         *changed_out = true;
                     }
@@ -4651,7 +5219,8 @@ static void fn_dedup_barriers(struct spv_mod *m, struct opt_fn *fn, bool *change
                     || in->op == OP_ImageRead || in->op == OP_ImageFetch
                     || in->op == OP_MemoryBarrier || in->op == OP_FunctionCall
                     || (in->op >= OP_AtomicLoad && in->op <= OP_AtomicXor)
-                    || (in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap))
+                    || (in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap)
+                    || is_group_vote_op(in->op))
             {
                 have_bar = false;
             }
@@ -5436,7 +6005,11 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
                     if (in->wc < 3u) continue;
                     rid = inst_res_id(w);
                     if (!rid || rid >= m->id_cap) continue;
-                    if (op == OP_GroupNonUniformBroadcastFirst || op == OP_GroupNonUniformBroadcast
+                    if (op == OP_SubgroupAllKHR || op == OP_SubgroupAnyKHR)
+                    {
+                        capable = true; /* Voted value is wave-uniform across the subgroup. */
+                    }
+                    else if (op == OP_GroupNonUniformBroadcastFirst || op == OP_GroupNonUniformBroadcast
                             || op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
                             || op == OP_GroupNonUniformBallot
                             || (op == OP_GroupNonUniformShuffle && in->wc >= 6u))
@@ -5555,7 +6128,7 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
                         if (!rid || rid >= m->id_cap || is_div[rid]) continue;
 
                         if (op == OP_GroupNonUniformBroadcastFirst || op == OP_GroupNonUniformBroadcast
-                                || op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
+                                || is_group_vote_op(op)
                                 || op == OP_GroupNonUniformBallot)
                         {
                             if (bb_div[cur_bb]) now_div = true;
@@ -5844,6 +6417,26 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
             if (round == 0u) mod_strip_const_nonuniform(&m, &any_changed);
             if (!mod_dce(&m)) { mod_free(&m); return false; }
             if (!any_changed) break;
+        }
+    }
+
+    /* Step 2b: Convert if-arm merge phis to selects once after simplification. */
+    if (xs_spv_feature_on("XS_SPV_IF_CONVERT"))
+    {
+        bool any_changed = false;
+        for (fi = 0; fi < m.fn_cnt; ++fi)
+        {
+            if (m.fns[fi].dead) continue;
+            if (!fn_if_convert_phis(&m, &m.fns[fi], &any_changed))
+            {
+                mod_free(&m);
+                return false;
+            }
+        }
+        if (any_changed && !mod_dce(&m))
+        {
+            mod_free(&m);
+            return false;
         }
     }
 

@@ -669,6 +669,348 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool cs_ma
     }
 }
 
+struct ana_exec_state
+{
+    bool full;
+    bool zero;
+    UINT64 ones[2];
+    UINT64 zeros[2];
+};
+
+static bool ana_bit_get(const UINT64 bits[2], UINT32 r)
+{
+    return r < ANA_MAX_SGPRS && ((bits[r >> 6] >> (r & 63u)) & 1ull) != 0;
+}
+
+static void ana_bit_clear(UINT64 bits[2], UINT32 r)
+{
+    if (r < ANA_MAX_SGPRS) bits[r >> 6] &= ~(1ull << (r & 63u));
+}
+
+static void ana_bit_set(UINT64 bits[2], UINT32 r)
+{
+    if (r < ANA_MAX_SGPRS) bits[r >> 6] |= 1ull << (r & 63u);
+}
+
+static void ana_sgpr_set(UINT64 ones[2], UINT64 zeros[2], UINT16 dst, bool wide,
+        bool v_ones, bool v_zeros)
+{
+    if (dst >= ANA_MAX_SGPRS) return;
+    ana_bit_clear(ones, dst);
+    ana_bit_clear(zeros, dst);
+    if (v_ones) ana_bit_set(ones, dst);
+    else if (v_zeros) ana_bit_set(zeros, dst);
+    if (wide && dst + 1u < ANA_MAX_SGPRS)
+    {
+        ana_bit_clear(ones, dst + 1u);
+        ana_bit_clear(zeros, dst + 1u);
+        if (v_ones) ana_bit_set(ones, dst + 1u);
+        else if (v_zeros) ana_bit_set(zeros, dst + 1u);
+    }
+}
+
+static void ana_src_get(const struct xs_gfx10_inst *in, UINT16 op, bool wide,
+        const struct ana_exec_state *st, bool *v_ones, bool *v_zeros)
+{
+    *v_ones = false;
+    *v_zeros = false;
+    if (op < ANA_MAX_SGPRS)
+    {
+        if (wide && op + 1u < ANA_MAX_SGPRS)
+        {
+            *v_ones = ana_bit_get(st->ones, op) && ana_bit_get(st->ones, op + 1u);
+            *v_zeros = ana_bit_get(st->zeros, op) && ana_bit_get(st->zeros, op + 1u);
+        }
+        else
+        {
+            *v_ones = ana_bit_get(st->ones, op);
+            *v_zeros = ana_bit_get(st->zeros, op);
+        }
+    }
+    else if (op == GFX10_OP_EXEC_LO || op == GFX10_OP_EXEC_HI)
+    {
+        *v_ones = st->full;
+        *v_zeros = st->zero;
+    }
+    else if (op == GFX10_OP_NULL || op == 128u)
+    {
+        *v_zeros = true;
+    }
+    else if (op == 193u)
+    {
+        *v_ones = true;
+    }
+    else if (op == GFX10_OP_LITERAL)
+    {
+        if (in->literal == 0xffffffffu && !wide) *v_ones = true;
+        else if (in->literal == 0u) *v_zeros = true;
+    }
+}
+
+/* Advance the SGPR/EXEC all-ones and all-zeros lattice across one guest instruction. */
+static void ana_exec_step(const struct xs_gfx10_inst *in, bool wave32, bool cs_mask_mode,
+        struct ana_exec_state *st)
+{
+    struct ana_exec_state old = *st;
+    struct xs_reg_live use, def;
+    bool wscc, wvcc, wvgpr, handled_exec = false;
+    UINT16 csdst;
+    UINT32 vdst;
+
+    inst_use_def(in, wave32, cs_mask_mode, false, &use, &def, &wscc, &wvcc, &csdst, &wvgpr, &vdst);
+    st->ones[0] &= ~def.s[0];
+    st->ones[1] &= ~def.s[1];
+    st->zeros[0] &= ~def.s[0];
+    st->zeros[1] &= ~def.s[1];
+
+    if (in->enc == GFX10_ENC_SOP1)
+    {
+        bool is_save = (in->op >= 0x24u && in->op <= 0x2bu)
+                || (in->op >= 0x37u && in->op <= 0x3au)
+                || (in->op >= 0x3cu && in->op <= 0x47u);
+        bool is_b64 = in->op <= 0x3au;
+
+        if (is_save)
+        {
+            bool is_wrexec = (in->op == 0x39u || in->op == 0x3au
+                    || in->op == 0x46u || in->op == 0x47u);
+            bool s_ones, s_zeros, new_ones = false, new_zeros = false;
+            bool dst_ones, dst_zeros;
+            UINT16 bop;
+
+            ana_src_get(in, in->src0, is_b64, &old, &s_ones, &s_zeros);
+            if (in->op >= 0x3cu && in->op <= 0x43u) bop = in->op - 0x18u;
+            else if (in->op >= 0x44u && in->op <= 0x47u) bop = in->op - 0x0du;
+            else bop = in->op;
+            switch (bop)
+            {
+            case 0x24u: /* src & exec */
+                new_ones = s_ones && old.full;
+                new_zeros = s_zeros || old.zero;
+                break;
+            case 0x25u: /* src | exec */
+                new_ones = s_ones || old.full;
+                new_zeros = s_zeros && old.zero;
+                break;
+            case 0x26u: /* src ^ exec */
+                new_ones = (s_ones && old.zero) || (s_zeros && old.full);
+                new_zeros = (s_ones && old.full) || (s_zeros && old.zero);
+                break;
+            case 0x27u: /* src & ~exec */
+            case 0x3au:
+                new_ones = s_ones && old.zero;
+                new_zeros = s_zeros || old.full;
+                break;
+            case 0x28u: /* src | ~exec */
+                new_ones = s_ones || old.zero;
+                new_zeros = s_zeros && old.full;
+                break;
+            case 0x29u: /* ~(src & exec) */
+                new_ones = s_zeros || old.zero;
+                new_zeros = s_ones && old.full;
+                break;
+            case 0x2au: /* ~(src | exec) */
+                new_ones = s_zeros && old.zero;
+                new_zeros = s_ones || old.full;
+                break;
+            case 0x2bu: /* ~(src ^ exec) */
+                new_ones = (s_ones && old.full) || (s_zeros && old.zero);
+                new_zeros = (s_ones && old.zero) || (s_zeros && old.full);
+                break;
+            case 0x37u: /* ~src & exec */
+            case 0x39u:
+                new_ones = s_zeros && old.full;
+                new_zeros = s_ones || old.zero;
+                break;
+            case 0x38u: /* ~src | exec */
+                new_ones = s_zeros || old.full;
+                new_zeros = s_ones && old.zero;
+                break;
+            default:
+                break;
+            }
+            if (is_b64 || wave32)
+            {
+                st->full = new_ones;
+                st->zero = new_zeros;
+            }
+            else
+            {
+                st->full = old.full && new_ones;
+                st->zero = old.zero && new_zeros;
+            }
+            handled_exec = true;
+            if (is_wrexec)
+            {
+                dst_ones = new_ones;
+                dst_zeros = new_zeros;
+            }
+            else
+            {
+                dst_ones = old.full;
+                dst_zeros = old.zero;
+            }
+            ana_sgpr_set(st->ones, st->zeros, in->dst, is_b64, dst_ones, dst_zeros);
+        }
+        else if (in->op == 0x03u || in->op == 0x04u)
+        {
+            bool s_ones, s_zeros;
+            bool op_b64 = in->op == 0x04u;
+
+            ana_src_get(in, in->src0, op_b64, &old, &s_ones, &s_zeros);
+            if (in->dst == GFX10_OP_EXEC_LO)
+            {
+                if (op_b64 || wave32)
+                {
+                    st->full = s_ones;
+                    st->zero = s_zeros;
+                }
+                else
+                {
+                    st->full = old.full && s_ones;
+                    st->zero = old.zero && s_zeros;
+                }
+                handled_exec = true;
+            }
+            else if (in->dst == GFX10_OP_EXEC_HI)
+            {
+                st->full = old.full && s_ones;
+                st->zero = old.zero && s_zeros;
+                handled_exec = true;
+            }
+            else
+                ana_sgpr_set(st->ones, st->zeros, in->dst, op_b64, s_ones, s_zeros);
+        }
+        else if (in->op == 0x07u || in->op == 0x08u)
+        {
+            bool s_ones, s_zeros, new_ones, new_zeros;
+            bool op_b64 = in->op == 0x08u;
+
+            ana_src_get(in, in->src0, op_b64, &old, &s_ones, &s_zeros);
+            new_ones = s_zeros;
+            new_zeros = s_ones;
+            if (in->dst == GFX10_OP_EXEC_LO)
+            {
+                if (op_b64 || wave32)
+                {
+                    st->full = new_ones;
+                    st->zero = new_zeros;
+                }
+                else
+                {
+                    st->full = old.full && new_ones;
+                    st->zero = old.zero && new_zeros;
+                }
+                handled_exec = true;
+            }
+            else if (in->dst == GFX10_OP_EXEC_HI)
+            {
+                st->full = old.full && new_ones;
+                st->zero = old.zero && new_zeros;
+                handled_exec = true;
+            }
+            else
+                ana_sgpr_set(st->ones, st->zeros, in->dst, op_b64, new_ones, new_zeros);
+        }
+    }
+    else if (in->enc == GFX10_ENC_SOP2)
+    {
+        bool do_model = false, is_b64 = false, is_sel = false;
+        UINT16 bop = 0;
+
+        if (in->op == 0x0au || in->op == 0x0bu)
+        {
+            is_b64 = in->op == 0x0bu;
+            is_sel = true;
+            do_model = true;
+        }
+        else if (in->op >= 0x0eu && in->op <= 0x1du)
+        {
+            is_b64 = (in->op & 1u) != 0;
+            bop = in->op & ~1u;
+            do_model = true;
+        }
+        if (do_model)
+        {
+            bool a_ones, a_zeros, b_ones, b_zeros;
+            bool new_ones = false, new_zeros = false;
+
+            ana_src_get(in, in->src0, is_b64, &old, &a_ones, &a_zeros);
+            ana_src_get(in, in->src1, is_b64, &old, &b_ones, &b_zeros);
+            if (is_sel)
+            {
+                new_ones = a_ones && b_ones;
+                new_zeros = a_zeros && b_zeros;
+            }
+            else switch (bop)
+            {
+            case 0x0eu: /* src0 & src1 */
+                new_ones = a_ones && b_ones;
+                new_zeros = a_zeros || b_zeros;
+                break;
+            case 0x10u: /* src0 | src1 */
+                new_ones = a_ones || b_ones;
+                new_zeros = a_zeros && b_zeros;
+                break;
+            case 0x12u: /* src0 ^ src1 */
+                new_ones = (a_ones && b_zeros) || (a_zeros && b_ones);
+                new_zeros = (a_ones && b_ones) || (a_zeros && b_zeros);
+                break;
+            case 0x14u: /* src0 & ~src1 */
+                new_ones = a_ones && b_zeros;
+                new_zeros = a_zeros || b_ones;
+                break;
+            case 0x16u: /* src0 | ~src1 */
+                new_ones = a_ones || b_zeros;
+                new_zeros = a_zeros && b_ones;
+                break;
+            case 0x18u: /* ~(src0 & src1) */
+                new_ones = a_zeros || b_zeros;
+                new_zeros = a_ones && b_ones;
+                break;
+            case 0x1au: /* ~(src0 | src1) */
+                new_ones = a_zeros && b_zeros;
+                new_zeros = a_ones || b_ones;
+                break;
+            case 0x1cu: /* ~(src0 ^ src1) */
+                new_ones = (a_ones && b_ones) || (a_zeros && b_zeros);
+                new_zeros = (a_ones && b_zeros) || (a_zeros && b_ones);
+                break;
+            default:
+                break;
+            }
+            if (in->dst == GFX10_OP_EXEC_LO)
+            {
+                if (is_b64 || wave32)
+                {
+                    st->full = new_ones;
+                    st->zero = new_zeros;
+                }
+                else
+                {
+                    st->full = old.full && new_ones;
+                    st->zero = old.zero && new_zeros;
+                }
+                handled_exec = true;
+            }
+            else if (in->dst == GFX10_OP_EXEC_HI)
+            {
+                st->full = old.full && new_ones;
+                st->zero = old.zero && new_zeros;
+                handled_exec = true;
+            }
+            else
+                ana_sgpr_set(st->ones, st->zeros, in->dst, is_b64, new_ones, new_zeros);
+        }
+    }
+
+    if (inst_modifies_exec(in) && !handled_exec)
+    {
+        st->full = false;
+        st->zero = false;
+    }
+}
+
 static UINT32 ana_block_succs(const struct xs_gfx10_inst *insts, const UINT32 *bb_pcs,
         const UINT32 *bb_first, const UINT32 *bb_end, UINT32 num_bbs, UINT32 b,
         UINT32 succ[2], UINT32 *nsucc, UINT32 *term_idx_out)
@@ -740,7 +1082,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     struct xs_reg_live *bb_in = NULL, *bb_out = NULL, *bb_use = NULL, *bb_def = NULL;
     UINT64 (*u_s_var)[2] = NULL;
     bool *u_scc_var = NULL, *u_cf_div = NULL, *u_reached = NULL;
-    bool *ex_in_partial = NULL, *ex_reached = NULL;
+    struct ana_exec_state *ex_in = NULL, *ex_out = NULL;
+    bool *ex_reached = NULL;
     UINT32 b, i, iter;
     bool changed;
 
@@ -756,11 +1099,12 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     u_scc_var = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
     u_cf_div = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
     u_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
-    ex_in_partial = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
+    ex_in = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(*ex_in));
+    ex_out = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(*ex_out));
     ex_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
 
     if (!out->inst_flags || !out->bb_live_out || !bb_in || !bb_use || !bb_def
-            || !u_s_var || !u_scc_var || !u_cf_div || !u_reached || !ex_in_partial || !ex_reached)
+            || !u_s_var || !u_scc_var || !u_cf_div || !u_reached || !ex_in || !ex_out || !ex_reached)
     {
         xs_analysis_free(out);
         HeapFree(GetProcessHeap(), 0, bb_in);
@@ -770,7 +1114,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         HeapFree(GetProcessHeap(), 0, u_scc_var);
         HeapFree(GetProcessHeap(), 0, u_cf_div);
         HeapFree(GetProcessHeap(), 0, u_reached);
-        HeapFree(GetProcessHeap(), 0, ex_in_partial);
+        HeapFree(GetProcessHeap(), 0, ex_in);
+        HeapFree(GetProcessHeap(), 0, ex_out);
         HeapFree(GetProcessHeap(), 0, ex_reached);
         return false;
     }
@@ -780,11 +1125,13 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     out->num_bbs = num_bbs;
 
     /* ---- Pass A: Forward path-sensitive EXEC all-active analysis ----
-     * Proves instructions where EXEC is guaranteed active for all executing lanes:
-     * starting from entry (all-active unless exec_init_partial), stays all-active until
-     * an instruction modifies EXEC; restored to all-active only by literal s_mov exec, -1. */
+     * Tracks an all-ones/all-zeros lattice for SGPRs together with the EXEC mask.
+     * Starting at entry (all-active unless exec_init_partial), this proves instructions
+     * where EXEC is guaranteed all-active across masks saved/restored through SGPR
+     * pairs and bitwise mask operations, not just literal s_mov exec, -1. */
     ex_reached[0] = true;
-    ex_in_partial[0] = exec_init_partial;
+    ex_in[0].full = !exec_init_partial;
+    ex_in[0].zero = false;
     if (!ever_modifies_exec && !exec_init_partial)
     {
         for (i = 0; i < num_insts; ++i)
@@ -792,69 +1139,72 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     }
     else
     {
-        for (iter = 0; iter < 256u; ++iter)
+        bool converged = false;
+        for (iter = 0; iter < 512u; ++iter)
         {
             changed = false;
             for (b = 0; b < num_bbs; ++b)
             {
                 UINT32 succ[2], nsucc, term_idx;
-                bool partial;
+                struct ana_exec_state st;
                 if (!ex_reached[b]) continue;
-                partial = ex_in_partial[b];
+                st = ex_in[b];
                 term_idx = ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
                 for (i = bb_first[b]; i < term_idx; ++i)
-                {
-                    const struct xs_gfx10_inst *in = &insts[i];
-                    if (inst_modifies_exec(in))
-                    {
-                        /* Literal s_mov_b32/b64 exec, -1 (inline const 193 = -1) restores full EXEC */
-                        if (in->enc == GFX10_ENC_SOP1
-                                && (in->op == 0x04u || (in->op == 0x03u && prog->wave32))
-                                && in->dst == GFX10_OP_EXEC_LO && in->src0 == 193u && !exec_init_partial)
-                            partial = false;
-                        else
-                            partial = true;
-                    }
-                }
+                    ana_exec_step(&insts[i], prog->wave32, cs_mask_mode, &st);
+                ex_out[b] = st;
                 for (i = 0; i < nsucc; ++i)
                 {
                     UINT32 s = succ[i];
                     if (!ex_reached[s])
                     {
                         ex_reached[s] = true;
-                        ex_in_partial[s] = partial;
+                        ex_in[s] = st;
                         changed = true;
                     }
-                    else if (partial && !ex_in_partial[s])
+                    else
                     {
-                        ex_in_partial[s] = true;
-                        changed = true;
+                        struct ana_exec_state *dst = &ex_in[s];
+                        bool nfull = dst->full && st.full;
+                        bool nzero = dst->zero && st.zero;
+                        UINT64 n0 = dst->ones[0] & st.ones[0];
+                        UINT64 n1 = dst->ones[1] & st.ones[1];
+                        UINT64 z0 = dst->zeros[0] & st.zeros[0];
+                        UINT64 z1 = dst->zeros[1] & st.zeros[1];
+                        if (nfull != dst->full || nzero != dst->zero || n0 != dst->ones[0]
+                                || n1 != dst->ones[1] || z0 != dst->zeros[0] || z1 != dst->zeros[1])
+                        {
+                            dst->full = nfull;
+                            dst->zero = nzero;
+                            dst->ones[0] = n0;
+                            dst->ones[1] = n1;
+                            dst->zeros[0] = z0;
+                            dst->zeros[1] = z1;
+                            changed = true;
+                        }
                     }
                 }
             }
-            if (!changed) break;
+            if (!changed)
+            {
+                converged = true;
+                break;
+            }
         }
         /* Record per-instruction XS_INST_EXEC_ALL (only if fixpoint converged) */
-        if (!changed)
+        if (converged)
         {
             for (b = 0; b < num_bbs; ++b)
             {
                 UINT32 succ[2], nsucc, term_idx;
-                bool partial = ex_reached[b] ? ex_in_partial[b] : true;
+                struct ana_exec_state st;
+                if (!ex_reached[b]) continue;
+                st = ex_in[b];
                 term_idx = ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
                 for (i = bb_first[b]; i < term_idx; ++i)
                 {
-                    const struct xs_gfx10_inst *in = &insts[i];
-                    if (!partial) out->inst_flags[i] |= XS_INST_EXEC_ALL;
-                    if (inst_modifies_exec(in))
-                    {
-                        if (in->enc == GFX10_ENC_SOP1
-                                && (in->op == 0x04u || (in->op == 0x03u && prog->wave32))
-                                && in->dst == GFX10_OP_EXEC_LO && in->src0 == 193u && !exec_init_partial)
-                            partial = false;
-                        else
-                            partial = true;
-                    }
+                    if (st.full) out->inst_flags[i] |= XS_INST_EXEC_ALL;
+                    ana_exec_step(&insts[i], prog->wave32, cs_mask_mode, &st);
                 }
             }
         }
@@ -1501,7 +1851,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     HeapFree(GetProcessHeap(), 0, u_scc_var);
     HeapFree(GetProcessHeap(), 0, u_cf_div);
     HeapFree(GetProcessHeap(), 0, u_reached);
-    HeapFree(GetProcessHeap(), 0, ex_in_partial);
+    HeapFree(GetProcessHeap(), 0, ex_in);
+    HeapFree(GetProcessHeap(), 0, ex_out);
     HeapFree(GetProcessHeap(), 0, ex_reached);
     return true;
 }

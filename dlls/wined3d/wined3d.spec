@@ -405,6 +405,8 @@
 @ cdecl vkd3d_get_memory_pool(ptr ptr)
 @ cdecl vkd3d_prepare_compact_buffer(ptr ptr long ptr ptr)
 @ cdecl vkd3d_refit_batch(ptr long ptr)
+@ cdecl vkd3d_build_as_sized(ptr ptr int64)
+@ cdecl vkd3d_clone_as(ptr int64 int64)
 @ cdecl vkd3d_bind_compact_buffer(ptr ptr int64 int64)
 @ cdecl vkd3d_supports_raw_buffer_srv_range(ptr int64 int64)
 @ cdecl vkd3d_scarlett_raw_window_srv(ptr ptr int64 int64 int64)

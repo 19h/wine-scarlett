@@ -140,7 +140,8 @@ int main(int argc, char **argv)
     HWND hwnd;
     UINT i, step, index;
 
-    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput || removed));
+    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput || removed
+            || (argc == 2 && !strcmp(argv[1], "--capture"))));
     cls.hInstance = GetModuleHandleW(NULL);
     EXPECT(RegisterClassW(&cls));
     EXPECT((hwnd = CreateWindowW(cls.lpszClassName, L"XS Present fixture", WS_POPUP | WS_VISIBLE,
@@ -209,6 +210,28 @@ int main(int argc, char **argv)
     submitted = (ID3D12CommandList *)list;
     ID3D12CommandQueue_ExecuteCommandLists(queue->host_queue, 1, &submitted);
     if (finish(queue->host_queue, done_fence, done, 1)) return 2;
+    if (argc == 2 && !strcmp(argv[1], "--capture"))
+    {
+        const char *path = getenv("XS_DUMP_TRIGGER");
+        HANDLE file;
+
+        EXPECT(path && *path);
+        CHECK(present(queue, sources[0]));
+        for (i = 0; i < 2; ++i)
+        {
+            file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            EXPECT(file != INVALID_HANDLE_VALUE);
+            CloseHandle(file);
+            CHECK(present(queue, sources[0]));
+            EXPECT(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
+            if (getenv("XS_CAPTURE_LAYER")) EXPECT(queue->capture_active);
+            CHECK(present(queue, sources[i]));
+            EXPECT(!queue->capture_active);
+            CHECK(present(queue, sources[1 - i]));
+        }
+        result = finish(queue->host_queue, done_fence, done, 2);
+        goto cleanup;
+    }
     if (throughput)
     {
         result = time_present(queue, sources[0], hwnd, done_fence, done, throughput_direct);

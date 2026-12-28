@@ -1,5 +1,8 @@
 # Offline Vulkan scene replay
 
+The [Scarlett inline ray query fixture](inline-ray.md) tests live AS builds
+and compute ray queries independently of frame replay.
+
 The replay runner consumes a trimmed GFXReconstruct trace and stores the full
 presentation from each recorded frame. It can replace Wine's captured SPIR-V
 with output from a rebuilt offline Wine shader compiler. The trace contains the
@@ -17,6 +20,59 @@ Build the Vulkan layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-
 3.11 or later, ImageMagick for live screenshot comparison, and SPIRV-Tools
 for replacement validation. Keep traces, screenshots, and shader corpora in
 the private runtime workspace.
+
+## F7 captures during keyboard and mouse play
+
+Build `dlls/gameinput/all dlls/d3d12_xs/all dlls/dxgi/all` in the configured
+build tree. The workspace launcher uses the private KBM profile and installs
+the capture modules under its lock. See `mod/KEYBOARD_MOUSE.md`.
+
+The player taps F7 with the game focused. GameInput creates one request at
+`WINE_GAMEINPUT_CAPTURE` per key-down edge. Set this to the same Windows
+path as `XS_DUMP_TRIGGER`, with `XS_DUMP_TARGETS=trigger`,
+`XS_CAPTURE_PRESENT_ONLY=1`, `XS_DUMP_DIR` and `XS_CORPUS_DIR`.
+The trigger arms the next two PresentX source readbacks. It does not retain
+frames from before the key press. The raw images precede the host HUD and
+frame generation. Trigger-only mode keeps indirect batching and normal
+resource sweeps available. Recorder timestamps describe command recording,
+which can precede execution. Check the replay actions to confirm coverage.
+
+The launcher’s `--replay` mode also loads the matching local RenderDoc
+Vulkan layer from startup. `XS_CAPTURE_LAYER` names its already loaded
+library. At the two boundaries of the first frame, Wine waits for both
+the queue fence and DXGI worker submission. A native worker calls the
+public RenderDoc app API. The launcher uses a per-run directory for
+`RENDERDOC_TEMP` and `RENDERDOC_CAPFILE`. Captures may stall for minutes
+and consume tens of GiB. Keep captures private, as they contain GPU memory.
+
+Each session contains the following evidence.
+
+* `title.log` links to the original log. `modules.sha256` records the build.
+* `frame-N.log` includes the request, pipeline observations, available skip
+  reasons and capture status. `frame-N.json` indexes both PNGs, guest
+  bindings and shader candidates. Tag matches alone do not prove identity.
+* `corpus/bindings.jsonl` maps captured pipeline IDs to original stage SHA-256
+  hashes and root signature hashes, including uncompiled inputs where
+  present. Use `blobs/`, `rs/`, `state/`, `used-pso.jsonl` and `manifest.jsonl`
+  under `corpus/` for offline compilation. `spv/` holds available matching
+  cached modules. A missing cache entry does not prove a missing shader.
+* `scene.json` lists completed Vulkan captures. An app-controlled capture can
+  report UINT32_MAX as its RenderDoc frame. Only for these single-frame
+  entries the runner accepts the separately recorded `xs_present` number.
+
+Run `python3 -B tools/xs-replay/capture-index.py "$session"` to rebuild
+indexes after an interruption. The launcher normally does this automatically.
+From the workspace root, use `mod/replay-kbm.sh "$session/frame-N_capture.rdc" --repeat 3`
+after the game exits. Compare the resulting PNG against the live frame,
+allowing for the HUD and scaling. Check the original log for held queues
+and device errors. See the RenderDoc section for shader replacement syntax.
+Only recorded GPU work can be replayed. A skipped draw, missing upload or
+CPU-side fix can still require another live run.
+
+Use `check-capture-index.py` to test indexing, `mod/play-kbm.sh --test` for
+key edges, and `xs-present-parity.exe --capture` with the above environment
+on the software Vulkan fixture. Expect captures at frames 3 and 6 and
+source readbacks in red, green, green, red order.
 
 ## Device loss reports
 
@@ -1709,6 +1765,17 @@ in single-queue mode with the guest acceleration structure builder disabled.
 Leave it unset to keep the original probe output. Numeric `XS_AMBIENT` values
 still select the old constant diagnostic clear. No guest shader cache
 invalidation is required.
+
+The KBM launcher defaults to `XS_AMBIENT=screen`. Set `XS_AMBIENT=0` to
+disable it there. On devices with typed RGBA16F UAV loads and stores, it
+also adjusts the resolved scene colour before bloom and metering. The
+temporal resolve must expose separate history and scene UAVs in table 1
+at slots 17 and 20. Only the latter receives the adjustment. A 64 × 36 grid
+of geometric mean luminance provides a local highlight threshold. A smooth
+depth and probe concentration test fades the correction out for deep views
+or broad illumination. The shader preserves alpha. It does not change
+particle counts. Close outdoor views can resemble interiors, and rapid
+camera changes can briefly expose the limits of the game's adaptation.
 
 The cache pass produces a coarse, weighted estimate of visible radiance.
 Before modifying the RGB9E5 output of a compatible temporal resolve, a

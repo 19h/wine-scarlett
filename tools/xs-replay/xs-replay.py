@@ -224,14 +224,21 @@ def replay_renderdoc(scene, config, args):
         transcript = log.read_text(errors="replace")
         frames = re.findall(r"^Saved frame (\d+) presentation at event \d+$", transcript, re.MULTILINE)
         expected = 2 if changed else 1
-        if len(frames) != expected or len(set(frames)) != 1 or int(frames[0]) in {0, 0xffffffff}:
+        if len(frames) != expected or len(set(frames)) != 1:
+            raise ValueError(f"Could not identify the original frame number in {log}")
+        frame = int(frames[0])
+        # Explicit StartFrameCapture / EndFrameCapture returns UINT32_MAX.
+        # Only a single, indexed XS capture has a separate PresentX counter.
+        if frame == 0xffffffff and len(captures) == 1 and "xs_present" in config:
+            frame = config["xs_present"]
+        if type(frame) is not int or frame <= 0 or frame == 0xffffffff:
             raise ValueError(f"Could not identify the original frame number in {log}")
         save_opaque_present(image, args.timeout)
         if changed:
             save_opaque_present(changed, args.timeout)
         matches = re.search(r"^Replaced (\d+) matching shader resources during capture load$",
                             transcript, re.MULTILINE)
-        return int(frames[0]), image, changed, int(matches[1]) if matches else None
+        return frame, image, changed, int(matches[1]) if matches else None
 
     comparison = ()
     if shader_map:
@@ -246,6 +253,8 @@ def replay_renderdoc(scene, config, args):
         if results and frame != results[-1]["frame"] + 1:
             raise ValueError(f"The captures have original frame numbers {results[-1]['frame']} and {frame}")
         row = {"frame": frame, "file": image.name, "sha256": sha256(image), "repeats": []}
+        if "xs_present" in config:
+            row["xs_present"] = config["xs_present"]
         if repair:
             row["legacy_inline_sampler_set"] = repair
         if live:

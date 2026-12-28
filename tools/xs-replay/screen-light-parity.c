@@ -159,8 +159,8 @@ int main(int argc, char **argv)
     D3D12_RESOURCE_DESC buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1, .DepthOrArraySize = 1,
             .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_screen_light light = {0};
-    struct image images[3];
-    ID3D12DescriptorHeap *gather, *resolve, *invalid;
+    struct image images[4];
+    ID3D12DescriptorHeap *gather, *resolve, *invalid, *hdr;
     ID3D12Device *dev;
     ID3D12CommandQueue *queue;
     ID3D12CommandAllocator *alloc;
@@ -193,14 +193,31 @@ int main(int argc, char **argv)
     EXPECT(xs_screen_light_views(dev, images[0].resource, images[2].resource, &invalid) == E_INVALIDARG);
     CHECK(xs_screen_light_views(dev, images[0].resource, NULL, &gather));
     CHECK(xs_screen_light_views(dev, images[1].resource, images[2].resource, &resolve));
+    if (!replay)
+    {
+        EXPECT(light.shoulder.pipeline);
+        EXPECT(!init_image(dev, &images[3], width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, &total));
+        CHECK(xs_screen_light_views(dev, images[3].resource, images[3].resource, &hdr));
+    }
     buffer.Width = total;
     CHECK(ID3D12Device_CreateCommittedResource(dev, &upload_heap, 0, &buffer,
             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&upload));
-    buffer.Width = images[2].layout.Footprint.RowPitch * height;
+    buffer.Width = total;
     CHECK(ID3D12Device_CreateCommittedResource(dev, &read_heap, 0, &buffer,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&readback));
     CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&data));
     for (i = 0; i < 3; ++i) EXPECT(!fill_image(&images[i], data, i, replay ? argv[3 + i] : NULL));
+    if (!replay)
+        for (i = 0; i < height; ++i)
+        {
+            WORD *p = (WORD *)(data + images[3].layout.Offset + i * images[3].layout.Footprint.RowPitch);
+            UINT x;
+            for (x = 0; x < width; ++x, p += 4)
+            {
+                p[0] = p[1] = p[2] = x == 50 ? 0x4800 : 0x1800;
+                p[3] = 0x3555;
+            }
+        }
 
     for (pass = 0; pass < (replay ? 3 : 5); ++pass)
     {
@@ -213,6 +230,7 @@ int main(int argc, char **argv)
             CHECK(ID3D12CommandAllocator_Reset(alloc));
             CHECK(ID3D12GraphicsCommandList_Reset(list, alloc, NULL));
             transition(list, images[2].resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (!replay) transition(list, images[3].resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         }
         if (pass >= 3)
         {
@@ -231,7 +249,7 @@ int main(int argc, char **argv)
             }
             transition(list, images[1].resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
         }
-        for (i = !pass ? 0 : pass >= 3 ? 1 : 2; i < 3; ++i)
+        for (i = !pass ? 0 : pass >= 3 ? 1 : 2; i < (replay ? 3 : 4); ++i)
         {
             D3D12_TEXTURE_COPY_LOCATION from = {.pResource = upload, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     .PlacedFootprint = images[i].layout};
@@ -244,6 +262,14 @@ int main(int argc, char **argv)
         transition(list, images[2].resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         dst.PlacedFootprint.Offset = 0;
         ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+        if (!replay)
+        {
+            src.pResource = images[3].resource;
+            dst.PlacedFootprint = images[3].layout;
+            xs_screen_light_record(&light, list, hdr, src.pResource, src.pResource, pass == 2 ? 43 : 40 + pass);
+            transition(list, src.pResource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+        }
         CHECK(ID3D12GraphicsCommandList_Close(list));
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList **)&list);
         CHECK(ID3D12CommandQueue_Signal(queue, fence, pass + 1));
@@ -251,6 +277,19 @@ int main(int argc, char **argv)
         EXPECT(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&output));
         EXPECT(!verify(&images[2], &images[1], data, output, pass, replay));
+        if (!replay)
+            for (i = 0; i < height; ++i)
+            {
+                WORD *p = (WORD *)(output + images[3].layout.Offset + i * images[3].layout.Footprint.RowPitch);
+                UINT x;
+                for (x = 0; x < width; ++x, p += 4)
+                {
+                    EXPECT(p[3] == 0x3555 && p[0] == p[1] && p[0] == p[2]);
+                    if (pass == 1 && x == 50) EXPECT(p[0] > 0x1800 && p[0] < 0x3c00);
+                    else if (pass == 1) EXPECT(p[0] > 0x1800 && p[0] < 0x2000);
+                    else EXPECT(p[0] == (x == 50 ? 0x4800 : 0x1800));
+                }
+            }
         ID3D12Resource_Unmap(readback, 0, NULL);
     }
     ID3D12Resource_Unmap(upload, 0, NULL);
@@ -258,6 +297,11 @@ int main(int argc, char **argv)
     ID3D12Resource_Release(readback);
     ID3D12DescriptorHeap_Release(gather);
     ID3D12DescriptorHeap_Release(resolve);
+    if (!replay)
+    {
+        ID3D12DescriptorHeap_Release(hdr);
+        ID3D12Resource_Release(images[3].resource);
+    }
     for (i = 0; i < 3; ++i) ID3D12Resource_Release(images[i].resource);
     xs_screen_light_cleanup(&light);
     CloseHandle(event);

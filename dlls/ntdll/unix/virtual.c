@@ -1064,10 +1064,12 @@ static struct
 static UINT64 watch_layout_bucket_start, watch_layout_bucket_global;
 static UINT64 watch_layout_buckets[WATCH_LAYOUT_BUCKET_COUNT];
 
-/* A pair stamp covers its region and the next one. Hash collisions only
- * invalidate extra proofs. Wide changes invalidate both directories. */
+/* A pair stamp covers its region and the next one. Keep 128 GiB of
+ * consecutive addresses distinct so that the guest's different address
+ * windows need not continually evict each other. Collisions outside this
+ * span only invalidate extra proofs. */
 #define READ_LAYOUT_REGION_SHIFT 21u
-#define READ_LAYOUT_REGION_COUNT 4096u
+#define READ_LAYOUT_REGION_COUNT 65536u
 static UINT64 read_layout_global, read_layout_regions[READ_LAYOUT_REGION_COUNT];
 static UINT64 read_layout_pairs[READ_LAYOUT_REGION_COUNT];
 static BOOL read_layout_pairs_enabled;
@@ -1126,7 +1128,10 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
     {
         UINT_PTR first = start >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
 
-        if (last - first >= 16) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
+        /* Reservations spanning tens of MiB are common while streaming.
+         * Only use the global stamp when the change covers every slot. */
+        if (last - first >= READ_LAYOUT_REGION_COUNT - 1)
+            __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
         else
         {
             UINT_PTR region;

@@ -7768,9 +7768,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     vkd3d_mutex_init(&device->retired_views_mutex);
     device->retired_view_batches = NULL;
+    device->retired_view_batch_head = 0;
     device->retired_view_batch_count = 0;
     device->retired_view_batches_size = 0;
     device->retired_gpu_backings = NULL;
+    device->retired_gpu_backing_head = 0;
     device->retired_gpu_backing_count = 0;
     device->retired_gpu_backings_size = 0;
     device->retired_views_spare = NULL;

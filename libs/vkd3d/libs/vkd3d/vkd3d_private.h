@@ -2163,9 +2163,11 @@ struct d3d12_device
 
     struct vkd3d_mutex retired_views_mutex;
     struct vkd3d_retired_view_batch *retired_view_batches;
+    size_t retired_view_batch_head;
     size_t retired_view_batch_count;
     size_t retired_view_batches_size;
     struct vkd3d_retired_gpu_backing *retired_gpu_backings;
+    size_t retired_gpu_backing_head;
     size_t retired_gpu_backing_count;
     size_t retired_gpu_backings_size;
     void **retired_views_spare;

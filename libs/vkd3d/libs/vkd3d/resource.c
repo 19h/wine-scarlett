@@ -3616,6 +3616,23 @@ static void d3d12_device_destroy_gpu_backing_immediate(struct d3d12_device *devi
         d3d12_heap_decref_ready(item->heap);
 }
 
+/* Both retirement FIFOs are protected by retired_views_mutex. Move the
+ * wrapped prefix only when growing a full queue. Removing one completed
+ * fence must not copy all the later fences on the submission thread. */
+static bool vkd3d_retire_reserve(void **items, size_t *capacity, size_t head,
+        size_t count, size_t stride, size_t *tail)
+{
+    if (count == *capacity)
+    {
+        if (!vkd3d_array_reserve(items, capacity, count + max(head, 1), stride))
+            return false;
+        if (head)
+            memcpy((char *)*items + count * stride, *items, head * stride);
+    }
+    *tail = (head + count) % *capacity;
+    return true;
+}
+
 static void d3d12_device_queue_gpu_backing(struct d3d12_device *device,
         VkImage vk_image, VkBuffer vk_buffer, VkDeviceMemory vk_memory, bool unmap,
         struct d3d12_heap *heap)
@@ -3628,6 +3645,7 @@ static void d3d12_device_queue_gpu_backing(struct d3d12_device *device,
         .unmap = unmap,
         .heap = heap,
     };
+    size_t tail;
 
     if (!vk_image && !vk_buffer && !vk_memory && !heap)
         return;
@@ -3638,8 +3656,8 @@ static void d3d12_device_queue_gpu_backing(struct d3d12_device *device,
     }
 
     vkd3d_mutex_lock(&device->retired_views_mutex);
-    if (!vkd3d_array_reserve((void **)&device->retired_gpu_backings, &device->retired_gpu_backings_size,
-            device->retired_gpu_backing_count + 1, sizeof(*device->retired_gpu_backings)))
+    if (!vkd3d_retire_reserve((void **)&device->retired_gpu_backings, &device->retired_gpu_backings_size,
+            device->retired_gpu_backing_head, device->retired_gpu_backing_count, sizeof(*device->retired_gpu_backings), &tail))
     {
         const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
@@ -3649,7 +3667,7 @@ static void d3d12_device_queue_gpu_backing(struct d3d12_device *device,
         d3d12_device_destroy_gpu_backing_immediate(device, &item);
         return;
     }
-    device->retired_gpu_backings[device->retired_gpu_backing_count] = item;
+    device->retired_gpu_backings[tail] = item;
     __atomic_store_n(&device->retired_gpu_backing_count, device->retired_gpu_backing_count + 1, __ATOMIC_RELEASE);
     vkd3d_mutex_unlock(&device->retired_views_mutex);
 }
@@ -3675,7 +3693,7 @@ void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force)
         for (;;)
         {
             struct vkd3d_retired_view_batch ready;
-            size_t j;
+            size_t head, j;
 
             vkd3d_mutex_lock(&device->retired_views_mutex);
             if (!device->retired_view_batch_count)
@@ -3683,17 +3701,15 @@ void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force)
                 vkd3d_mutex_unlock(&device->retired_views_mutex);
                 break;
             }
-            if (!force && !d3d12_device_retire_fence_ready(device, &device->retired_view_batches[0].fence))
+            head = device->retired_view_batch_head;
+            if (!force && !d3d12_device_retire_fence_ready(device, &device->retired_view_batches[head].fence))
             {
                 vkd3d_mutex_unlock(&device->retired_views_mutex);
                 break;
             }
-            ready = device->retired_view_batches[0];
-            --device->retired_view_batch_count;
-            if (device->retired_view_batch_count)
-                memmove(device->retired_view_batches, device->retired_view_batches + 1,
-                        device->retired_view_batch_count * sizeof(*device->retired_view_batches));
-            __atomic_store_n(&device->retired_view_batch_count, device->retired_view_batch_count, __ATOMIC_RELEASE);
+            ready = device->retired_view_batches[head];
+            device->retired_view_batch_head = (head + 1) % device->retired_view_batches_size;
+            __atomic_store_n(&device->retired_view_batch_count, device->retired_view_batch_count - 1, __ATOMIC_RELEASE);
             vkd3d_mutex_unlock(&device->retired_views_mutex);
 
             for (j = 0; j < ready.view_count; ++j)
@@ -3708,6 +3724,7 @@ void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force)
         for (;;)
         {
             struct vkd3d_retired_gpu_backing ready_backing;
+            size_t head;
 
             vkd3d_mutex_lock(&device->retired_views_mutex);
             if (!device->retired_gpu_backing_count)
@@ -3715,17 +3732,15 @@ void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force)
                 vkd3d_mutex_unlock(&device->retired_views_mutex);
                 break;
             }
-            if (!force && !d3d12_device_retire_fence_ready(device, &device->retired_gpu_backings[0].fence))
+            head = device->retired_gpu_backing_head;
+            if (!force && !d3d12_device_retire_fence_ready(device, &device->retired_gpu_backings[head].fence))
             {
                 vkd3d_mutex_unlock(&device->retired_views_mutex);
                 break;
             }
-            ready_backing = device->retired_gpu_backings[0];
-            --device->retired_gpu_backing_count;
-            if (device->retired_gpu_backing_count)
-                memmove(device->retired_gpu_backings, device->retired_gpu_backings + 1,
-                        device->retired_gpu_backing_count * sizeof(*device->retired_gpu_backings));
-            __atomic_store_n(&device->retired_gpu_backing_count, device->retired_gpu_backing_count, __ATOMIC_RELEASE);
+            ready_backing = device->retired_gpu_backings[head];
+            device->retired_gpu_backing_head = (head + 1) % device->retired_gpu_backings_size;
+            __atomic_store_n(&device->retired_gpu_backing_count, device->retired_gpu_backing_count - 1, __ATOMIC_RELEASE);
             vkd3d_mutex_unlock(&device->retired_views_mutex);
 
             d3d12_device_destroy_gpu_backing_immediate(device, &ready_backing);
@@ -3743,7 +3758,7 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
         void **views, size_t view_count, size_t views_size)
 {
     struct vkd3d_retire_fence fence;
-    size_t j;
+    size_t j, tail;
 
     if (!views || !view_count)
     {
@@ -3765,8 +3780,8 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
     }
 
     vkd3d_mutex_lock(&device->retired_views_mutex);
-    if (!vkd3d_array_reserve((void **)&device->retired_view_batches, &device->retired_view_batches_size,
-            device->retired_view_batch_count + 1, sizeof(*device->retired_view_batches)))
+    if (!vkd3d_retire_reserve((void **)&device->retired_view_batches, &device->retired_view_batches_size,
+            device->retired_view_batch_head, device->retired_view_batch_count, sizeof(*device->retired_view_batches), &tail))
     {
         const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
@@ -3779,7 +3794,7 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
         return;
     }
     {
-        struct vkd3d_retired_view_batch *b = &device->retired_view_batches[device->retired_view_batch_count];
+        struct vkd3d_retired_view_batch *b = &device->retired_view_batches[tail];
 
         b->views = views;
         b->view_count = view_count;

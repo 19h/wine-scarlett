@@ -9557,7 +9557,7 @@ static void vkd3d_as_barrier(struct d3d12_command_list *list, bool before)
 
 static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out, struct d3d12_command_list *list,
-        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *build,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *build, uint64_t view_size,
         VkAccelerationStructureBuildGeometryInfoKHR *batch_info,
         const VkAccelerationStructureBuildRangeInfoKHR **batch_range)
 {
@@ -9644,8 +9644,10 @@ static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRA
     if (scratch && !(info.scratchData.deviceAddress = vkd3d_as_input(device,
             build->ScratchAccelerationStructureData, scratch, device->vk_info.rt_scratch_alignment)))
         goto done;
-    if (!(info.dstAccelerationStructure = vkd3d_as_view(device, build->DestAccelerationStructureData,
-            sizes.accelerationStructureSize, info.type)))
+    if (!view_size) view_size = sizes.accelerationStructureSize;
+    if (view_size < sizes.accelerationStructureSize
+            || !(info.dstAccelerationStructure = vkd3d_as_view(device,
+            build->DestAccelerationStructureData, view_size, info.type)))
         goto done;
     if (batch_info)
     {
@@ -9670,7 +9672,7 @@ void vkd3d_as_prebuild(struct d3d12_device *device, const D3D12_BUILD_RAYTRACING
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out)
 {
     memset(out, 0, sizeof(*out));
-    vkd3d_as_build(device, in, out, NULL, NULL, NULL, NULL);
+    vkd3d_as_build(device, in, out, NULL, NULL, 0, NULL, NULL);
 }
 
 /* Private XS entry point. The caller supplies independent in-place BLAS
@@ -9694,7 +9696,7 @@ HRESULT vkd3d_refit_batch(ID3D12GraphicsCommandList6 *iface, unsigned int count,
         if (b->Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
                 || !(b->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
                 || b->SourceAccelerationStructureData != b->DestAccelerationStructureData
-                || !vkd3d_as_build(list->device, &b->Inputs, NULL, list, b, &infos[i], &ranges[i]))
+                || !vkd3d_as_build(list->device, &b->Inputs, NULL, list, b, 0, &infos[i], &ranges[i]))
             goto done;
     }
     vkd3d_as_barrier(list, true);
@@ -9711,6 +9713,20 @@ done:
     return hr;
 }
 
+/* The console builder publishes host addresses to subsequent builds while
+ * recording. Give it a result before it publishes, without changing how
+ * ordinary D3D12 reports an invalid command at Close. */
+HRESULT vkd3d_build_as_sized(ID3D12GraphicsCommandList6 *iface,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, uint64_t view_size)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+
+    if (!desc || !list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
+            || !vkd3d_as_build(list->device, &desc->Inputs, NULL, list, desc, view_size, NULL, NULL))
+        return E_INVALIDARG;
+    return S_OK;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT count,
         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild_info_descs)
@@ -9718,8 +9734,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
 
     if (!list->device->vk_info.KHR_ray_query) return;
-    if (count || !desc || !list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
-            || !vkd3d_as_build(list->device, &desc->Inputs, NULL, list, desc, NULL, NULL))
+    if (count || FAILED(vkd3d_build_as_sized(iface, desc, 0)))
         d3d12_command_list_mark_as_invalid(list, "Unsupported or invalid acceleration structure build.");
 }
 
@@ -9731,30 +9746,37 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
             iface, desc, structures_count, src_structure_data);
 }
 
-static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
-        D3D12_GPU_VIRTUAL_ADDRESS dst_structure_data, D3D12_GPU_VIRTUAL_ADDRESS src_structure_data,
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+HRESULT vkd3d_clone_as(ID3D12GraphicsCommandList6 *iface,
+        D3D12_GPU_VIRTUAL_ADDRESS dst_structure_data, D3D12_GPU_VIRTUAL_ADDRESS src_structure_data)
 {
     VkCopyAccelerationStructureInfoKHR copy = {VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const struct vkd3d_as_view *src;
 
-    if (!list->device->vk_info.KHR_ray_query) return;
-    if (!list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
-            || mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+    if (!list->device->vk_info.KHR_ray_query || !list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
             || !(src = vkd3d_as_source(list->device, src_structure_data))
             || max(dst_structure_data, src_structure_data) - min(dst_structure_data, src_structure_data) < src->size
             || !(copy.dst = vkd3d_as_view(list->device, dst_structure_data, src->size, src->type)))
-    {
-        d3d12_command_list_mark_as_invalid(list, "Unsupported or invalid acceleration structure copy.");
-        return;
-    }
+        return E_INVALIDARG;
     copy.src = src->handle;
     copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
     vkd3d_as_barrier(list, true);
     VK_WORK(vkCmdCopyAccelerationStructureKHR, NULL, copy.mode, src->type, src->size, &copy);
     vkd3d_as_barrier(list, false);
+    return S_OK;
+}
+
+static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
+        D3D12_GPU_VIRTUAL_ADDRESS dst_structure_data, D3D12_GPU_VIRTUAL_ADDRESS src_structure_data,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+
+    if (!list->device->vk_info.KHR_ray_query) return;
+    if (mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+            || FAILED(vkd3d_clone_as(iface, dst_structure_data, src_structure_data)))
+        d3d12_command_list_mark_as_invalid(list, "Unsupported or invalid acceleration structure copy.");
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState1(ID3D12GraphicsCommandList6 *iface,

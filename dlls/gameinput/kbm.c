@@ -98,11 +98,27 @@ void kbm_destroy( struct kbm_state *state )
     DestroyWindow( state->window );
 }
 
+static void request_capture(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW( L"WINE_GAMEINPUT_CAPTURE", path, ARRAY_SIZE(path) );
+    HANDLE file;
+
+    if (!len || len >= ARRAY_SIZE(path)) return;
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle( file );
+        WARN( "F7 capture requested\n" );
+    }
+    else if (GetLastError() != ERROR_FILE_EXISTS) WARN( "F7 capture failed, error %lu\n", GetLastError() );
+}
+
 static void update_capture( struct kbm_state *state )
 {
     HWND hwnd = GetForegroundWindow();
     DWORD pid = 0;
-    BOOL f6, f8;
+    BOOL f6, f7, f8;
     RECT rect;
 
     if (hwnd) GetWindowThreadProcessId( hwnd, &pid );
@@ -110,15 +126,18 @@ static void update_capture( struct kbm_state *state )
         || !GetClientRect( hwnd, &rect ) || !InflateRect( &rect, -1, -1 ) || IsRectEmpty( &rect ))
     {
         release_capture( state );
-        state->f6 = state->f8 = FALSE;
+        state->f6 = state->f7 = state->f8 = FALSE;
         return;
     }
 
     f6 = key_down( VK_F6 );
+    f7 = key_down( VK_F7 );
     f8 = key_down( VK_F8 );
     if (f8 && !state->f8) state->paused = !state->paused;
     if (!state->paused && f6 && !state->f6) state->driving = !state->driving;
     state->f6 = f6;
+    if (!state->paused && f7 && !state->f7) request_capture();
+    state->f7 = f7;
     state->f8 = f8;
     if (state->paused)
     {

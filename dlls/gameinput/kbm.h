@@ -18,7 +18,7 @@ struct kbm_state
     HWND window, target;
     RECT clip, previous_clip;
     BOOL clipped;
-    BOOL paused, driving, invert_y, f6, f8;
+    BOOL paused, driving, invert_y, f6, f7, f8;
     float speed;
     ULONGLONG last_poll, last_motion, wheel_until;
     ULONGLONG left_until, right_until;

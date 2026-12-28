@@ -286,6 +286,8 @@ static int read_layout(void)
     EXPECT(range.readable == 2 * PAGE && epoch.sequence && read_epoch(&epoch) == epoch.sequence);
     EXPECT(VirtualProtect(aligned + REGION, PAGE, PAGE_NOACCESS, &old));
     EXPECT(read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualProtect(aligned + REGION + PAGE, WIDTH - REGION - PAGE, PAGE_READONLY, &old));
+    EXPECT(read_epoch(&epoch) == epoch.sequence);
     EXPECT(VirtualProtect(aligned + PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD, &old));
     EXPECT(read_epoch(&epoch) != epoch.sequence);
     EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
@@ -534,6 +536,14 @@ static int read_layout_pair(bool timing)
         EXPECT(epoch.sequence && read_epoch(&epoch) == epoch.sequence);
         EXPECT(VirtualProtect(right + READ_REGION, PAGE, PAGE_NOACCESS, &old));
         EXPECT(read_epoch(&epoch) == epoch.sequence);
+        /* A wide range starting just beyond the pair may cross many regions.
+         * Extending it back by one page must invalidate the pair. */
+        EXPECT(VirtualProtect(right + READ_REGION, WIDTH - 2 * READ_REGION, PAGE_READONLY, &old));
+        EXPECT(read_epoch(&epoch) == epoch.sequence);
+        EXPECT(VirtualProtect(right + READ_REGION - PAGE, WIDTH - 2 * READ_REGION + PAGE, PAGE_READWRITE, &old));
+        EXPECT(read_epoch(&epoch) != epoch.sequence);
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(range.readable == 2 * PAGE && epoch.sequence && read_epoch(&epoch) == epoch.sequence);
         EXPECT(VirtualProtect(right, PAGE, PAGE_NOACCESS, &old));
         EXPECT(read_epoch(&epoch) != epoch.sequence);
         EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));

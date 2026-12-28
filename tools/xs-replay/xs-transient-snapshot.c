@@ -120,9 +120,21 @@ static int read_snapshot(HMODULE dll, struct xs_cmd_list *list, const BYTE *sour
     return 0;
 }
 
-static int check_slabs(struct xs_cmd_list *list, void *allocator, BYTE *source)
+/* A closed list can still be submitted. Discard its recording before
+ * testing how many pages an idle allocator returns at reset. */
+static int reset_idle_allocator(struct xs_cmd_list *list, void *allocator, void *other)
 {
-    struct xs_device *dev = list->alloc->dev;
+    CHECK(METHOD(list, 9, close_fn)(list));
+    CHECK(METHOD(list, 10, reset_fn)(list, other, NULL));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    CHECK(METHOD(allocator, 8, close_fn)(allocator));
+    return 0;
+}
+
+static int check_slabs(struct xs_cmd_list *list, void *allocator, void *other, BYTE *source)
+{
+    struct xs_cmd_alloc *alloc = list->alloc;
+    struct xs_device *dev = alloc->dev;
     const UINT size = 1024 * 1024;
     UINT round, i;
 
@@ -148,9 +160,8 @@ static int check_slabs(struct xs_cmd_list *list, void *allocator, BYTE *source)
         snapshot = snapshot_data(list, first, size, &resource, &offset);
         EXPECT(snapshot && !snapshot[0]);
         EXPECT(dev->indirect_upload_slab_count == 10 && !dev->indirect_upload_free_count);
-        CHECK(METHOD(list, 9, close_fn)(list));
-        CHECK(METHOD(allocator, 8, close_fn)(allocator));
-        EXPECT(!list->alloc->indirect_uploads);
+        if (reset_idle_allocator(list, allocator, other)) return 1;
+        EXPECT(!alloc->indirect_uploads);
         EXPECT(dev->indirect_upload_slab_count == 8 && dev->indirect_upload_free_count == 256);
         CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
     }
@@ -160,7 +171,7 @@ static int check_slabs(struct xs_cmd_list *list, void *allocator, BYTE *source)
 
 /* Increasing an IA view in small steps must not pin every previous
  * dedicated upload until destruction of a long-lived command allocator. */
-static int check_growth(struct xs_cmd_list *list, void *allocator, BYTE *source)
+static int check_growth(struct xs_cmd_list *list, void *allocator, void *other, BYTE *source)
 {
     struct xs_cmd_alloc *alloc = list->alloc;
     struct xs_device *dev = alloc->dev;
@@ -183,8 +194,7 @@ static int check_growth(struct xs_cmd_list *list, void *allocator, BYTE *source)
         EXPECT(snapshot && !memcmp(snapshot, source, size));
         for (page = alloc->indirect_uploads; page; page = page->next) bytes += page->size;
         if (bytes > peak) peak = bytes;
-        CHECK(METHOD(list, 9, close_fn)(list));
-        CHECK(METHOD(allocator, 8, close_fn)(allocator));
+        if (reset_idle_allocator(list, allocator, other)) return 1;
         EXPECT(!alloc->indirect_uploads && dev->indirect_upload_large_bytes == SOURCE_BYTES);
         CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
     }
@@ -200,8 +210,7 @@ static int check_growth(struct xs_cmd_list *list, void *allocator, BYTE *source)
     }
     for (page = alloc->indirect_uploads; page; page = page->next) idle += page->size;
     EXPECT(idle == 240ull * SOURCE_BYTES && !dev->indirect_upload_large_bytes);
-    CHECK(METHOD(list, 9, close_fn)(list));
-    CHECK(METHOD(allocator, 8, close_fn)(allocator));
+    if (reset_idle_allocator(list, allocator, other)) return 1;
     idle = 0;
     for (page = dev->indirect_upload_large; page; page = page->next) idle += page->size;
     EXPECT(!alloc->indirect_uploads && idle == dev->indirect_upload_large_bytes);
@@ -247,14 +256,18 @@ int main(void)
                 .count = wrap ? 1 : BINDS, .repeat = repeat, .reverse = reverse};
     }
 
-    if (getenv("XS_TEST_STAGE_SLABS"))
+    if (getenv("XS_TEST_STAGE_SLABS") || getenv("XS_TEST_STAGE_GROWTH"))
     {
-        if (check_slabs(work[0].list, allocators[0], data)) return 2;
-        goto cleanup;
-    }
-    if (getenv("XS_TEST_STAGE_GROWTH"))
-    {
-        if (check_growth(work[0].list, allocators[0], data)) return 2;
+        void *other;
+        int result;
+
+        CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &other));
+        if (getenv("XS_TEST_STAGE_SLABS"))
+            result = check_slabs(work[0].list, allocators[0], other, data);
+        else
+            result = check_growth(work[0].list, allocators[0], other, data);
+        IUnknown_Release((IUnknown *)other);
+        if (result) return 2;
         goto cleanup;
     }
     init_offset = bind_snapshot(work[0].list, data, 256);

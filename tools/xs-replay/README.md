@@ -626,6 +626,12 @@ certifies a prefix only if no other readable run follows within the
 reservation. The proof covers the layout. Write detection still samples
 the bytes at submission.
 
+Use `--read-layout-pair` and `--read-layout-batch` on the same executable
+to check cross-region views and batched queries. The single and paired
+tests also change protection across a disjoint range larger than 32 MiB.
+The cached layout must survive that change and expire when the change
+extends into the watched region.
+
 Run `physical-write-watch-parity.exe --texture-events` to check loss flags
 for short reads and full notification queues, coalescing at the limit
 and reset on the next drain.

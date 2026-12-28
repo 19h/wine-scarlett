@@ -75,11 +75,15 @@ XS_HW_RT=1 "$build/wine" ./rtxs28.exe
 
 The disabled test checks the legacy XS estimate and zero host sizes. With RT
 enabled, the fixture calls the XS device and command list tables for sizing,
-building, cloning and updating. It clones indexed triangle geometry,
-refits both the original and clone together from z=2 to z=0 through the
-private backend entry point, builds a top level with the clone, then
-updates its transform from z=8 to z=3. A raw
-compute pipeline on the same host list consumes the top level by device
+building, cloning and updating. The private recording checks reject a
+misaligned destination, a self-copy, a missing source and view sizes
+outside the range from the build requirement to the backing allocation.
+The same list rebuilds and clones indexed triangle geometry and refits
+both the original and clone together from z=2 to z=0. It builds a top
+level with the cloned geometry, changes the instance count from one
+to 32 and back within one reserved view, updates its transform from
+z=8 to z=3 and clones the result. A raw compute pipeline on the
+same host list consumes the cloned top level by device
 address. The XS queue and fence publish the result. Expect
 
 ```

@@ -36,6 +36,7 @@ static ID3D12Device5 *device;
 static ID3D12GraphicsCommandList4 *list;
 static ID3D12Resource *buffers[16];
 static unsigned int used;
+#define TEST_INSTANCES 32
 
 static ID3D12Resource *make_buffer(UINT64 size, D3D12_RESOURCE_STATES state, const void *src, bool host)
 {
@@ -70,9 +71,13 @@ static ID3D12Resource *buffer(UINT64 size, D3D12_RESOURCE_STATES state, const vo
 
 static UINT64 build(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in, UINT64 updated_instances)
 {
+    HRESULT (CDECL *record)(ID3D12GraphicsCommandList6 *,
+            const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *, UINT64);
+    HRESULT (CDECL *copy)(ID3D12GraphicsCommandList6 *, UINT64, UINT64);
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes = {0};
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc = {0};
     ID3D12Resource *as, *scratch, *clone;
+    UINT64 capacity, scratch_size;
 
     in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     METHOD(xs, 102, size_fn)(xs, &in, &sizes);
@@ -86,20 +91,47 @@ static UINT64 build(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in, UIN
         exit(0);
     }
     if (!sizes.ResultDataMaxSizeInBytes) exit(2);
-    as = buffer(sizes.ResultDataMaxSizeInBytes, AS_STATE, NULL);
-    scratch = buffer(max(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes) + 255, UAV_STATE, NULL);
+    record = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_build_as_sized");
+    copy = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_clone_as");
+    if (!record || !copy) exit(6);
+    capacity = sizes.ResultDataMaxSizeInBytes;
+    scratch_size = max(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes);
+    if (updated_instances)
+    {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO large = {0};
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS group = in;
+
+        group.NumDescs = TEST_INSTANCES;
+        METHOD(xs, 102, size_fn)(xs, &group, &large);
+        if (!large.ResultDataMaxSizeInBytes) exit(2);
+        capacity = max(capacity, large.ResultDataMaxSizeInBytes);
+        scratch_size = max(scratch_size, large.ScratchDataSizeInBytes);
+    }
+    as = buffer(capacity, AS_STATE, NULL);
+    scratch = buffer(scratch_size + 255, UAV_STATE, NULL);
     desc.Inputs = in;
     desc.DestAccelerationStructureData = VA(as);
     desc.ScratchAccelerationStructureData = (VA(scratch) + 255) & ~255ull;
-    METHOD(cl, 119, build_fn)(cl, &desc, 0, NULL);
     if (updated_instances)
     {
+        /* Grow and shrink the instance count on one reserved view. Multiple
+         * views at the same address would make an update or clone ambiguous. */
+        if (SUCCEEDED(record(cl->host_cl, &desc, capacity + 1))
+                || SUCCEEDED(record(cl->host_cl, &desc, sizes.ResultDataMaxSizeInBytes - 1))) exit(6);
+        CHECK(record(cl->host_cl, &desc, capacity));
+        desc.Inputs.NumDescs = TEST_INSTANCES;
+        METHOD(cl, 119, build_fn)(cl, &desc, 0, NULL);
+        desc.Inputs = in;
+        METHOD(cl, 119, build_fn)(cl, &desc, 0, NULL);
         desc.Inputs.InstanceDescs = updated_instances;
         desc.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
         desc.SourceAccelerationStructureData = VA(as);
         METHOD(cl, 119, build_fn)(cl, &desc, 0, NULL);
-        return VA(as);
+        clone = buffer(capacity, AS_STATE, NULL);
+        CHECK(copy(cl->host_cl, VA(clone), VA(as)));
+        return VA(clone);
     }
+    METHOD(cl, 119, build_fn)(cl, &desc, 0, NULL);
     clone = buffer(sizes.ResultDataMaxSizeInBytes, AS_STATE, NULL);
     METHOD(cl, 121, copy_fn)(cl, VA(clone), VA(as),
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
@@ -112,6 +144,15 @@ static UINT64 build(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in, UIN
         ID3D12Resource *v = buffer(sizeof(moved), D3D12_RESOURCE_STATE_GENERIC_READ, moved);
         ID3D12Resource *temp = buffer(sizes.UpdateScratchDataSizeInBytes + 255, UAV_STATE, NULL);
 
+        /* Rejected private recordings must leave this list usable. An
+         * invalid destination or overlapping clone must not execute. */
+        updates[0] = desc;
+        updates[0].DestAccelerationStructureData++;
+        if (SUCCEEDED(record(cl->host_cl, &updates[0], 0))
+                || SUCCEEDED(copy(cl->host_cl, VA(as), VA(as)))
+                || SUCCEEDED(copy(cl->host_cl, VA(clone), 0))) exit(6);
+        CHECK(record(cl->host_cl, &desc, 0));
+        CHECK(copy(cl->host_cl, VA(clone), VA(as)));
         geo.Triangles.VertexBuffer.StartAddress = VA(v);
         desc.Inputs.pGeometryDescs = &geo;
         desc.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -131,7 +172,7 @@ int main(void)
     float vertices[] = {0,0,2, 1,0,2, 0,1,2};
     UINT16 indices[] = {0,1,2};
     D3D12_RAYTRACING_GEOMETRY_DESC geo = {0};
-    D3D12_RAYTRACING_INSTANCE_DESC inst = {0};
+    D3D12_RAYTRACING_INSTANCE_DESC inst = {0}, group[TEST_INSTANCES] = {0};
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in = {0};
     D3D12_COMMAND_QUEUE_DESC qd = {0};
     D3D12_ROOT_PARAMETER params[2] = {0};
@@ -174,7 +215,8 @@ int main(void)
     inst.Transform[2][3] = 8;
     inst.InstanceMask = 1;
     inst.InstanceID = 37;
-    instances = buffer(sizeof(inst), D3D12_RESOURCE_STATE_GENERIC_READ, &inst);
+    group[0] = inst;
+    instances = buffer(sizeof(group), D3D12_RESOURCE_STATE_GENERIC_READ, group);
     in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     in.InstanceDescs = VA(instances);
     inst.Transform[2][3] = 3;

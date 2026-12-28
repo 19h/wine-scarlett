@@ -1205,6 +1205,9 @@ struct d3d12_swapchain
     HANDLE worker_thread;
     CRITICAL_SECTION worker_cs;
     CONDITION_VARIABLE worker_cv;
+    CONDITION_VARIABLE submitted_cv;
+    UINT64 submitted_frame;
+    HRESULT submitted_status;
     bool worker_running;
     struct list worker_ops;
 
@@ -1337,6 +1340,8 @@ static DWORD WINAPI d3d12_swapchain_worker_proc(void *data)
         if (!list_empty(&swapchain->worker_ops))
         {
             struct d3d12_swapchain_op *op = LIST_ENTRY(list_head(&swapchain->worker_ops), struct d3d12_swapchain_op, entry);
+            UINT64 submitted = 0;
+            HRESULT hr = S_OK;
 
             list_remove(&op->entry);
 
@@ -1345,7 +1350,8 @@ static DWORD WINAPI d3d12_swapchain_worker_proc(void *data)
             switch (op->type)
             {
                 case D3D12_SWAPCHAIN_OP_PRESENT:
-                    d3d12_swapchain_op_present_execute(swapchain, op);
+                    submitted = op->present.frame_number + 1;
+                    hr = d3d12_swapchain_op_present_execute(swapchain, op);
                     break;
 
                 case D3D12_SWAPCHAIN_OP_RESIZE_BUFFERS:
@@ -1356,6 +1362,12 @@ static DWORD WINAPI d3d12_swapchain_worker_proc(void *data)
             d3d12_swapchain_op_destroy(swapchain, op);
 
             EnterCriticalSection(&swapchain->worker_cs);
+            if (submitted)
+            {
+                swapchain->submitted_frame = submitted;
+                swapchain->submitted_status = hr;
+                WakeAllConditionVariable(&swapchain->submitted_cv);
+            }
         }
         else if (!SleepConditionVariableCS(&swapchain->worker_cv, &swapchain->worker_cs, INFINITE))
         {
@@ -3282,6 +3294,24 @@ static const struct IDXGISwapChain4Vtbl d3d12_swapchain_vtbl =
     d3d12_swapchain_SetHDRMetaData,
 };
 
+/* A command queue fence alone does not include the worker's vkQueuePresentKHR.
+ * The capture caller serializes Present on this swapchain while waiting. */
+HRESULT WINAPI WineDXGIWaitForPresentSubmission(IDXGISwapChain3 *iface)
+{
+    struct d3d12_swapchain *swapchain;
+    HRESULT hr;
+
+    if (!iface || iface->lpVtbl != (const IDXGISwapChain3Vtbl *)&d3d12_swapchain_vtbl)
+        return DXGI_ERROR_UNSUPPORTED;
+    swapchain = d3d12_swapchain_from_IDXGISwapChain4((IDXGISwapChain4 *)iface);
+    EnterCriticalSection(&swapchain->worker_cs);
+    while (swapchain->submitted_frame < swapchain->frame_number && swapchain->worker_running)
+        if (!SleepConditionVariableCS(&swapchain->submitted_cv, &swapchain->worker_cs, 30000)) break;
+    hr = swapchain->submitted_frame == swapchain->frame_number ? swapchain->submitted_status : DXGI_ERROR_WAIT_TIMEOUT;
+    LeaveCriticalSection(&swapchain->worker_cs);
+    return hr;
+}
+
 /* Private entry point for PresentX. The caller retains the source and its
  * backing through a GPU fence on this swapchain's command queue. */
 HRESULT WINAPI WineDXGIPresentSource(IDXGISwapChain3 *iface, UINT sync_interval,
@@ -3519,6 +3549,7 @@ static HRESULT d3d12_swapchain_init(struct d3d12_swapchain *swapchain, IWineDXGI
 
     InitializeCriticalSection(&swapchain->worker_cs);
     InitializeConditionVariable(&swapchain->worker_cv);
+    InitializeConditionVariable(&swapchain->submitted_cv);
     swapchain->worker_running = true;
     list_init(&swapchain->worker_ops);
 

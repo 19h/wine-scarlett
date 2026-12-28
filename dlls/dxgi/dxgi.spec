@@ -6,3 +6,4 @@
 @ stdcall DXGIGetDebugInterface1(long ptr ptr)
 @ stdcall WineDXGICreateSourceSwapChain(ptr ptr ptr ptr ptr)
 @ stdcall WineDXGIPresentSource(ptr long ptr long)
+@ stdcall WineDXGIWaitForPresentSubmission(ptr)

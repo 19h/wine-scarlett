@@ -9378,11 +9378,299 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteMetaCommand(ID3D12Graphi
             meta_command, parameters_data, (uintptr_t)data_size_in_bytes);
 }
 
+/* Inline ray queries use native AS addresses. Keep each typed view alive with
+ * its buffer even when a later recording reuses the same arena offset. */
+static VkAccelerationStructureKHR vkd3d_as_view(struct d3d12_device *device,
+        uint64_t va, VkDeviceSize size, VkAccelerationStructureTypeKHR type)
+{
+    VkAccelerationStructureDeviceAddressInfoKHR query = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+    VkAccelerationStructureCreateInfoKHR ci = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_as_view *head, *v, *created = NULL;
+    struct d3d12_resource *r;
+    uint64_t offset;
+
+    if (!va || (va & 255) || !(r = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, va))
+            || !(r->flags & VKD3D_RESOURCE_NATIVE_GPU_VA)
+            || (offset = va - r->gpu_address) >= r->desc.Width || size > r->desc.Width - offset)
+        return VK_NULL_HANDLE;
+
+    do
+    {
+        head = __atomic_load_n(&r->as_views, __ATOMIC_ACQUIRE);
+        for (v = head; v; v = v->next)
+        {
+            if (v->offset != offset || v->size < size || v->type != type)
+                continue;
+            if (created)
+            {
+                VK_CALL(vkDestroyAccelerationStructureKHR(device->vk_device, created->handle, NULL));
+                vkd3d_free(created);
+            }
+            return v->handle;
+        }
+        if (!created)
+        {
+            if (!(created = vkd3d_malloc(sizeof(*created))))
+                return VK_NULL_HANDLE;
+            ci.buffer = r->u.vk_buffer;
+            ci.offset = r->buffer_offset + offset;
+            ci.size = size;
+            ci.type = type;
+            if (VK_CALL(vkCreateAccelerationStructureKHR(device->vk_device, &ci, NULL, &created->handle)) < 0)
+            {
+                vkd3d_free(created);
+                return VK_NULL_HANDLE;
+            }
+            query.accelerationStructure = created->handle;
+            if (VK_CALL(vkGetAccelerationStructureDeviceAddressKHR(device->vk_device, &query)) != va)
+            {
+                VK_CALL(vkDestroyAccelerationStructureKHR(device->vk_device, created->handle, NULL));
+                vkd3d_free(created);
+                return VK_NULL_HANDLE;
+            }
+            created->offset = offset;
+            created->size = size;
+            created->type = type;
+        }
+        created->next = head;
+    } while (!__atomic_compare_exchange_n(&r->as_views, &head, created, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    return created->handle;
+}
+
+static VkDeviceAddress vkd3d_as_input(struct d3d12_device *device, uint64_t va, uint64_t bytes, unsigned int alignment)
+{
+    struct d3d12_resource *r;
+    uint64_t base, offset;
+
+    if (!va || !alignment || !(r = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, va))
+            || !(base = vkd3d_get_bound_buffer_address_ext(device, r))
+            || (offset = va - r->gpu_address) >= r->desc.Width || bytes > r->desc.Width - offset
+            || (base + offset) % alignment)
+        return 0;
+    return base + offset;
+}
+
+static bool vkd3d_as_geometry(struct d3d12_device *device, const D3D12_RAYTRACING_GEOMETRY_DESC *desc,
+        VkAccelerationStructureGeometryKHR *geometry, uint32_t *count, bool build)
+{
+    VkAccelerationStructureGeometryTrianglesDataKHR *tri = &geometry->geometry.triangles;
+    const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *src = &desc->u.Triangles;
+    unsigned int width, alignment, index_size;
+    uint64_t stride;
+
+    if (desc->Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || !src->VertexCount)
+        return false;
+    geometry->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    geometry->flags = desc->Flags & (VK_GEOMETRY_OPAQUE_BIT_KHR | VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR);
+    tri->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    switch (src->VertexFormat)
+    {
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+            tri->vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            width = 12;
+            alignment = 4;
+            break;
+        case DXGI_FORMAT_R32G32_FLOAT:
+            tri->vertexFormat = VK_FORMAT_R32G32_SFLOAT;
+            width = 8;
+            alignment = 4;
+            break;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+            tri->vertexFormat = src->VertexFormat == DXGI_FORMAT_R16G16B16A16_FLOAT
+                    ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R16G16B16A16_SNORM;
+            width = 8;
+            alignment = 2;
+            break;
+        default:
+            return false;
+    }
+    stride = src->VertexBuffer.StrideInBytes;
+    if (stride > UINT32_MAX || stride % alignment)
+        return false;
+    tri->vertexStride = stride;
+    tri->maxVertex = src->VertexCount - 1;
+    tri->indexType = VK_INDEX_TYPE_NONE_KHR;
+    *count = src->VertexCount / 3;
+    if (src->IndexFormat != DXGI_FORMAT_UNKNOWN)
+    {
+        if (src->IndexFormat != DXGI_FORMAT_R16_UINT && src->IndexFormat != DXGI_FORMAT_R32_UINT)
+            return false;
+        index_size = src->IndexFormat == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        tri->indexType = index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        *count = src->IndexCount / 3;
+        if (build && !(tri->indexData.deviceAddress = vkd3d_as_input(device, src->IndexBuffer,
+                (uint64_t)src->IndexCount * index_size, index_size)))
+            return false;
+    }
+    /* A size query only inspects the presence of the optional transform. */
+    if (src->Transform3x4 && !(tri->transformData.deviceAddress = build
+            ? vkd3d_as_input(device, src->Transform3x4, 48, 16) : 16))
+        return false;
+    return !build || (tri->vertexData.deviceAddress = vkd3d_as_input(device, src->VertexBuffer.StartAddress,
+            stride * tri->maxVertex + width, alignment));
+}
+
+static const struct vkd3d_as_view *vkd3d_as_source(struct d3d12_device *device, uint64_t va)
+{
+    const struct vkd3d_as_view *view, *found = NULL;
+    struct d3d12_resource *r;
+
+    if (!va || !(r = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, va)))
+        return NULL;
+    for (view = __atomic_load_n(&r->as_views, __ATOMIC_ACQUIRE); view; view = view->next)
+    {
+        if (view->offset != va - r->gpu_address)
+            continue;
+        /* Multiple sizes or types at an arena address require submission-time
+         * ownership information. Never guess based on recording order. */
+        if (found)
+            return NULL;
+        found = view;
+    }
+    return found;
+}
+
+static void vkd3d_as_barrier(struct d3d12_command_list *list, bool before)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+
+    if (before)
+    {
+        d3d12_command_list_end_current_render_pass(list);
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+                | VK_ACCESS_SHADER_READ_BIT;
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL));
+    }
+    else
+    {
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+    }
+}
+
+static bool vkd3d_as_build(struct d3d12_device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out, struct d3d12_command_list *list,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *build)
+{
+    VkAccelerationStructureBuildGeometryInfoKHR info = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    VkAccelerationStructureBuildSizesInfoKHR sizes = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    const struct vkd3d_as_view *source;
+    VkDeviceSize scratch;
+    VkAccelerationStructureBuildRangeInfoKHR *ranges = NULL;
+    const VkAccelerationStructureBuildRangeInfoKHR *range_ptr;
+    VkAccelerationStructureGeometryKHR *geometries = NULL;
+    bool tlas, pointers, ok = false;
+    uint32_t *counts = NULL, i, n;
+
+    if (!device->vk_info.KHR_ray_query || !in || !in->NumDescs || (in->Flags & ~0x3fu)
+            || ((in->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE)
+            && (in->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD))
+            || in->Type > D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+            || in->DescsLayout > D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS)
+        return false;
+    tlas = in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    pointers = in->DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
+    n = tlas ? 1 : in->NumDescs;
+    if ((tlas && pointers) || (!tlas && !in->u.pGeometryDescs)
+            || !(geometries = vkd3d_calloc(n, sizeof(*geometries)))
+            || !(counts = vkd3d_calloc(n, sizeof(*counts)))
+            || !(ranges = vkd3d_calloc(n, sizeof(*ranges))))
+        goto done;
+    info.type = tlas ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    /* PERFORM_UPDATE selects the operation, never a Vulkan build hint. */
+    info.flags = in->Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    if (in->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
+        info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    info.geometryCount = n;
+    info.pGeometries = geometries;
+    for (i = 0; i < n; ++i)
+    {
+        VkAccelerationStructureGeometryKHR *g = &geometries[i];
+        g->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        if (tlas)
+        {
+            g->geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            g->geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+            counts[i] = in->NumDescs;
+            if (build && !(g->geometry.instances.data.deviceAddress = vkd3d_as_input(device,
+                    in->u.InstanceDescs, (uint64_t)counts[i] * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), 16)))
+                goto done;
+        }
+        else
+        {
+            const D3D12_RAYTRACING_GEOMETRY_DESC *desc = pointers ? in->u.ppGeometryDescs[i] : &in->u.pGeometryDescs[i];
+            if (!desc || !vkd3d_as_geometry(device, desc, g, &counts[i], !!build))
+                goto done;
+        }
+        ranges[i].primitiveCount = counts[i];
+    }
+    VK_CALL(vkGetAccelerationStructureBuildSizesKHR(device->vk_device,
+            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, counts, &sizes));
+    if (!sizes.accelerationStructureSize)
+        goto done;
+    if (!build)
+    {
+        out->ResultDataMaxSizeInBytes = sizes.accelerationStructureSize;
+        out->ScratchDataSizeInBytes = sizes.buildScratchSize;
+        out->UpdateScratchDataSizeInBytes = (info.flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+                ? sizes.updateScratchSize : 0;
+        ok = true;
+        goto done;
+    }
+    scratch = sizes.buildScratchSize;
+    if (in->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
+    {
+        if (!(source = vkd3d_as_source(device, build->SourceAccelerationStructureData))
+                || source->type != info.type || source->size < sizes.accelerationStructureSize)
+            goto done;
+        info.srcAccelerationStructure = source->handle;
+        info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        scratch = sizes.updateScratchSize;
+    }
+    if (scratch && !(info.scratchData.deviceAddress = vkd3d_as_input(device,
+            build->ScratchAccelerationStructureData, scratch, device->vk_info.rt_scratch_alignment)))
+        goto done;
+    if (!(info.dstAccelerationStructure = vkd3d_as_view(device, build->DestAccelerationStructureData,
+            sizes.accelerationStructureSize, info.type)))
+        goto done;
+    vkd3d_as_barrier(list, true);
+    range_ptr = ranges;
+    VK_CALL(vkCmdBuildAccelerationStructuresKHR(list->vk_command_buffer, 1, &info, &range_ptr));
+    vkd3d_as_barrier(list, false);
+    ok = true;
+done:
+    vkd3d_free(ranges);
+    vkd3d_free(counts);
+    vkd3d_free(geometries);
+    return ok;
+}
+
+void vkd3d_as_prebuild(struct d3d12_device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out)
+{
+    memset(out, 0, sizeof(*out));
+    vkd3d_as_build(device, in, out, NULL, NULL);
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT count,
         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild_info_descs)
 {
-    FIXME("iface %p, desc %p, count %u, postbuild_info_descs %p stub!\n", iface, desc, count, postbuild_info_descs);
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+
+    if (!list->device->vk_info.KHR_ray_query) return;
+    if (count || !desc || !list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
+            || !vkd3d_as_build(list->device, &desc->Inputs, NULL, list, desc))
+        d3d12_command_list_mark_as_invalid(list, "Unsupported or invalid acceleration structure build.");
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStructurePostbuildInfo(
@@ -9397,8 +9685,26 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
         D3D12_GPU_VIRTUAL_ADDRESS dst_structure_data, D3D12_GPU_VIRTUAL_ADDRESS src_structure_data,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
 {
-    FIXME("iface %p, dst_structure_data %#"PRIx64", src_structure_data %#"PRIx64", mode %u stub!\n",
-            iface, dst_structure_data, src_structure_data, mode);
+    VkCopyAccelerationStructureInfoKHR copy = {VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const struct vkd3d_as_view *src;
+
+    if (!list->device->vk_info.KHR_ray_query) return;
+    if (!list->is_recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY
+            || mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+            || !(src = vkd3d_as_source(list->device, src_structure_data))
+            || max(dst_structure_data, src_structure_data) - min(dst_structure_data, src_structure_data) < src->size
+            || !(copy.dst = vkd3d_as_view(list->device, dst_structure_data, src->size, src->type)))
+    {
+        d3d12_command_list_mark_as_invalid(list, "Unsupported or invalid acceleration structure copy.");
+        return;
+    }
+    copy.src = src->handle;
+    copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
+    vkd3d_as_barrier(list, true);
+    VK_CALL(vkCmdCopyAccelerationStructureKHR(list->vk_command_buffer, &copy));
+    vkd3d_as_barrier(list, false);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState1(ID3D12GraphicsCommandList6 *iface,

@@ -188,6 +188,12 @@ VK_DEVICE_EXT_PFN(vkCmdDrawIndirectCountKHR)
 VK_DEVICE_EXT_PFN(vkCmdDrawIndexedIndirectCountKHR)
 VK_DEVICE_EXT_PFN(vkCmdCopyMemoryIndirectKHR)
 VK_DEVICE_EXT_PFN(vkCmdCopyMemoryIndirectNV)
+VK_DEVICE_EXT_PFN(vkGetAccelerationStructureBuildSizesKHR)
+VK_DEVICE_EXT_PFN(vkCreateAccelerationStructureKHR)
+VK_DEVICE_EXT_PFN(vkDestroyAccelerationStructureKHR)
+VK_DEVICE_EXT_PFN(vkGetAccelerationStructureDeviceAddressKHR)
+VK_DEVICE_EXT_PFN(vkCmdBuildAccelerationStructuresKHR)
+VK_DEVICE_EXT_PFN(vkCmdCopyAccelerationStructureKHR)
 VK_DEVICE_EXT_PFN(vkGetBufferDeviceAddressKHR)
 
 /* VK_KHR_get_memory_requirements2 */

@@ -914,6 +914,9 @@ static HRESULT vkd3d_create_buffer_ex(struct d3d12_device *device,
     if (device->vk_info.KHR_buffer_device_address
             && !import_host && !(buffer_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
         buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (device->vk_info.KHR_ray_query && (buffer_info.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT))
+        buffer_info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+                | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 
     if (device->vk_info.EXT_conditional_rendering)
         buffer_info.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
@@ -1444,6 +1447,14 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
 {
     if (resource->flags & VKD3D_RESOURCE_EXTERNAL)
         return;
+
+    while (resource->as_views)
+    {
+        struct vkd3d_as_view *view = resource->as_views;
+        resource->as_views = view->next;
+        device->vk_procs.vkDestroyAccelerationStructureKHR(device->vk_device, view->handle, NULL);
+        vkd3d_free(view);
+    }
 
     if (resource->buffer_view_owner)
         vkd3d_flush_buffer_view_owner_cache(device, resource->buffer_view_owner);
@@ -2503,7 +2514,10 @@ static HRESULT d3d12_resource_init(struct d3d12_resource *resource, struct d3d12
     if (heap_properties && !d3d12_resource_validate_heap_properties(resource, heap_properties, initial_state))
         return E_INVALIDARG;
 
-    if (!is_valid_resource_state(initial_state))
+    /* AS state is valid only at creation. It cannot participate in transitions. */
+    if (!is_valid_resource_state(initial_state) && !(device->vk_info.KHR_ray_query
+            && initial_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+            && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER))
     {
         WARN("Invalid initial resource state %#x.\n", initial_state);
         return E_INVALIDARG;
@@ -2661,7 +2675,8 @@ HRESULT d3d12_committed_resource_create(struct d3d12_device *device,
         return hr;
     }
 
-    if (device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF && device->vk_info.KHR_buffer_device_address
+    if ((device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF || (device->vk_info.KHR_ray_query
+            && initial_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) && device->vk_info.KHR_buffer_device_address
             && d3d12_resource_is_buffer(object) && !object->host_allocation
             && !(object->flags & (VKD3D_RESOURCE_EXTERNAL | VKD3D_RESOURCE_SPARSE_BUFFER)))
     {

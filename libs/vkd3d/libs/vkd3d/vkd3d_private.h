@@ -126,6 +126,10 @@ struct vkd3d_vulkan_info
 
     /* KHR device extensions */
     bool KHR_buffer_device_address;
+    bool KHR_deferred_host_operations;
+    bool KHR_acceleration_structure;
+    bool KHR_ray_query;
+    uint32_t rt_scratch_alignment;
     bool KHR_copy_memory_indirect;
     bool mesh_batch;
     bool mesh_batch_addresses;
@@ -699,9 +703,22 @@ struct d3d12_resource_tile_info
 };
 
 /* ID3D12Resource */
+struct vkd3d_as_view
+{
+    struct vkd3d_as_view *next;
+    VkAccelerationStructureKHR handle;
+    VkAccelerationStructureTypeKHR type;
+    uint64_t offset, size;
+};
+
+void vkd3d_as_prebuild(struct d3d12_device *device,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *inputs,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out);
+
 struct d3d12_resource
 {
     ID3D12Resource2 ID3D12Resource2_iface;
+    struct vkd3d_as_view *as_views;
     unsigned int refcount;
     unsigned int internal_refcount;
 

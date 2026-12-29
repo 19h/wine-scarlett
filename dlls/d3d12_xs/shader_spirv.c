@@ -443,6 +443,9 @@ struct spv_ctx
     UINT32 ms_rt_v_cnt_var;  /* Function u32: runtime clamped vertex count */
     UINT32 ms_rt_p_cnt_var;  /* Function u32: runtime clamped primitive count */
     UINT32 ms_wg_counts;     /* Workgroup u32[2]: [0]=max_vert, [1]=max_prim */
+    bool   ms_wave_loop;     /* One host subgroup runs the group's waves in turn (ms_wg_alloc is then Function) */
+    UINT32 ms_wave_base_var; /* Function u32: first group thread of the running pass */
+    UINT32 ms_wave_header, ms_wave_merge, ms_wave_continue; /* labels of the loop over passes */
     UINT32 ms_loc_pos;       /* Function vec4 */
     UINT32 ms_loc_tri;       /* Function uvec3 */
     UINT32 ms_loc_vert_wr;   /* Function bool */
@@ -18019,6 +18022,15 @@ static void init_compute_dispatch_record(struct spv_ctx *c)
     c->sec_body = saved;
 }
 
+/* The console launches whole waves: a wave64 program runs with all 64 lanes on even when the stage record's (HLSL)
+ * thread count is 32, and its upper half has vertices and primitives of its own to export. So a mesh group has its
+ * thread count rounded up to the program's wave size. */
+static UINT32 mesh_launched_lanes(const struct spv_ctx *c)
+{
+    UINT32 wave_sz = c->ms_wave64 ? 64u : 32u;
+    return ((c->prog->ms_group_lanes ? c->prog->ms_group_lanes : 32u) + wave_sz - 1u) & ~(wave_sz - 1u);
+}
+
 static void seed_stage_and_abi(struct spv_ctx *c)
 {
     const struct xs_fssm_program *p = c->prog;
@@ -18458,12 +18470,8 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     }
     else if (p->stage == XS_STAGE_MS)
     {
-        /* The console launches whole waves: a wave64 program runs with all 64 lanes on even when the stage
-         * record's (HLSL) thread count is 32, and its upper half has vertices and primitives of its own to
-         * export. So the host group is the thread count rounded up to the program's wave size. */
-        UINT32 wave_sz = c->ms_wave64 ? 64u : 32u;
         UINT32 hlsl_threads = p->ms_hlsl_threads ? p->ms_hlsl_threads : (p->ms_group_lanes ? p->ms_group_lanes : 32u);
-        UINT32 lanes = ((p->ms_group_lanes ? p->ms_group_lanes : 32u) + wave_sz - 1u) & ~(wave_sz - 1u);
+        UINT32 lanes = mesh_launched_lanes(c);
         UINT32 max_v = p->ms_max_verts ? p->ms_max_verts : 64u;
         UINT32 max_p = p->ms_max_prims ? p->ms_max_prims : 64u;
         UINT32 stride, lid, tid, wgid, wgx, wave_shift, wave_id, c_max_v, c_max_p;
@@ -18499,6 +18507,11 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         add_decor1(c, c->var_local_id, SpvDecorationBuiltIn, SpvBuiltInLocalInvocationId);
         lid = emit_load(c, c->t_v3u32, c->var_local_id);
         tid = emit_extract(c, c->t_u32, lid, 0);
+        if (c->ms_wave_loop)
+        {
+            c->ms_wave_base_var = alloc_fn_var(c, c->t_ptr_fn_u32, 0);
+            tid = emit_binop(c, SpvOpIAdd, c->t_u32, tid, emit_load(c, c->t_u32, c->ms_wave_base_var));
+        }
         c->ms_tid_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
         emit_store(c, c->ms_tid_var, tid);
         emit_store(c, get_v_var(c, 0), tid);
@@ -18674,7 +18687,13 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         spv_put(&c->sec_body, const_f32_bits(c, 0)); spv_put(&c->sec_body, const_f32_bits(c, 0x3f800000u));
 
         c->ms_dynamic_outputs = !c->ms_direct_alloc && xs_spv_feature_opt_in("XS_MS_DYNAMIC_OUT") && !c->w64_folded;
-        if (c->ms_direct_alloc)
+        if (c->ms_wave_loop)
+        {
+            c->ms_wg_alloc = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            c->ms_rt_v_cnt_var = alloc_fn_var(c, c->t_ptr_fn_u32, 0);
+            c->ms_rt_p_cnt_var = alloc_fn_var(c, c->t_ptr_fn_u32, 0);
+        }
+        else if (c->ms_direct_alloc)
         {
             UINT32 is_t0, lbl_init = alloc_id(c), lbl_after = alloc_id(c);
 
@@ -19639,14 +19658,35 @@ static void emit_ms_direct_alloc_sync(struct spv_ctx *c)
 {
     UINT32 exec_scope = (c->ms_group_lanes > 0u && c->ms_group_lanes <= 32u) ? SpvScopeSubgroup : SpvScopeWorkgroup;
     UINT32 alloc, v_raw, p_raw, v_cnt, p_cnt, valid, tid, def_tri, def_pos, off;
-    UINT32 lbl_empty = alloc_id(c), lbl_live = alloc_id(c);
+    UINT32 lbl_empty = alloc_id(c), lbl_live = alloc_id(c), lbl_sized = 0;
 
-    spv_op(&c->sec_body, SpvOpControlBarrier, 4);
-    spv_put(&c->sec_body, const_u32(c, exec_scope));
-    spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
-    spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsAcquireReleaseMask));
+    if (c->ms_wave_loop)
+    {
+        /* The first pass holds thread 0, the only one to request outputs. It sizes them for the whole group and
+         * the later passes read the counts it leaves behind. */
+        UINT32 lbl_first = alloc_id(c), first, leader, lane;
 
-    alloc = emit_load(c, c->t_u32, c->ms_wg_alloc);
+        lbl_sized = alloc_id(c);
+        first = emit_binop(c, SpvOpIEqual, c->t_bool, emit_load(c, c->t_u32, c->ms_wave_base_var), const_u32(c, 0));
+        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+        spv_put(&c->sec_body, lbl_sized); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+        spv_put(&c->sec_body, first); spv_put(&c->sec_body, lbl_first); spv_put(&c->sec_body, lbl_sized);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_first);
+        leader = emit_binop(c, SpvOpIEqual, c->t_bool, emit_load(c, c->t_u32, c->ms_tid_var), const_u32(c, 0));
+        lane = emit_glsl1(c, GLSLstd450FindILsb, c->t_u32, emit_ballot_u32(c, leader));
+        alloc = emit_triop(c, SpvOpGroupNonUniformShuffle, c->t_u32, const_u32(c, SpvScopeSubgroup),
+                emit_load(c, c->t_u32, c->ms_wg_alloc), lane);
+    }
+    else
+    {
+        spv_op(&c->sec_body, SpvOpControlBarrier, 4);
+        spv_put(&c->sec_body, const_u32(c, exec_scope));
+        spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+        spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsAcquireReleaseMask));
+
+        alloc = emit_load(c, c->t_u32, c->ms_wg_alloc);
+    }
     v_raw = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, alloc, const_u32(c, 0xfffu));
     p_raw = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
             emit_binop(c, SpvOpShiftRightLogical, c->t_u32, alloc, const_u32(c, 12)), const_u32(c, 0xfffu));
@@ -19673,6 +19713,13 @@ static void emit_ms_direct_alloc_sync(struct spv_ctx *c)
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_empty);
     spv_op(&c->sec_body, SpvOpReturn, 1);
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_live);
+    if (lbl_sized)
+    {
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_sized);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_sized);
+        v_cnt = emit_load(c, c->t_u32, c->ms_rt_v_cnt_var);
+        p_cnt = emit_load(c, c->t_u32, c->ms_rt_p_cnt_var);
+    }
 
     /* Initialise only allocated slots [0, p_cnt) and [0, v_cnt) */
     tid = emit_load(c, c->t_u32, c->ms_tid_var);
@@ -19732,6 +19779,51 @@ static void emit_ms_direct_alloc_sync(struct spv_ctx *c)
         emit_store(c, ptr, def_pos);
         spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_e);
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_e);
+    }
+}
+
+/* End one pass over 32 threads of a mesh group and start the next while it still has a slot to export. */
+static void emit_ms_wave_loop_end(struct spv_ctx *c)
+{
+    UINT32 next, more;
+
+    c->ms_wave_header = alloc_id(c);
+    c->ms_wave_merge = alloc_id(c);
+    c->ms_wave_continue = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, c->ms_wave_continue);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, c->ms_wave_continue);
+    next = emit_binop(c, SpvOpIAdd, c->t_u32, emit_load(c, c->t_u32, c->ms_wave_base_var), const_u32(c, 32));
+    emit_store(c, c->ms_wave_base_var, next);
+    more = emit_binop(c, SpvOpULessThan, c->t_bool, next, emit_load(c, c->t_u32, c->ms_rt_v_cnt_var));
+    more = emit_binop(c, SpvOpLogicalOr, c->t_bool, more,
+            emit_binop(c, SpvOpULessThan, c->t_bool, next, emit_load(c, c->t_u32, c->ms_rt_p_cnt_var)));
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, more); spv_put(&c->sec_body, c->ms_wave_header); spv_put(&c->sec_body, c->ms_wave_merge);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, c->ms_wave_merge);
+}
+
+/* The code that runs before the first pass and at the top of each. Every pass starts from the state a wave is
+ * launched with, so the variables declared with an initial value get it again. */
+static void build_ms_wave_loop_start(struct spv_ctx *c, struct spv_buf *head)
+{
+    UINT32 body = alloc_id(c), zero = const_u32(c, 0), i;
+    const UINT32 kept[] = {c->ms_wave_base_var, c->ms_rt_v_cnt_var, c->ms_rt_p_cnt_var};
+
+    for (i = 0; i < ARRAY_SIZE(kept); ++i)
+    {
+        spv_op(head, SpvOpStore, 3); spv_put(head, kept[i]); spv_put(head, zero);
+    }
+    spv_op(head, SpvOpBranch, 2); spv_put(head, c->ms_wave_header);
+    spv_op(head, SpvOpLabel, 2); spv_put(head, c->ms_wave_header);
+    spv_op(head, SpvOpLoopMerge, 4);
+    spv_put(head, c->ms_wave_merge); spv_put(head, c->ms_wave_continue); spv_put(head, SpvLoopControlDontUnrollMask);
+    spv_op(head, SpvOpBranch, 2); spv_put(head, body);
+    spv_op(head, SpvOpLabel, 2); spv_put(head, body);
+    for (i = 0; i < c->sec_locals.count; i += c->sec_locals.data[i] >> 16)
+    {
+        const UINT32 *var = c->sec_locals.data + i;
+        if (var[0] != ((5u << 16) | SpvOpVariable)) continue;
+        spv_op(head, SpvOpStore, 3); spv_put(head, var[2]); spv_put(head, var[4]);
     }
 }
 
@@ -22086,7 +22178,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     UINT32 entry_lbl, spv_ver;
     UINT32 total_words, *words;
     UINT32 pos = 0;
-    struct spv_buf fn_hdr = {0};
+    struct spv_buf fn_hdr = {0}, wave_head = {0};
     bool khr_ballot;
 
     if (!prog || !prog->code || !prog->code_dwords || !out)
@@ -23000,7 +23092,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     if (prog->stage == XS_STAGE_MS && !c->w64_folded && c->is_multi_block && num_bbs >= 2u
             && xs_spv_feature_on("XS_MS_DIRECT_ALLOC") && !xs_spv_feature_opt_in("XS_MS_DYNAMIC_OUT"))
     {
-        UINT32 alloc_cnt = 0, alloc_bb = 0, alloc_inst = 0, last_dummy_bb = 0, merge_bb = ~0u;
+        UINT32 alloc_cnt = 0, alloc_bb = 0, alloc_inst = 0, last_dummy_bb = 0, last_dummy_inst = 0, merge_bb = ~0u;
         UINT32 b_cur = 0, j;
         bool ok = true;
 
@@ -23013,12 +23105,13 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             {
                 alloc_cnt++;
                 alloc_bb = b_cur;
-                alloc_inst = j;
+                alloc_inst = last_dummy_inst = j;
                 last_dummy_bb = b_cur;
             }
             else if (in->enc == GFX10_ENC_EXP && !in->exp_en && in->exp_target == 12u && alloc_cnt == 1u)
             {
                 last_dummy_bb = b_cur;
+                last_dummy_inst = j;
             }
         }
         if (alloc_cnt != 1u) ok = false;
@@ -23083,6 +23176,13 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             c->ms_direct_alloc = true;
             c->ms_alloc_bb = alloc_bb;
             c->ms_alloc_merge_bb = merge_bb;
+
+            /* A host group wider than the host's 32 lanes makes its compiler emulate one subgroup per 32 threads:
+             * it saves every value that crosses the allocation barrier to memory, or repeats the program for each.
+             * When only thread 0's request connects the waves, declare a group of one subgroup and run them in turn. */
+            c->ms_wave_loop = xs_spv_feature_on("XS_MS_WAVE_LOOP") && !c->diag_on && !probe
+                    && mesh_launched_lanes(c) > 32u && !prog->lds_bytes && !w64_pair_votes_enabled()
+                    && xs_mesh_waves_independent(insts, num_insts, bb_pcs[1], alloc_inst, last_dummy_inst, prog->wave32);
         }
     }
 
@@ -23266,6 +23366,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             emit_ps_kill_unless(c, emit_load(c, c->t_bool, c->ps_done_var));
         emit_ps_quad_mask(c);
         if (c->ms_dynamic_outputs) emit_ms_dynamic_epilogue(c);
+        if (c->ms_wave_loop) emit_ms_wave_loop_end(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);
 
         free(cfg.image_loads);
@@ -23419,7 +23520,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         /* SPIR-V 1.4 requires all statically referenced global variables in OpEntryPoint */
         add_iface(c, c->var_pc);
         add_iface(c, c->lds_var);
-        add_iface(c, c->ms_wg_alloc);
+        if (!c->ms_wave_loop) add_iface(c, c->ms_wg_alloc);
         add_iface(c, c->ms_wg_counts);
         add_iface(c, c->w64_vote_var);
         add_iface(c, c->wg_loop_flag_var);
@@ -23568,10 +23669,10 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             spv_op(&c->sec_entry, SpvOpExecutionMode, 6);
             spv_put(&c->sec_entry, c->main_fn_id);
             spv_put(&c->sec_entry, SpvExecutionModeLocalSize);
-            spv_put(&c->sec_entry, c->ms_group_lanes ? c->ms_group_lanes : 32u);
+            c->local_size = c->ms_group_lanes && !c->ms_wave_loop ? c->ms_group_lanes : 32u;
+            spv_put(&c->sec_entry, c->local_size);
             spv_put(&c->sec_entry, 1u);
             spv_put(&c->sec_entry, 1u);
-            c->local_size = c->ms_group_lanes ? c->ms_group_lanes : 32u;
             spv_op(&c->sec_entry, SpvOpExecutionMode, 4);
             spv_put(&c->sec_entry, c->main_fn_id);
             spv_put(&c->sec_entry, SpvExecutionModeOutputVertices);
@@ -23599,9 +23700,10 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     /* Final assembly */
     if (!deduplicate_nonuniform(&c->sec_decor, c->next_id)) goto done;
     spv_ver = (prog->stage == XS_STAGE_MS || batch) ? 0x00010400u : 0x00010300u;
+    if (c->ms_wave_loop) build_ms_wave_loop_start(c, &wave_head);
     total_words = 5u + c->sec_caps.count + c->sec_entry.count + c->sec_decor.count
             + c->sec_types.count + c->sec_funcs.count + fn_hdr.count + c->sec_locals.count
-            + c->sec_draw_record.count + c->sec_table_bases.count + c->sec_body.count + 1u;
+            + c->sec_draw_record.count + c->sec_table_bases.count + wave_head.count + c->sec_body.count + 1u;
 
     words = HeapAlloc(GetProcessHeap(), 0, total_words * sizeof(UINT32));
     if (words)
@@ -23632,6 +23734,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             memcpy(words + pos, c->sec_table_bases.data, c->sec_table_bases.count * 4);
             pos += c->sec_table_bases.count;
         }
+        if (wave_head.count)     { memcpy(words + pos, wave_head.data,     wave_head.count * 4);     pos += wave_head.count; }
         if (c->sec_body.count)   { memcpy(words + pos, c->sec_body.data,   c->sec_body.count * 4);   pos += c->sec_body.count; }
         words[pos++] = (1u << 16) | SpvOpFunctionEnd;
         outline_hot_helper_functions(words, pos, xs_spv_feature_on("XS_SPV_HELPER_OUTLINE"));
@@ -23665,6 +23768,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
 
 done:
     spv_buf_free(&fn_hdr);
+    spv_buf_free(&wave_head);
     spv_buf_free(&c->sec_caps);
     spv_buf_free(&c->sec_entry);
     spv_buf_free(&c->sec_decor);

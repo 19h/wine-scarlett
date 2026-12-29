@@ -402,6 +402,11 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         bool allow_uniform_desc, struct xs_analysis *out);
 void xs_analysis_free(struct xs_analysis *a);
 
+/* True when the waves of a mesh group share nothing but the allocation request at insts[alloc], and only the
+ * group's thread 0 makes that request (or withdraws it, up to insts[last_dummy]). */
+bool xs_mesh_waves_independent(const struct xs_gfx10_inst *insts, UINT32 num_insts, UINT32 second_block_pc,
+        UINT32 alloc, UINT32 last_dummy, bool wave32);
+
 #define XS_SPV_OPT_FLAG_HAS_CLASS_CHECK (1u << 0)
 #define XS_SPV_OPT_FLAG_PRESERVE_FP (1u << 1)
 

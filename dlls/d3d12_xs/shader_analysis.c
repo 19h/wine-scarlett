@@ -2137,3 +2137,252 @@ void xs_analysis_free(struct xs_analysis *a)
     HeapFree(GetProcessHeap(), 0, a->bb_live_out);
     memset(a, 0, sizeof(*a));
 }
+
+/* Memory another wave could see, or a message or transfer this file does not model. */
+static bool inst_reaches_other_waves(const struct xs_gfx10_inst *in)
+{
+    switch (in->enc)
+    {
+    case GFX10_ENC_DS:
+        return true;
+    case GFX10_ENC_MUBUF:
+        return !(in->op <= 0x03u || (in->op >= 0x08u && in->op <= 0x0fu) || (in->op >= 0x20u && in->op <= 0x25u)
+                || (in->op >= 0x80u && in->op <= 0x83u));
+    case GFX10_ENC_MTBUF:
+        return !(in->op <= 0x03u || (in->op >= 0x08u && in->op <= 0x0bu));
+    case GFX10_ENC_MIMG:
+        return !(in->op <= 0x05u || in->op == 0x0eu || (in->op >= 0x20u && in->op <= 0x6fu)
+                || in->op == 0x80u || (in->op >= 0xa2u && in->op <= 0xbbu));
+    case GFX10_ENC_FLAT:
+        return !((in->op >= 0x08u && in->op <= 0x0fu) || (in->op >= 0x20u && in->op <= 0x25u));
+    case GFX10_ENC_SMEM:
+        return !(in->op <= 0x04u || (in->op >= 0x08u && in->op <= 0x0cu));
+    case GFX10_ENC_SOPP:
+        return (in->op == 0x10u || in->op == 0x11u) && (in->simm16 & 0xfu) != 9u;
+    case GFX10_ENC_SOP1:
+        return in->op == 0x20u || in->op == 0x21u; /* s_setpc_b64, s_swappc_b64 */
+    case GFX10_ENC_SOPK:
+        return in->op == 0x16u || in->op == 0x1bu || in->op == 0x1cu; /* s_call_b64, s_subvector_loop_* */
+    default:
+        return false;
+    }
+}
+
+/* Over-approximates the VGPRs an instruction writes. */
+static bool inst_may_write_vgpr(const struct xs_gfx10_inst *in, UINT32 reg)
+{
+    UINT64 known[4];
+    UINT32 base;
+
+    switch (in->enc)
+    {
+    case GFX10_ENC_VOP1:
+        if (in->op == 0x00u || in->op == 0x02u) return false; /* v_nop, v_readfirstlane_b32 */
+        if ((in->op >= 0x42u && in->op <= 0x48u) || in->op == 0x65u || in->op == 0x68u)
+            return true; /* v_movrel*, v_swap_b32, v_swaprel_b32 */
+        break;
+    case GFX10_ENC_VOP2:
+    case GFX10_ENC_VOP3P:
+        break;
+    case GFX10_ENC_VOP3:
+        if (in->op < 0x100u || in->op == 0x182u || in->op == 0x360u) return false; /* compares, v_read*lane_b32 */
+        if ((in->op >= 0x1c2u && in->op <= 0x1c8u) || in->op == 0x1e5u || in->op == 0x1e8u) return true;
+        break;
+    case GFX10_ENC_MUBUF:
+    case GFX10_ENC_MTBUF:
+    case GFX10_ENC_MIMG:
+        /* The texture-fail dword follows the data registers. */
+        if (inst_vgpr_dest_mask(in, known))
+            return ((known[reg >> 6] >> (reg & 63u)) & 1u)
+                    || (reg && ((known[(reg - 1u) >> 6] >> ((reg - 1u) & 63u)) & 1u));
+        return true;
+    case GFX10_ENC_FLAT:
+    case GFX10_ENC_VINTRP:
+    case GFX10_ENC_DS:
+        return !inst_vgpr_dest_mask(in, known) || ((known[reg >> 6] >> (reg & 63u)) & 1u);
+    case GFX10_ENC_SOP1:
+    case GFX10_ENC_SOP2:
+    case GFX10_ENC_SOPC:
+    case GFX10_ENC_SOPK:
+    case GFX10_ENC_SOPP:
+    case GFX10_ENC_SMEM:
+    case GFX10_ENC_VOPC:
+    case GFX10_ENC_EXP:
+    case GFX10_ENC_XBOX_NOP:
+        return false;
+    default:
+        return true;
+    }
+    if (in->dst < GFX10_OP_VGPR0) return true;
+    /* v_mqsad_u32_u8 has the widest VALU result. */
+    base = in->dst - GFX10_OP_VGPR0;
+    return reg >= base && reg < base + 4u;
+}
+
+/* Over-approximates the SGPRs an instruction writes. */
+static bool inst_may_write_sgpr(const struct xs_gfx10_inst *in, UINT32 reg)
+{
+    UINT32 base = in->dst, count = 2;
+
+    switch (in->enc)
+    {
+    case GFX10_ENC_SOP1:
+        if (in->op == 0x30u || in->op == 0x31u || in->op == 0x49u) return true; /* s_movreld_*, s_movrelsd_2_b32 */
+        /* s_mov_b32 to s_brev_b32 alternate with their 64-bit forms; the counts and scans up to s_bitset0_b32
+         * return one register for either source size. */
+        if ((in->op >= 0x03u && in->op <= 0x0bu && (in->op & 1u)) || (in->op >= 0x0du && in->op <= 0x1bu)
+                || in->op == 0x1du)
+            count = 1;
+        break;
+    case GFX10_ENC_SOP2:
+        /* Arithmetic, min/max and s_cselect_b32, then the even half of the logic and shift pairs, then
+         * s_mul_i32, the 32-bit field extracts, s_absdiff_i32 and the packed and high-half forms. */
+        if (in->op <= 0x0au || (in->op >= 0x0eu && in->op <= 0x24u && !(in->op & 1u))
+                || (in->op >= 0x26u && in->op <= 0x28u) || in->op == 0x2cu || (in->op >= 0x2eu && in->op <= 0x36u))
+            count = 1;
+        break;
+    case GFX10_ENC_SOPK:
+        break;
+    case GFX10_ENC_SMEM:
+        if (in->op <= 0x04u) count = 1u << in->op;
+        else if (in->op >= 0x08u && in->op <= 0x0cu) count = 1u << (in->op - 0x08u);
+        else count = 16;
+        break;
+    case GFX10_ENC_VOP1:
+        if (in->op != 0x02u) return false;
+        if (base >= GFX10_OP_VGPR0) base -= GFX10_OP_VGPR0;
+        count = 1;
+        break;
+    case GFX10_ENC_VOP3:
+        switch (in->op)
+        {
+        case 0x128u: case 0x129u: case 0x12au: case 0x16du: case 0x16eu: case 0x176u: case 0x177u:
+        case 0x30fu: case 0x310u: case 0x319u: /* the forms with a carry or scale output */
+            return reg >= in->sdst && reg < in->sdst + 2u;
+        }
+        if (in->op >= 0x100u && in->op != 0x182u && in->op != 0x360u) return false;
+        if (base >= GFX10_OP_VGPR0) base -= GFX10_OP_VGPR0;
+        break;
+    case GFX10_ENC_VOPC:
+        break;
+    case GFX10_ENC_SOPC:
+    case GFX10_ENC_SOPP:
+    case GFX10_ENC_VOP2:
+    case GFX10_ENC_VOP3P:
+    case GFX10_ENC_VINTRP:
+    case GFX10_ENC_MUBUF:
+    case GFX10_ENC_MTBUF:
+    case GFX10_ENC_MIMG:
+    case GFX10_ENC_FLAT:
+    case GFX10_ENC_DS:
+    case GFX10_ENC_EXP:
+    case GFX10_ENC_XBOX_NOP:
+        return false;
+    default:
+        return true;
+    }
+    return reg >= base && reg < base + count;
+}
+
+/* Inline integer constants 0..64 are operands 128..192, and 193 is -1. */
+#define ANA_INLINE_UINT(x) (128u + (x))
+#define ANA_INLINE_NEG1    193u
+
+bool xs_mesh_waves_independent(const struct xs_gfx10_inst *insts, UINT32 num_insts, UINT32 second_block_pc,
+        UINT32 alloc, UINT32 last_dummy, bool wave32)
+{
+    enum { WAVE_INFO = 1, WAVE_INDEX, LANE_LOW, LANE, THREAD };
+    UINT8 skind[ANA_MAX_SGPRS] = {0}, vkind[ANA_MAX_VGPRS] = {0};
+    UINT32 i, r, entry_end, compare, thread_reg;
+    bool all_lanes = true;
+
+    if (alloc >= num_insts || last_dummy >= num_insts || last_dummy < alloc) return false;
+
+    for (i = 0; i < num_insts; ++i)
+        if (inst_reaches_other_waves(&insts[i])) return false;
+
+    /* The program numbers its threads from the wave index in s3[27:24] and the lane it counts with v_mbcnt.
+     * Follow that through the entry block, which runs once. */
+    skind[3] = WAVE_INFO;
+    for (i = 0; i < num_insts && insts[i].pc_dword < second_block_pc; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        UINT32 sdst = ~0u, vdst = ~0u;
+        UINT8 kind = 0;
+
+        if (in->enc == GFX10_ENC_SOP1 && in->op == (wave32 ? 0x03u : 0x04u) && in->dst == GFX10_OP_EXEC_LO)
+            all_lanes = in->src0 == ANA_INLINE_NEG1;
+        else if (inst_modifies_exec(in))
+            all_lanes = false;
+
+        if (in->enc == GFX10_ENC_SOP2 && in->op == 0x27u /* s_bfe_u32 */ && in->dst < ANA_MAX_SGPRS
+                && in->src0 < ANA_MAX_SGPRS && skind[in->src0] == WAVE_INFO
+                && in->src1 == GFX10_OP_LITERAL && in->literal == ((4u << 16) | 24u))
+        {
+            sdst = in->dst;
+            kind = WAVE_INDEX;
+        }
+        else if (in->enc == GFX10_ENC_VOP3 && all_lanes && in->dst >= GFX10_OP_VGPR0
+                && in->dst < GFX10_OP_VGPR0 + ANA_MAX_VGPRS && !in->clamp && !in->dpp_mode)
+        {
+            if (in->op == 0x365u /* v_mbcnt_lo_u32_b32 */ && in->src0 == ANA_INLINE_NEG1
+                    && in->src1 == ANA_INLINE_UINT(0))
+                kind = wave32 ? LANE : LANE_LOW;
+            else if (in->op == 0x366u /* v_mbcnt_hi_u32_b32 */ && !wave32 && in->src0 == ANA_INLINE_NEG1
+                    && in->src1 >= GFX10_OP_VGPR0 && in->src1 < GFX10_OP_VGPR0 + ANA_MAX_VGPRS
+                    && vkind[in->src1 - GFX10_OP_VGPR0] == LANE_LOW)
+                kind = LANE;
+            else if (in->op == 0x346u /* v_lshl_add_u32 */ && in->src0 < ANA_MAX_SGPRS
+                    && skind[in->src0] == WAVE_INDEX && in->src1 == ANA_INLINE_UINT(wave32 ? 5u : 6u)
+                    && in->src2 >= GFX10_OP_VGPR0 && in->src2 < GFX10_OP_VGPR0 + ANA_MAX_VGPRS
+                    && vkind[in->src2 - GFX10_OP_VGPR0] == LANE)
+                kind = THREAD;
+            if (kind) vdst = in->dst - GFX10_OP_VGPR0;
+        }
+
+        for (r = 0; r < ANA_MAX_SGPRS; ++r)
+            if (skind[r] && inst_may_write_sgpr(in, r)) skind[r] = 0;
+        for (r = 0; r < ANA_MAX_VGPRS; ++r)
+            if (vkind[r] && inst_may_write_vgpr(in, r)) vkind[r] = 0;
+        if (sdst != ~0u) skind[sdst] = kind;
+        if (vdst != ~0u) vkind[vdst] = kind;
+    }
+    entry_end = i;
+    if (!entry_end || entry_end > alloc) return false;
+
+    /* EXEC at the request is what the closest compare before it left: thread 0 of the group. */
+    for (compare = alloc; compare-- > entry_end;)
+        if (inst_modifies_exec(&insts[compare])) break;
+    if (compare < entry_end || compare >= alloc) return false;
+    if (insts[compare].enc != GFX10_ENC_VOPC || insts[compare].op != 0xd2u /* v_cmpx_eq_u32 */
+            || insts[compare].sdwa_valid || insts[compare].dpp_mode)
+        return false;
+    if (insts[compare].src0 == ANA_INLINE_UINT(0) && insts[compare].src1 >= GFX10_OP_VGPR0)
+        thread_reg = insts[compare].src1 - GFX10_OP_VGPR0;
+    else if (insts[compare].src1 == ANA_INLINE_UINT(0) && insts[compare].src0 >= GFX10_OP_VGPR0)
+        thread_reg = insts[compare].src0 - GFX10_OP_VGPR0;
+    else return false;
+    if (thread_reg >= ANA_MAX_VGPRS || vkind[thread_reg] != THREAD) return false;
+
+    for (i = entry_end; i < compare; ++i)
+        if (inst_may_write_vgpr(&insts[i], thread_reg)) return false;
+    for (i = alloc; i < last_dummy; ++i)
+        if (inst_modifies_exec(&insts[i])) return false;
+
+    /* No path enters behind the compare, repeats it, or repeats the entry block. */
+    for (i = 0; i < num_insts; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        INT64 target;
+
+        if (in->enc != GFX10_ENC_SOPP || !(in->op == 0x02u || (in->op >= 0x04u && in->op <= 0x09u))) continue;
+        target = in->has_abs_target ? (INT64)in->abs_target
+                : (INT64)in->pc_dword + in->size_dwords + in->simm16;
+        if (target < (INT64)second_block_pc) return false;
+        if (i >= compare && target <= (INT64)insts[compare].pc_dword) return false;
+        if ((i < compare || i > last_dummy) && target > (INT64)insts[compare].pc_dword
+                && target <= (INT64)insts[last_dummy].pc_dword)
+            return false;
+    }
+    return true;
+}

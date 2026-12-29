@@ -85,8 +85,8 @@ static bool check_module(const struct xs_spirv_result *result, bool grouped, boo
         }
     }
     if (mesh) return loops == 1 && barriers && allocations == 1;
-    /* The suffix uses only less-than comparisons. Only its entry guard
-     * should need a PC equality test, even when the loop is capped. */
+    /* Both the suffix and the scheduled pre-test loop use only less-than
+     * comparisons. Allow a PC test on entry, even with the loop cap. */
     return loops == 1 && !!barriers == sync && writes == 4 && (!single_suffix || equalities <= 1);
 }
 
@@ -159,7 +159,8 @@ int __cdecl main(int argc, char **argv)
     struct xs_fssm_program prog = {.stage = XS_STAGE_CS, .wave32 = true, .num_vgprs = 32, .num_sgprs = 40,
             .root_layout = &root, .root_layout_count = 1, .used_res = &uav, .used_res_count = 1,
             .cs_rsrc2 = 4, .cs_threads = {64, 1, 1}, .code = words};
-    static const char *names[] = {"skip", "alternate", "barrier", "suffix", "break"};
+    static const char *names[] = {"skip", "alternate", "barrier", "suffix", "break", "pretest", "pretest-sync"};
+    bool natural = xs_spv_feature_opt_in("XS_SPV_CS_NATURAL_LOOPS") && xs_spv_feature_on("XS_SPV_OPT");
     UINT32 t;
 
     if (argc > 2) return 2;
@@ -175,7 +176,18 @@ int __cdecl main(int argc, char **argv)
             *p++ = 0xbf068007; /* s_cmp_eq_u32 s7, 0 */
             *p++ = 0xbf850002; /* second edge straight to the loop header */
         }
-        if (t >= 3)
+        if (t == 5 || t == 6)
+        {
+            /* The test dominates the body but follows it in instruction order.
+             * The backwards branch enters the body on the first iteration. */
+            *p++ = 0xbf820002; /* branch to the comparison */
+            *p++ = 0x80078107; /* ++s7 */
+            *p++ = 0x4a202083; /* v16 += 3 */
+            *p++ = 0xbf0a8407; /* s7 < 4 */
+            *p++ = 0xbf85fffc; /* true -> body */
+            *p++ = 0xbefe031c; /* restore EXEC */
+        }
+        else if (t >= 3)
         {
             *p++ = 0x80078107; /* ++s7 */
             *p++ = 0x4a202083; /* v16 += 3 */
@@ -194,11 +206,11 @@ int __cdecl main(int argc, char **argv)
             memcpy(p, arm, sizeof(arm));
             p += ARRAY_SIZE(arm);
         }
-        if (t == 2) *p++ = 0xbf8a0000; /* s_barrier at the join */
+        if (t == 2 || t == 6) *p++ = 0xbf8a0000; /* s_barrier at the join */
         memcpy(p, tail, sizeof(tail));
         prog.code_dwords = p - words + ARRAY_SIZE(tail);
         if (!xs_spirv_compile_fssm(&prog, &rs, 0, &result) || result.unhandled_total
-                || !check_module(&result, !t, t == 2, t == 3, false))
+                || !check_module(&result, !t, t == 2 || t == 6, t == 3 || (t == 5 && natural), false))
         {
             fprintf(stderr, "Unexpected compute loop structure in %s\n", names[t]);
             return 1;

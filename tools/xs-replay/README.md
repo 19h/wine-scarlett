@@ -533,16 +533,32 @@ also checks that a single-entry suffix needs at most one PC comparison.
 The mesh cases check that a wave can skip a single-entry loop before output
 allocation. An alternate entry, a preceding barrier or an earlier allocation
 must prevent grouping. The allocation and its barrier must stay outside the
-conditional. Pass an existing directory to save the five compute modules
+conditional. Pass an existing directory to save the seven compute modules
 for Vulkan 1.3 validation. To check execution, dispatch one group with a
 storage texel buffer at set 0, binding 0. Read four 32-bit words at
-each lane's 32-byte stride. Lanes 0–31
-write (5, 7, 9, 9). Lanes 32–63 write (17, 18, 9, 22) except in
-`alternate.spv`, where the second entry skips the assignment of 18 and
-the second word remains 7. The two suffix cases use a different loop.
-Lanes 32–63 write (17, 18, 12, 10) in `suffix.spv` and (11, 7, 9, 10)
+each lane's 32-byte stride. Lanes 0–31 write (5, 7, 9, 9).
+In `skip.spv` and `barrier.spv` lanes 32–63
+write (17, 18, 9, 22). In `alternate.spv` the second entry skips the
+assignment of 18 and the second word remains 7.
+
+The two suffix cases use a different loop. Lanes 32–63 write
+(17, 18, 12, 10) in `suffix.spv` and (11, 7, 9, 10)
 in `break.spv`, where the loop exits into the middle of the suffix.
 Lanes 0–31 still write (5, 7, 9, 9) in both cases.
+
+Run the same test with `XS_SPV_CS_NATURAL_LOOPS=1` to exercise a loop
+whose initial test follows the body in the instruction stream. The
+translator orders reducible compute blocks around their natural loop
+headers and retains the original guest PCs. It falls back to the original
+translation if a proven iteration count exceeds the normal compute loop
+limit. Programs with workgroup barriers, hardware traversal, unsupported
+graphs or diagnostic overrides also keep their existing translation.
+The option uses separate compute cache keys and is off by default.
+
+For both `pretest.spv` and `pretest-sync.spv`, lanes 0–31 write
+(5, 7, 9, 9) and lanes 32–63 write (17, 7, 9, 9). Only the former
+module should change when the option is enabled. Compare the output
+words and the untouched four words at the end of each lane's stride.
 
 Build `shift-wrap.c` against the same XS compiler objects. With the default
 optimizer it checks logical shifts after both wrapping and bounded 32-bit
@@ -1206,13 +1222,14 @@ mask and flags. Repeat `--only SHA256_PREFIX` to warm a selected group before
 processing the full capture. Run it on the target GPU and driver with the same Wine
 configuration as the game.
 
-The same `XS_CORPUS_DIR` capture also writes `used-pso.jsonl` for every compute
-or mesh pipeline the compile worker starts, including one the draw stops waiting
-for. Each record points at the shader blobs, the root-signature blob, and, for
-mesh, a `state/<sha256>.bin` graphics description. A mesh pipeline with an input
-layout is dumped and marked `replay:false`; the helper does not guess those
-elements. Build `warm-observed.c` the same way as `warm-compute.c` and replay
-the dump into a pipeline cache:
+The same `XS_CORPUS_DIR` capture writes `used-pso.jsonl` at the first request
+to compile a compute or mesh pipeline. This can happen on a preload worker.
+`frame` is the current present counter and `world` is the current loading level.
+Neither indicates that a draw completed. Each record points at the shader
+blobs, the root signature and, for mesh, a `state/<sha256>.bin` graphics
+description. The helper skips mesh pipelines with input layouts marked
+`replay:false`. Build `warm-observed.c` with the same Wine headers and
+configuration as the game.
 
 ```sh
 x86_64-w64-mingw32-gcc -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
@@ -1222,13 +1239,64 @@ x86_64-w64-mingw32-gcc -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
 
 python3 tools/xs-replay/prewarm-observed.py \
     --wine "$wine_build/wine" --warmer "$scene/warm-observed.exe" \
-    --cache "$scene/wine-pipelines.cache" "$scene/used-pso-corpus"
+    --driver-cache --world-only "$scene/used-pso-corpus"
 ```
 
-`--tag ef64f7ce` limits the replay to a container whose bytes 4–7 match that
-tag, which is the `h0=` value in `PSO_SLOW`. Repeat the option to name several.
-Launch the game with `XS_VK_PIPELINE_CACHE=1` and `XS_VK_PIPELINE_CACHE_PATH`
-pointing at the cache this wrote, and leave `XS_CORPUS_DIR` unset while measuring.
+`--world-only` selects requests made at level 2, after the game entered the
+world. This includes background work still queued when loading ended.
+Omit it for a full capture or an older manifest
+without loading levels. The helper builds pipelines without executing draws
+or dispatches. It cannot prepare combinations absent from the capture.
+
+`--driver-cache` inherits the driver's per-entry disk cache settings. Use the
+same GPU, driver, translator settings, `XS_SHADER_CACHE_DIR` and driver cache
+directory as the game. A successful build establishes pipeline readiness in
+the helper. Check subsequent live compile times to verify disk cache reuse.
+
+An opt-in in-process trial can prepare late mesh pipelines while loading.
+Capture a representative route with the current XS build, then run
+
+```sh
+python3 tools/xs-replay/prewarm-observed.py --world-only \
+    --mesh-plan "$scene/late-mesh.bin" "$scene/used-pso-corpus"
+export XS_MESH_PRELOAD_PATH="Z:$scene/late-mesh.bin"
+```
+
+To cover several routes, pass their capture directories together as the
+last arguments to `--mesh-plan`. The tool applies the same filters to each
+directory in order. It retains the first copy of each unique combination
+of root signature bytes, shader bytes and fixed graphics state.
+
+If background compilation continued into gameplay, add
+`--exclude-loading "$scene/warm-corpus"` alongside `--world-only` and
+`--mesh-plan`. Use a matching run in which the precompile queue drained
+during loading. The packer removes combinations observed at level 0 or 1
+in that run before applying the plan limits. Repeat the option for more
+warm runs. Each exclusion assumes that the game will request the same
+pipeline during loading again. The capture records requests and cannot
+confirm that compilation finished successfully.
+
+Use an absolute path and an unused output name. The plan holds **local
+guest shader and root signature bytes**. Keep it private, outside source
+and deployment trees, and only use data from your own trusted capture.
+The tool requires the manifest's `preload` field. It packs up to 256
+eligible unmasked mesh records within 16 MiB. It leaves out amplification
+stages, input layouts and implicit coverage variants. No Wine process runs
+when packing. A digest detects accidental file corruption.
+
+On the next launch with precompile workers enabled, creating an identical
+root during loading schedules those jobs. A later guest request on that
+same root can reuse a finished pipeline if both shader containers and the
+complete fixed state match, excluding ABI padding. A late root, incomplete
+job, failed compile or mismatch follows the ordinary path. With
+`XS_VARIANT_TRACE=1` check `MESH_PLAN queued`, `ready` and `hit` separately.
+Remove `XS_MESH_PRELOAD_PATH` to disable the trial.
+
+For the optional application cache replace `--driver-cache` with
+`--cache "$scene/wine-pipelines.cache"`. Launch the game with
+`XS_VK_PIPELINE_CACHE=1` and `XS_VK_PIPELINE_CACHE_PATH` pointing at that file.
+`--tag ef64f7ce` selects shaders by container bytes 4–7, the `h0=` value in
+`PSO_SLOW`. Repeat the option to select several tags.
 
 ### Rendering performance trials
 

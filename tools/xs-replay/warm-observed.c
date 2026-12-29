@@ -276,11 +276,15 @@ int main(int argc, char **argv)
     HRESULT hr;
     int i;
 
-    if (argc < 4 || !getenv("XS_PRECOMPILE") || (strcmp(argv[1], "cs") && strcmp(argv[1], "mesh"))
-            || (!strcmp(argv[1], "mesh") && argc < 5))
+    if (argc < 4 || !getenv("XS_PRECOMPILE")
+            || (strcmp(argv[1], "cs") && strcmp(argv[1], "mesh") && strcmp(argv[1], "mesh-batch"))
+            || (!strcmp(argv[1], "mesh") && argc < 5)
+            || (!strcmp(argv[1], "mesh-batch") && (argc - 3) % 3))
     {
         fprintf(stderr, "Usage: XS_PRECOMPILE=1 %s cs ROOT COMPUTE...\n"
-                "       XS_PRECOMPILE=1 %s mesh ROOT STATE MESH [PIXEL]\n", argv[0], argv[0]);
+                "       XS_PRECOMPILE=1 %s mesh ROOT STATE MESH [PIXEL]\n"
+                "       XS_PRECOMPILE=1 %s mesh-batch ROOT (STATE MESH PIXEL_OR_DASH)...\n",
+                argv[0], argv[0], argv[0]);
         return 2;
     }
     if (!read_option("XS_WARM_COMPUTE_TIMEOUT_MS", UINT64_MAX, &timeout)
@@ -321,6 +325,13 @@ int main(int argc, char **argv)
     {
         for (i = 3; i < argc; ++i)
             if (!warm_compute(device, signature, argv[i], (UINT)node_mask, (UINT)flags, timeout))
+                status = 1;
+    }
+    else if (!strcmp(argv[1], "mesh-batch"))
+    {
+        for (i = 3; i < argc; i += 3)
+            if (!warm_mesh(device, signature, argv[i], argv[i + 1],
+                    strcmp(argv[i + 2], "-") ? argv[i + 2] : NULL, timeout))
                 status = 1;
     }
     else if (!warm_mesh(device, signature, argv[3], argv[4], argc > 5 ? argv[5] : NULL, timeout))

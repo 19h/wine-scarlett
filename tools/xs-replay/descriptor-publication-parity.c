@@ -63,7 +63,13 @@ static int create_pipeline(struct test_device *d, const D3D12_ROOT_SIGNATURE_DES
 
 static UINT heap_slot(UINT i)
 {
-    return i == SLOTS - 1 ? 2048 : i;
+    /* Exercise boundaries between 32-slot groups and between locks.
+     * The last slot and slot zero share a lock. Keep the packed CBVs
+     * at [SLOTS, 2 * SLOTS) separate from the texture descriptors. */
+    if (i < 24) return i;
+    if (i < 56) return 256 + i - 32;
+    if (i < 88) return 1024 + i - 64;
+    return 8192 + i - 96;
 }
 
 struct writer

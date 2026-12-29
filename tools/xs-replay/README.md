@@ -289,6 +289,23 @@ submitting a batch containing the invalid list removes the device before any
 Vulkan submit, and both fence waiters wake. The buffer view errors in this
 test are expected.
 
+The companion `enhanced-barriers.c` records barriers on a direct list and
+checks the Vulkan stage and access masks before forwarding each call. It
+closes the list without submitting it. Run both indirect modes in separate
+processes and enable Vulkan validation. On a device with acceleration
+structures, set `XS_HW_RT=1` to cover the native build and copy stages.
+The `build-to-query` line then shows `2000000->800`. A device without this
+extension must retain the conservative `10000->800` path.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
+    -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
+    -I"$src/libs/vkd3d/include" -I"$src/libs/vkd3d/include/vulkan" \
+    -o enhanced-barriers.exe "$src/tools/xs-replay/enhanced-barriers.c" -lucrt -luuid
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=0 "$build/wine" enhanced-barriers.exe
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=1 "$build/wine" enhanced-barriers.exe --clamp
+```
+
 ```sh
 x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
     -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
@@ -535,6 +552,15 @@ texel buffer at set 0, binding 0, initialized to 512 guard dwords. For each
 local index `i` below the wave size, the four dwords at byte offset `32*i`
 must equal `(~i + 4u) >> 2`, `(i - 4u) >> 2`, `((i & 15u) + 4u) >> 2`
 and `((i | 4u) - 4u) >> 2`, evaluated with 32-bit unsigned arithmetic.
+
+Build `image-lanes.c` with the same compiler objects and run it without
+arguments. The 24 Wave32 and Wave64 cases exercise a table load, an
+eight-word copy into vector registers, scalar register reuse and a
+readfirstlane sequence before an image load. The tool checks the image
+translation report and the workgroup size for distinct low and high
+EXEC masks. It expects unknown image bindings for deliberately broken
+copies, including a clobber on the loop backedge. These negative cases
+are compile-only and can emit expected translation warnings.
 All remaining dwords retain the guard value.
 
 The opt-in `XS_TESS_MESH_1D=1` recognizes tessellation-domain mesh entry

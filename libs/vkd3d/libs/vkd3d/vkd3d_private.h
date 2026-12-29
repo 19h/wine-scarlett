@@ -341,6 +341,7 @@ struct vkd3d_gpu_va_allocator
     bool has_native_allocations;
     D3D12_GPU_VIRTUAL_ADDRESS native_min;
     D3D12_GPU_VIRTUAL_ADDRESS native_max;
+    uint64_t native_version;
 
     struct vkd3d_gpu_va_slab *slabs;
     struct vkd3d_gpu_va_slab *free_slab;
@@ -1167,8 +1168,7 @@ struct d3d12_descriptor_heap
     struct vkd3d_mutex vk_sets_mutex;
 
     unsigned int volatile dirty_list_head; /* group index when dirty_groups is allocated */
-    struct d3d12_descriptor_dirty_group *dirty_groups;
-    struct vkd3d_mutex dirty_group_mutex;
+    struct d3d12_descriptor_dirty_table *dirty_groups;
 
     struct vkd3d_mutex displaced_views_mutex;
     void **displaced_views;

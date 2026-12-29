@@ -4324,6 +4324,25 @@ static inline void d3d12_desc_flush_vk_slot(struct d3d12_descriptor_heap *heap, 
 
 #define VKD3D_DESCRIPTOR_GROUP_LINKED (UINT64_C(1) << VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE)
 
+/* Only publishers of the same group need to agree on who links it.
+ * The list head is already updated with CAS. Keep the locks with the
+ * optional table so small, virtual and non-view heaps don't pay for them. */
+struct d3d12_descriptor_dirty_table
+{
+    union
+    {
+        struct vkd3d_mutex mutex;
+        char cache_line[64];
+    } locks[64];
+    struct d3d12_descriptor_dirty_group entries[];
+};
+
+static inline struct vkd3d_mutex *d3d12_desc_group_mutex(struct d3d12_descriptor_dirty_table *table,
+        unsigned int group)
+{
+    return &table->locks[group / 4 % ARRAY_SIZE(table->locks)].mutex;
+}
+
 #define VKD3D_DESCRIPTOR_GROUP_BATCH_SLOTS 4u
 #define VKD3D_DESCRIPTOR_GROUP_BATCH_DISPLACED 64u
 
@@ -4366,15 +4385,16 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
     {
         for (; i != UINT_MAX; i = next)
         {
-            struct d3d12_descriptor_dirty_group *group = &descriptor_heap->dirty_groups[i];
+            struct d3d12_descriptor_dirty_group *group = &descriptor_heap->dirty_groups->entries[i];
             uint32_t mask;
 
             /* The writer marks a group linked after publishing its index.
              * Wait for that publication before making the group reusable. */
             if (!(__atomic_load_n(&group->state, __ATOMIC_ACQUIRE) & VKD3D_DESCRIPTOR_GROUP_LINKED))
             {
-                vkd3d_mutex_lock(&descriptor_heap->dirty_group_mutex);
-                vkd3d_mutex_unlock(&descriptor_heap->dirty_group_mutex);
+                struct vkd3d_mutex *mutex = d3d12_desc_group_mutex(descriptor_heap->dirty_groups, i);
+                vkd3d_mutex_lock(mutex);
+                vkd3d_mutex_unlock(mutex);
             }
             next = group->next;
             mask = __atomic_exchange_n(&group->state, 0, __ATOMIC_ACQ_REL);
@@ -4408,7 +4428,8 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
 static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsigned int i, uint32_t mask,
         struct d3d12_device *device)
 {
-    struct d3d12_descriptor_dirty_group *group = &heap->dirty_groups[i];
+    struct d3d12_descriptor_dirty_group *group = &heap->dirty_groups->entries[i];
+    struct vkd3d_mutex *mutex = d3d12_desc_group_mutex(heap->dirty_groups, i);
     bool linked = false;
     uint64_t state;
     unsigned int head;
@@ -4418,7 +4439,7 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
 
     /* A completed write must be visible to a submit even if another
      * thread set the first dirty bit and has yet to enqueue the group. */
-    vkd3d_mutex_lock(&heap->dirty_group_mutex);
+    vkd3d_mutex_lock(mutex);
     state = __atomic_load_n(&group->state, __ATOMIC_ACQUIRE);
     if (state && !(state & VKD3D_DESCRIPTOR_GROUP_LINKED))
     {
@@ -4430,7 +4451,7 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
         __atomic_fetch_or(&group->state, VKD3D_DESCRIPTOR_GROUP_LINKED, __ATOMIC_RELEASE);
         linked = true;
     }
-    vkd3d_mutex_unlock(&heap->dirty_group_mutex);
+    vkd3d_mutex_unlock(mutex);
 
     /* Count newly queued groups, not just empty-to-nonempty transitions.
      * The device coalesces notifications within a write batch and across
@@ -4492,7 +4513,7 @@ static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_des
     unsigned int i, head;
 
     i = dst->index;
-    head = descriptor_heap->dirty_list_head;
+    head = __atomic_load_n(&descriptor_heap->dirty_list_head, __ATOMIC_RELAXED);
 
     /* Only one thread can swap the value away from zero. */
     if (!vkd3d_atomic_compare_exchange_u32(&dst->next, 0, (head << 1) | 1))
@@ -4500,7 +4521,7 @@ static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_des
     /* Now it is safe to modify 'next' to another nonzero value if necessary. */
     while (!vkd3d_atomic_compare_exchange_u32(&descriptor_heap->dirty_list_head, head, i))
     {
-        head = descriptor_heap->dirty_list_head;
+        head = __atomic_load_n(&descriptor_heap->dirty_list_head, __ATOMIC_RELAXED);
         vkd3d_atomic_exchange_u32(&dst->next, (head << 1) | 1);
     }
 
@@ -7030,7 +7051,8 @@ static ULONG STDMETHODCALLTYPE d3d12_descriptor_heap_Release(ID3D12DescriptorHea
 
         if (heap->dirty_groups)
         {
-            vkd3d_mutex_destroy(&heap->dirty_group_mutex);
+            for (i = 0; i < ARRAY_SIZE(heap->dirty_groups->locks); ++i)
+                vkd3d_mutex_destroy(&heap->dirty_groups->locks[i].mutex);
             vkd3d_free(heap->dirty_groups);
         }
         vkd3d_free(heap);
@@ -7402,13 +7424,18 @@ HRESULT d3d12_descriptor_heap_create(struct d3d12_device *device,
         }
         object->dirty_list_head = UINT_MAX;
         if (object->use_vk_heaps && desc->NumDescriptors >= 1024)
-            object->dirty_groups = vkd3d_calloc((desc->NumDescriptors - 1) / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE + 1,
-                    sizeof(*object->dirty_groups));
-        if (object->dirty_groups)
-            vkd3d_mutex_init(&object->dirty_group_mutex);
+        {
+            size_t count = (desc->NumDescriptors - 1) / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE + 1;
+            size_t size = offsetof(struct d3d12_descriptor_dirty_table, entries)
+                    + count * sizeof(*object->dirty_groups->entries);
+
+            if ((object->dirty_groups = vkd3d_calloc(1, size)))
+                for (i = 0; i < ARRAY_SIZE(object->dirty_groups->locks); ++i)
+                    vkd3d_mutex_init(&object->dirty_groups->locks[i].mutex);
+        }
         if (getenv("WINE_SYNC_PROF"))
             ERR("VKD3D_HEAP_LOCKS heap=%p num=%u vk_sets=%p dirty=%p\n",
-                    object, desc->NumDescriptors, &object->vk_sets_mutex, &object->dirty_group_mutex);
+                    object, desc->NumDescriptors, &object->vk_sets_mutex, object->dirty_groups);
 
         if (object->use_vk_heaps && FAILED(hr = d3d12_device_add_descriptor_heap(device, object)))
         {

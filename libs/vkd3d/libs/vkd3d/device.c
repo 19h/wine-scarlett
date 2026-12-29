@@ -3477,15 +3477,50 @@ static void *vkd3d_gpu_va_allocator_dereference_fallback(struct vkd3d_gpu_va_all
     return allocation ? allocation->ptr : NULL;
 }
 
+/* A thread can outlive the allocator, and a new device can reuse its
+ * address. Give each native map revision a unique, nonzero tag. Only
+ * registrations and removals need to allocate tags. */
+static uint64_t vkd3d_gpu_va_next_version(void)
+{
+    static uint64_t version;
+    uint64_t old = __atomic_load_n(&version, __ATOMIC_RELAXED);
+
+    do
+    {
+        if (old == UINT64_MAX) return 0;
+    } while (!__atomic_compare_exchange_n(&version, &old, old + 1,
+            false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return old + 1;
+}
+
 static void *vkd3d_gpu_va_allocator_dereference_native(struct vkd3d_gpu_va_allocator *allocator,
         D3D12_GPU_VIRTUAL_ADDRESS address)
 {
+    static __thread struct vkd3d_gpu_va_allocation last;
+    static __thread uint64_t last_version;
     struct vkd3d_gpu_va_allocation *allocation;
+    uint64_t version;
+    void *ptr = NULL;
 
+    /* A CBV scan often moves between offsets of one committed buffer.
+     * Cache the range by value, never a pointer into the movable array.
+     * As on the locked path, the caller owns the resource lifetime. */
+    version = __atomic_load_n(&allocator->native_version, __ATOMIC_ACQUIRE);
+    if (version && version == last_version && address >= last.base && address - last.base < last.size)
+        return last.ptr;
+
+    vkd3d_mutex_lock(&allocator->mutex);
     allocation = bsearch(&address, allocator->native_allocations, allocator->native_allocation_count,
             sizeof(*allocation), vkd3d_gpu_va_allocation_compare);
+    if (allocation)
+    {
+        last = *allocation;
+        last_version = __atomic_load_n(&allocator->native_version, __ATOMIC_RELAXED);
+        ptr = allocation->ptr;
+    }
+    vkd3d_mutex_unlock(&allocator->mutex);
 
-    return allocation ? allocation->ptr : NULL;
+    return ptr;
 }
 
 bool vkd3d_gpu_va_allocator_register_native(struct vkd3d_gpu_va_allocator *allocator,
@@ -3493,8 +3528,9 @@ bool vkd3d_gpu_va_allocator_register_native(struct vkd3d_gpu_va_allocator *alloc
 {
     size_t lo, hi, mid;
     D3D12_GPU_VIRTUAL_ADDRESS end;
+    uint64_t version = 0;
 
-    if (!base || !size)
+    if (!base || !size || size > UINT64_MAX - base)
         return false;
 
     end = base + size;
@@ -3518,6 +3554,15 @@ bool vkd3d_gpu_va_allocator_register_native(struct vkd3d_gpu_va_allocator *alloc
             hi = mid;
     }
 
+    /* A range hit is conclusive only on a disjoint map. The registered
+     * buffers are committed, but retain the original lookup for aliases
+     * until the map next empties. The old map was disjoint if tagged. */
+    if (!allocator->native_allocation_count ||
+            (__atomic_load_n(&allocator->native_version, __ATOMIC_RELAXED)
+            && (!lo || allocator->native_allocations[lo - 1].size <= base - allocator->native_allocations[lo - 1].base)
+            && (lo == allocator->native_allocation_count || end <= allocator->native_allocations[lo].base)))
+        version = vkd3d_gpu_va_next_version();
+
     if (lo < allocator->native_allocation_count)
         memmove(&allocator->native_allocations[lo + 1], &allocator->native_allocations[lo],
                 (allocator->native_allocation_count - lo) * sizeof(*allocator->native_allocations));
@@ -3531,6 +3576,7 @@ bool vkd3d_gpu_va_allocator_register_native(struct vkd3d_gpu_va_allocator *alloc
         __atomic_store_n(&allocator->native_min, base, __ATOMIC_RELEASE);
     if (end > allocator->native_max)
         __atomic_store_n(&allocator->native_max, end, __ATOMIC_RELEASE);
+    __atomic_store_n(&allocator->native_version, version, __ATOMIC_RELEASE);
     __atomic_store_n(&allocator->has_native_allocations, true, __ATOMIC_RELEASE);
 
     vkd3d_mutex_unlock(&allocator->mutex);
@@ -3565,6 +3611,9 @@ void vkd3d_gpu_va_allocator_unregister_native(struct vkd3d_gpu_va_allocator *all
         memmove(&allocator->native_allocations[index], &allocator->native_allocations[index + 1],
                 (allocator->native_allocation_count - index) * sizeof(*allocator->native_allocations));
 
+    if (__atomic_load_n(&allocator->native_version, __ATOMIC_RELAXED))
+        __atomic_store_n(&allocator->native_version,
+                allocator->native_allocation_count ? vkd3d_gpu_va_next_version() : 0, __ATOMIC_RELEASE);
     if (!allocator->native_allocation_count)
     {
         __atomic_store_n(&allocator->has_native_allocations, false, __ATOMIC_RELEASE);
@@ -3584,9 +3633,7 @@ void *vkd3d_gpu_va_allocator_dereference(struct vkd3d_gpu_va_allocator *allocato
             && address >= __atomic_load_n(&allocator->native_min, __ATOMIC_ACQUIRE)
             && address < __atomic_load_n(&allocator->native_max, __ATOMIC_ACQUIRE))
     {
-        vkd3d_mutex_lock(&allocator->mutex);
         ret = vkd3d_gpu_va_allocator_dereference_native(allocator, address);
-        vkd3d_mutex_unlock(&allocator->mutex);
         if (ret)
             return ret;
     }
@@ -7658,7 +7705,7 @@ static void *device_worker_main(void *arg)
             /* Move publication ahead of the synchronous flush at submission,
              * without blocking on vk_sets_mutex if the submit thread is already flushing. */
             heap = device->heaps[i];
-            if (heap->dirty_list_head == UINT_MAX
+            if (__atomic_load_n(&heap->dirty_list_head, __ATOMIC_ACQUIRE) == UINT_MAX
                     && !__atomic_load_n(&heap->displaced_views_count, __ATOMIC_ACQUIRE))
                 continue;
             if (!vkd3d_mutex_trylock(&heap->vk_sets_mutex))

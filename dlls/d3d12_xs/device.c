@@ -946,11 +946,15 @@ static HRESULT WINAPI xs_rs_QI(struct xs_root_sig *rs, REFIID riid, void **out)
     return S_OK;
 }
 static ULONG WINAPI xs_rs_AddRef(struct xs_root_sig *rs) { return (ULONG)InterlockedIncrement(&rs->hdr.m_RefCount); }
+static void xs_preload_mesh_root(struct xs_root_sig *rs);
+static void xs_release_prepared_meshes(struct xs_root_sig *rs);
+
 static ULONG WINAPI xs_rs_Release(struct xs_root_sig *rs)
 {
     ULONG r = (ULONG)InterlockedDecrement(&rs->hdr.m_RefCount);
     if (!r)
     {
+        xs_release_prepared_meshes(rs);
         if (rs->host_rs) ID3D12RootSignature_Release(rs->host_rs);
         if (rs->quad_rs) ID3D12RootSignature_Release(rs->quad_rs);
         if (rs->mesh_merge.host_rs) ID3D12RootSignature_Release(rs->mesh_merge.host_rs);
@@ -1183,6 +1187,8 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
         }
     }
 
+    if (dev->mesh_plan && rs->host_rs && rs->host_rs != dev->direct_heap_rs)
+        xs_preload_mesh_root(rs);
     *out = rs;
     return S_OK;
 }
@@ -1230,9 +1236,14 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
                 p->mesh_merge_texel_pso, p->compute_batch_pso};
         UINT i;
 
-        /* host work recorded with these pipelines may still be queued or running */
+        /* Preload jobs are private and never record work. Every real PSO
+         * using a published host pipeline has its own retired reference. */
         for (i = 0; i < ARRAY_SIZE(host); ++i)
-            if (host[i]) xs_device_retire_host_object(p->dev, (IUnknown *)host[i]);
+        {
+            if (!host[i]) continue;
+            if (p->preload_target) ID3D12PipelineState_Release(host[i]);
+            else xs_device_retire_host_object(p->dev, (IUnknown *)host[i]);
+        }
         for (i = 0; i < ARRAY_SIZE(p->quad_variants); ++i)
             if (p->quad_variants[i]) xs_pso_Release(p->quad_variants[i]);
         if (p->rs) xs_rs_Release(p->rs);
@@ -1397,6 +1408,8 @@ static void xs_pso_scan_table_slots(struct xs_pso *p)
 }
 
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p);
+static bool xs_use_prepared_mesh(struct xs_pso *p);
+static void xs_publish_prepared_mesh(struct xs_pso *p);
 static bool xs_preload_cached_psos_enabled(void);
 static void xs_pso_fingerprint(const struct xs_pso *p, UINT32 quad_mask, UINT64 *k0_out, UINT64 *k1_out);
 
@@ -1994,7 +2007,7 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
     }
     xs_pso_scan_table_slots(p);
     xs_dlssg_classify_pso(p);
-    if (!xs_pso_left_out(p))
+    if (!xs_pso_left_out(p) && !(p->rs && p->rs->prepared_meshes && xs_use_prepared_mesh(p)))
         xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
@@ -3248,7 +3261,7 @@ built:
     WakeAllConditionVariable(&p->dev->pso_ready_cv);
     LeaveCriticalSection(&p->dev->pso_ready_lock);
 
-    if (p->host_pso && xs_preload_cached_psos_enabled())
+    if (p->host_pso && !p->preload_target && xs_preload_cached_psos_enabled())
     {
         UINT64 k0, k1;
         xs_pso_fingerprint(p, p->quad_pixel_mask, &k0, &k1);
@@ -3267,6 +3280,8 @@ built:
     if (p->is_compute && p->host_pso && p->rs && p->rs->compute_batch_rs
             && !InterlockedCompareExchange(&p->is_giant, 0, 0))
         xs_pso_build_compute_batch(p);
+    if (p->preload_target && p->host_pso && !p->unsafe && !p->compile_failed)
+        xs_publish_prepared_mesh(p);
     return p->host_pso;
 }
 
@@ -3474,6 +3489,260 @@ static bool xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
         WakeConditionVariable(&dev->precompile_cv);
     LeaveCriticalSection(&dev->precompile_lock);
     return true;
+}
+
+/* A used-PSO fingerprint can order jobs, but cannot create one before the
+ * guest supplies its stream. An explicit local plan contains the missing
+ * inputs. Never deserialize pointers, host objects or driver cache data. */
+struct xs_mesh_plan
+{
+    BYTE magic[8];
+    UINT32 count, bytes;
+    BYTE digest[32];
+};
+
+struct xs_mesh_plan_item
+{
+    UINT32 root_size, ms_size, ps_size;
+    struct xs_observed_gfx_state state;
+    /* Followed by DWORD-aligned root, mesh and optional pixel containers. */
+};
+
+C_ASSERT(sizeof(struct xs_mesh_plan) == 48);
+C_ASSERT(sizeof(struct xs_mesh_plan_item) == 512);
+
+struct xs_prepared_mesh
+{
+    struct xs_prepared_mesh *next;
+    const struct xs_mesh_plan_item *item;
+    ID3D12PipelineState *host, *merge, *texel;
+    bool indirect_read_only;
+    UINT32 table_acc_count;
+    UINT32 table_acc[ARRAY_SIZE(((struct xs_pso *)0)->table_acc)];
+};
+
+static bool xs_mesh_plan_blob(const BYTE *ptr, SIZE_T remaining, UINT32 size)
+{
+    UINT32 length, count;
+    if (size < 32 || (size & 3) || size > remaining || memcmp(ptr, "DXBC", 4)) return false;
+    memcpy(&length, ptr + 24, sizeof(length));
+    memcpy(&count, ptr + 28, sizeof(count));
+    return length == size && count && count <= (size - 32) / 4;
+}
+
+static bool xs_validate_mesh_plan(const struct xs_mesh_plan *plan, DWORD size)
+{
+    const BYTE *ptr = (const BYTE *)(plan + 1), *end = (const BYTE *)plan + size;
+    BYTE digest[32];
+    UINT i;
+
+    if (memcmp(plan->magic, "XSMESH01", 8) || plan->bytes != size - sizeof(*plan)
+            || !plan->count || plan->count > 256) return false;
+    xs_sha256(ptr, plan->bytes, digest);
+    if (memcmp(digest, plan->digest, sizeof(digest))) return false;
+
+    for (i = 0; i < plan->count; ++i)
+    {
+        const struct xs_mesh_plan_item *item = (const struct xs_mesh_plan_item *)ptr;
+        if ((SIZE_T)(end - ptr) < sizeof(*item) || item->state.version != XS_OBSERVED_GFX_VERSION
+                || item->state.num_render_targets > 8 || item->state.depth_bounds > 1) return false;
+        ptr += sizeof(*item);
+        if (!xs_mesh_plan_blob(ptr, end - ptr, item->root_size)) return false;
+        ptr += item->root_size;
+        if (!xs_mesh_plan_blob(ptr, end - ptr, item->ms_size)) return false;
+        ptr += item->ms_size;
+        if (item->ps_size && !xs_mesh_plan_blob(ptr, end - ptr, item->ps_size)) return false;
+        ptr += item->ps_size;
+    }
+    return ptr == end;
+}
+
+static struct xs_mesh_plan *xs_load_mesh_plan(void)
+{
+    struct xs_mesh_plan *plan = NULL;
+    WCHAR path[MAX_PATH];
+    LARGE_INTEGER size;
+    DWORD len, got;
+    HANDLE file;
+
+    len = GetEnvironmentVariableW(L"XS_MESH_PRELOAD_PATH", path, ARRAY_SIZE(path));
+    if (!len || len >= ARRAY_SIZE(path) || XS_GETENV("XS_DUMP_MESH_IDS")
+            || XS_GETENV("XS_DUMP_MESH_PRIMS") || XS_GETENV("XS_DUMP_EI_TAG")
+            || XS_GETENV("XS_DUMP_ALBEDO_IDS")) return NULL;
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        if (GetFileSizeEx(file, &size) && size.QuadPart >= (LONGLONG)sizeof(*plan)
+                && size.QuadPart <= 16 * 1024 * 1024
+                && (plan = HeapAlloc(GetProcessHeap(), 0, size.LowPart)))
+        {
+            if (!ReadFile(file, plan, size.LowPart, &got, NULL) || got != size.LowPart
+                    || !xs_validate_mesh_plan(plan, got))
+            {
+                HeapFree(GetProcessHeap(), 0, plan);
+                plan = NULL;
+            }
+        }
+        CloseHandle(file);
+    }
+    if (!plan) WARN("Ignoring unreadable or invalid mesh preload plan %s.\n", debugstr_w(path));
+    else if (xs_variant_trace()) WARN("MESH_PLAN loaded %u entries.\n", plan->count);
+    return plan;
+}
+
+static void xs_release_prepared_meshes(struct xs_root_sig *rs)
+{
+    struct xs_prepared_mesh *entry;
+    while ((entry = rs->prepared_meshes))
+    {
+        rs->prepared_meshes = entry->next;
+        if (entry->host) ID3D12PipelineState_Release(entry->host);
+        if (entry->merge) ID3D12PipelineState_Release(entry->merge);
+        if (entry->texel) ID3D12PipelineState_Release(entry->texel);
+        HeapFree(GetProcessHeap(), 0, entry);
+    }
+}
+
+static void xs_preload_mesh_root(struct xs_root_sig *rs)
+{
+    const struct xs_mesh_plan *plan = rs->dev->mesh_plan;
+    const BYTE *ptr = (const BYTE *)(plan + 1);
+    UINT i;
+
+    /* Only schedule while the title is loading. The list is immutable
+     * once CreateRootSignature returns. Each job owns a root reference. */
+    if (!rs->orig_blob || InterlockedCompareExchange(&rs->dev->in_3d_world, 0, 0)) return;
+    for (i = 0; i < plan->count; ++i)
+    {
+        const struct xs_mesh_plan_item *item = (const struct xs_mesh_plan_item *)ptr;
+        const struct xs_observed_gfx_state *s = &item->state;
+        const BYTE *root = (const BYTE *)(item + 1), *ms = root + item->root_size;
+        const D3D12_SHADER_BYTECODE mesh = {ms, item->ms_size}, pixel = {ms + item->ms_size, item->ps_size};
+        struct xs_prepared_mesh *entry;
+        struct xs_pso *p;
+        const char *opt;
+
+        ptr = ms + item->ms_size + item->ps_size;
+        if (item->root_size != rs->orig_blob_size || memcmp(root, rs->orig_blob, item->root_size)) continue;
+        if (!(p = alloc_xs_pso(rs->dev, rs))) return;
+        copy_shader_blob(&mesh, &p->ms);
+        copy_shader_blob(&pixel, &p->ps);
+        if (p->ms.size != item->ms_size || p->ps.size != item->ps_size
+                || !(entry = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*entry))))
+        {
+            xs_pso_Release(p);
+            return;
+        }
+        p->is_mesh = true;
+        p->stream_has_depth_state = true;
+        p->depth_bounds_enable = !!s->depth_bounds;
+        p->gfx_desc.SampleMask = s->sample_mask;
+        p->gfx_desc.NumRenderTargets = s->num_render_targets;
+        p->gfx_desc.IBStripCutValue = s->ib_strip_cut;
+        p->gfx_desc.PrimitiveTopologyType = s->topology;
+        p->gfx_desc.DSVFormat = s->dsv_format;
+        p->gfx_desc.SampleDesc.Count = s->sample_count;
+        p->gfx_desc.SampleDesc.Quality = s->sample_quality;
+        p->gfx_desc.NodeMask = s->node_mask;
+        p->gfx_desc.Flags = s->flags;
+        memcpy(p->gfx_desc.RTVFormats, s->rtv_formats, sizeof(s->rtv_formats));
+        p->gfx_desc.BlendState = s->blend;
+        p->gfx_desc.RasterizerState = s->rasterizer;
+        p->gfx_desc.DepthStencilState = s->depth;
+        opt = XS_GETENV("XS_TESS_MESH_1D");
+        p->domain_mesh_1d = opt && !strcmp(opt, "1") && xs_dxbc_is_domain_mesh(p->ms.data, p->ms.size);
+        xs_pso_scan_table_slots(p);
+        p->used_compute_captured = 1;
+        p->preload_target = entry;
+        entry->item = item;
+        if (xs_device_enqueue_ring(rs->dev, p, 1, false))
+        {
+            entry->next = rs->prepared_meshes;
+            rs->prepared_meshes = entry;
+            if (xs_variant_trace()) WARN("MESH_PLAN queued %u root=%p job=%p\n", i, rs, p);
+        }
+        else
+        {
+            p->preload_target = NULL;
+            HeapFree(GetProcessHeap(), 0, entry);
+        }
+        xs_pso_Release(p);
+    }
+}
+
+/* Only host objects survive the worker. Holding an xs_pso here would keep
+ * its root and device alive forever. Publish all metadata before host. */
+static void xs_publish_prepared_mesh(struct xs_pso *p)
+{
+    struct xs_prepared_mesh *entry = p->preload_target;
+
+    if ((entry->merge = p->mesh_merge_pso)) ID3D12PipelineState_AddRef(entry->merge);
+    if ((entry->texel = p->mesh_merge_texel_pso)) ID3D12PipelineState_AddRef(entry->texel);
+    entry->indirect_read_only = p->indirect_read_only;
+    entry->table_acc_count = p->table_acc_count;
+    memcpy(entry->table_acc, p->table_acc, sizeof(entry->table_acc));
+    ID3D12PipelineState_AddRef(p->host_pso);
+    InterlockedExchangePointer((void * volatile *)&entry->host, p->host_pso);
+    if (xs_variant_trace()) WARN("MESH_PLAN ready job=%p host=%p\n", p, p->host_pso);
+}
+
+static void xs_clear_gfx_padding(struct xs_observed_gfx_state *s)
+{
+    UINT i;
+    for (i = 0; i < ARRAY_SIZE(s->blend.RenderTarget); ++i)
+    {
+        D3D12_RENDER_TARGET_BLEND_DESC *rt = &s->blend.RenderTarget[i];
+        memset((BYTE *)rt + offsetof(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) + 1, 0,
+                sizeof(*rt) - offsetof(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) - 1);
+    }
+    memset((BYTE *)&s->depth + offsetof(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask) + 1, 0,
+            offsetof(D3D12_DEPTH_STENCIL_DESC, FrontFace) - offsetof(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask) - 1);
+}
+
+static bool xs_use_prepared_mesh(struct xs_pso *p)
+{
+    struct xs_prepared_mesh *entry;
+
+    /* Loading can also prefetch masked variants. Leave that scheduling
+     * alone. At runtime never wait for speculative work or trust its key. */
+    if (!xs_mesh_preload_eligible(p) || !InterlockedCompareExchange(&p->dev->in_3d_world, 0, 0)) return false;
+
+    for (entry = p->rs->prepared_meshes; entry; entry = entry->next)
+    {
+        const struct xs_mesh_plan_item *item = entry->item;
+        const BYTE *ms = (const BYTE *)(item + 1) + item->root_size;
+        struct xs_observed_gfx_state actual, expected;
+        ID3D12PipelineState *host;
+
+        if (p->ms.size != item->ms_size || p->ps.size != item->ps_size
+                || memcmp(p->ms.data, ms, item->ms_size)
+                || (item->ps_size && memcmp(p->ps.data, ms + item->ms_size, item->ps_size))) continue;
+        xs_observed_gfx_state_init(&actual, p);
+        expected = item->state;
+        xs_clear_gfx_padding(&expected);
+        xs_clear_gfx_padding(&actual);
+        if (memcmp(&actual, &expected, sizeof(actual))) continue;
+        if (!(host = InterlockedCompareExchangePointer((void * volatile *)&entry->host, NULL, NULL))) continue;
+
+        xs_capture_observed_pso(p);
+        if (xs_preload_cached_psos_enabled())
+        {
+            UINT64 k0, k1;
+            xs_pso_fingerprint(p, 0, &k0, &k1);
+            xs_used_pso_record(k0, k1);
+        }
+        if ((p->mesh_merge_pso = entry->merge)) ID3D12PipelineState_AddRef(p->mesh_merge_pso);
+        if ((p->mesh_merge_texel_pso = entry->texel)) ID3D12PipelineState_AddRef(p->mesh_merge_texel_pso);
+        p->indirect_read_only = entry->indirect_read_only;
+        p->table_acc_count = entry->table_acc_count;
+        memcpy(p->table_acc, entry->table_acc, sizeof(p->table_acc));
+        ID3D12PipelineState_AddRef(host);
+        InterlockedExchangePointer((void * volatile *)&p->host_pso, host);
+        InterlockedExchange(&p->compile_done, 1);
+        if (xs_variant_trace()) WARN("MESH_PLAN hit root=%p pso=%p host=%p\n", p->rs, p, host);
+        return true;
+    }
+    return false;
 }
 
 static void xs_device_init_indirect_initializer(struct xs_device *dev)
@@ -4349,7 +4618,10 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
             {
                 xs_pso_materialize_rect_internal(p);
             }
-            if (p->hdr.m_RefCount > 1 && !p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
+            /* A preload job belongs to its queue, with no guest reference.
+             * Its root still owns the publication slot through this job. */
+            if ((p->preload_target || p->hdr.m_RefCount > 1) && !p->host_pso
+                    && !InterlockedCompareExchange(&p->compile_done, 0, 0))
             {
                 UINT32 defer_ring = 0u;
                 if (popped_ring <= 3u)
@@ -4743,6 +5015,7 @@ void xs_device_release(struct xs_device *dev)
             }
         }
         DeleteCriticalSection(&dev->precompile_lock);
+        HeapFree(GetProcessHeap(), 0, dev->mesh_plan);
         DeleteCriticalSection(&dev->pso_ready_lock);
         DeleteCriticalSection(&dev->pso_giant_lock);
         if (dev->pso_host_sem) CloseHandle(dev->pso_host_sem);
@@ -6319,6 +6592,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
 
     xs_device_reserve_spill_heaps(dev);
+    if (dev->precompile_thread_count)
+        dev->mesh_plan = xs_load_mesh_plan();
     TRACE("Created Scarlett ID3D12Device11 %p (host_dev=%p, Version=%#x, OutOfLine=%u)\n",
             dev, host_dev, params ? params->Version : 0, dev->m_OutOfLineFlags);
 

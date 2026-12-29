@@ -4037,30 +4037,232 @@ struct speculate_arm_cand
     bool   arm_true;
 };
 
-/* Pure arithmetic, non-mutating loads, descriptor image reads/fetches,
- * explicit-LOD samples and pure helper calls can execute ahead of a selection
- * header branch; arm operands dominate the header and the merge phi selects
- * the value. Implicit-LOD/gather/group operations stay in the arm because
- * their result can depend on the active invocation mask. */
-static bool is_speculatable_arm_op(const struct spv_mod *m, const struct opt_inst *in)
+/* Where a function reads memory that need not be there. That's resources in an array of descriptors, which is how the
+ * guest's descriptor heaps are bound: a guest may well test a flag before it touches a heap slot that holds nothing, or
+ * something long gone, and reading through such a descriptor can fault. It's also variables with an index that may be
+ * out of range. What was already read on the way to a branch, and only that, may be read ahead of it. */
+struct resource_use
 {
-    const UINT32 *w = m->wp.data + in->w_off;
+    UINT32 base, index, bb, next;
+};
+
+struct resource_uses
+{
+    struct resource_use *uses;
+    UINT32 cnt, heads[1024];
+};
+
+enum resource_access
+{
+    RESOURCE_NONE,    /* no access, or to something that is there in any case */
+    RESOURCE_SLOT,
+    RESOURCE_UNKNOWN,
+};
+
+static UINT32 get_pointee_type(const struct spv_mod *m, UINT32 type)
+{
+    if (type >= m->id_cap || m->id_gdef[type] < 0 || m->ginsts[m->id_gdef[type]].op != OP_TypePointer) return 0;
+    type = m->wp.data[m->ginsts[m->id_gdef[type]].w_off + 3];
+    return type < m->id_cap && m->id_gdef[type] >= 0 ? type : 0;
+}
+
+/* Whether an access chain with the words W goes to an element that VAR_TYPE, a pointer, has for sure. */
+static bool is_chain_in_bounds(const struct spv_mod *m, const struct opt_fn *fn, UINT32 var_type, const UINT32 *w, UINT32 wc)
+{
+    UINT32 type, length, limit, i;
+    const UINT32 *def;
+    UINT16 op;
+
+    for (i = 4; i < wc; ++i) if (!is_const32(m, w[i], &limit)) break;
+    if (i == wc) return true;
+    if (wc != 5u || !(type = get_pointee_type(m, var_type)) || m->ginsts[m->id_gdef[type]].op != OP_TypeArray
+            || !is_const32(m, m->wp.data[m->ginsts[m->id_gdef[type]].w_off + 3], &length))
+        return false;
+    if (!(def = get_fn_def(m, fn, w[4], &op, &wc))) return false;
+    if (op == OP_ExtInst && wc == 7u && def[3] == m->glsl_ext_id && def[4] == GLSL_UMin)
+        return (is_const32(m, def[5], &limit) && limit < length) || (is_const32(m, def[6], &limit) && limit < length);
+    if (op == OP_BitwiseAnd)
+        return (is_const32(m, def[3], &limit) && limit < length) || (is_const32(m, def[4], &limit) && limit < length);
+    return false;
+}
+
+static enum resource_access get_resource_access(const struct spv_mod *m, const struct opt_fn *fn,
+        const struct opt_inst *in, UINT32 *base, UINT32 *index)
+{
+    const UINT32 *w = m->wp.data + in->w_off, *def, *chain = NULL;
+    UINT32 id, wc = 0, type, storage;
+    const struct opt_ginst *var;
+    bool data = in->op == OP_Load;
+    UINT16 op;
 
     switch (in->op)
     {
-    case OP_Select: case OP_Bitcast: case OP_CopyObject:
-    case OP_Load: case OP_AccessChain: case OP_ArrayLength: case OP_FunctionCall:
-    case OP_Image: case OP_ImageFetch: case OP_SampledImage:
+    case OP_Load: case OP_ArrayLength:
+        id = w[3];
+        break;
+    case OP_ImageFetch: case OP_ImageRead: case OP_ImageGather: case OP_ImageDrefGather:
     case OP_ImageSampleExplicitLod: case OP_ImageSampleDrefExplicit:
     case OP_ImageSampleImplicitLod: case OP_ImageSampleDrefImplicit:
     case OP_ImageSampleProjImplicit: case OP_ImageSampleProjExplicit:
-    case OP_ImageGather: case OP_ImageDrefGather: case OP_ImageRead:
     case OP_ImageQuerySizeLod: case OP_ImageQueryLevels: case OP_ImageQuerySamples: case OP_ImageQueryLod:
+        id = w[3];
+        while ((def = get_fn_def(m, fn, id, &op, NULL)) && (op == OP_SampledImage || op == OP_Image || op == OP_CopyObject))
+            id = def[3];
+        if (!def || op != OP_Load) return RESOURCE_UNKNOWN;
+        if (m->id_flags[id] & IDF_PURE_META_IMG) return RESOURCE_NONE;
+        id = def[3];
+        break;
+    default:
+        return RESOURCE_NONE;
+    }
+    if (id < m->id_cap && (m->id_flags[id] & IDF_PURE_META_IMG)) return RESOURCE_NONE;
+
+    *base = id;
+    *index = 0;
+    if ((def = get_fn_def(m, fn, id, &op, &wc)))
+    {
+        if (op == OP_Variable) return RESOURCE_NONE;
+        if (op != OP_AccessChain || wc < 5u) return RESOURCE_UNKNOWN;
+        chain = def;
+        *base = chain[3];
+        *index = chain[4];
+        if ((def = get_fn_def(m, fn, *base, &op, NULL)))
+        {
+            if (op != OP_Variable) return RESOURCE_UNKNOWN;
+            if (is_chain_in_bounds(m, fn, def[1], chain, wc)) return RESOURCE_NONE;
+            *base = id;
+            *index = 0;
+            return RESOURCE_SLOT;
+        }
+    }
+    if (*base >= m->id_cap || m->id_gdef[*base] < 0) return RESOURCE_UNKNOWN;
+    var = &m->ginsts[m->id_gdef[*base]];
+    if (var->op != OP_Variable) return RESOURCE_UNKNOWN;
+    type = m->wp.data[var->w_off + 1];
+    storage = m->wp.data[var->w_off + 3];
+    if (data && storage == SC_UniformConstant) return RESOURCE_NONE; /* takes the handle, reads nothing through it */
+    if (storage != SC_Uniform && storage != SC_StorageBuffer && storage != SC_UniformConstant)
+    {
+        /* The host checks the bounds of push constants no more than those of variables. */
+        if (!chain || is_chain_in_bounds(m, fn, type, chain, wc)) return RESOURCE_NONE;
+        *base = id;
+        *index = 0;
+        return RESOURCE_SLOT;
+    }
+    if (!(type = get_pointee_type(m, type))) return RESOURCE_UNKNOWN;
+    op = m->ginsts[m->id_gdef[type]].op;
+    return op == OP_TypeRuntimeArray || op == OP_TypeArray ? RESOURCE_SLOT : RESOURCE_NONE;
+}
+
+static UINT32 resource_hash(UINT32 base, UINT32 index)
+{
+    UINT32 hash = (base * 0x9e3779b1u) ^ (index * 0x85ebca6bu);
+
+    return (hash ^ (hash >> 16)) & 1023u;
+}
+
+static bool collect_resource_uses(const struct spv_mod *m, const struct opt_fn *fn, struct resource_uses *uses)
+{
+    UINT32 b, base, index, head;
+    INT32 ii;
+
+    if (!uses->uses && !(uses->uses = HeapAlloc(GetProcessHeap(), 0, (fn->inst_cnt + 1u) * sizeof(*uses->uses)))) return false;
+    memset(uses->heads, 0xff, sizeof(uses->heads));
+    uses->cnt = 0;
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const struct opt_inst *in = &fn->insts[ii];
+
+            if (in->dead || (in->op >= OP_ImageQuerySizeLod && in->op <= OP_ImageQuerySamples) || in->op == OP_ArrayLength
+                    || get_resource_access(m, fn, in, &base, &index) != RESOURCE_SLOT)
+                continue;
+            head = resource_hash(base, index);
+            uses->uses[uses->cnt].base = base;
+            uses->uses[uses->cnt].index = index;
+            uses->uses[uses->cnt].bb = b;
+            uses->uses[uses->cnt].next = uses->heads[head];
+            uses->heads[head] = uses->cnt++;
+        }
+    }
+    return true;
+}
+
+static bool resource_read_before(const struct opt_fn *fn, const struct resource_uses *uses, UINT32 base, UINT32 index, UINT32 b)
+{
+    UINT32 i;
+
+    for (i = uses->heads[resource_hash(base, index)]; i != UINT32_MAX; i = uses->uses[i].next)
+        if (uses->uses[i].base == base && uses->uses[i].index == index && bb_dominates(fn, uses->uses[i].bb, b)) return true;
+    return false;
+}
+
+/* Whether IN, as far as it reads memory, can do so at the end of block B, which dominates it. */
+static bool is_readable_at(const struct spv_mod *m, const struct opt_fn *fn, const struct resource_uses *uses,
+        const struct opt_inst *in, UINT32 b)
+{
+    UINT32 base, index;
+
+    switch (get_resource_access(m, fn, in, &base, &index))
+    {
+    case RESOURCE_NONE: return true;
+    case RESOURCE_SLOT: return resource_read_before(fn, uses, base, index, b);
+    default: return false;
+    }
+}
+
+/* Whether calling the function FN_ID has no effect but the result and can't fault. */
+static bool is_speculatable_call(const struct spv_mod *m, UINT32 fn_id)
+{
+    const struct opt_fn *fn = NULL;
+    UINT32 i, b, base, index;
+    INT32 ii;
+
+    if (fn_id >= m->id_cap || !(m->id_flags[fn_id] & IDF_PURE_FN)) return false;
+    for (i = 0; i < m->fn_cnt; ++i) if (!m->fns[i].dead && m->fns[i].fn_id == fn_id) fn = &m->fns[i];
+    if (!fn) return false;
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        if (fn->bbs[b].is_loop_hdr) return false;
+        for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+            if (!fn->insts[ii].dead && get_resource_access(m, fn, &fn->insts[ii], &base, &index) != RESOURCE_NONE) return false;
+    }
+    return true;
+}
+
+/* What of the arm of a selection can run at the end of the header HB instead, with the merge phis choosing the value.
+ * That takes operations that have no effect but their result and can't fault. What depends on the other lanes, group
+ * operations and derivatives, also needs all lanes to take the same way (UNIFORM). */
+static bool is_speculatable_arm_op(const struct spv_mod *m, const struct opt_fn *fn, const struct resource_uses *uses,
+        const struct opt_inst *in, UINT32 hb, bool uniform)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+    UINT32 divisor;
+
+    if (!is_readable_at(m, fn, uses, in, hb)) return false;
+
+    switch (in->op)
+    {
+    case OP_FunctionCall:
+        return is_speculatable_call(m, w[3]);
+    case OP_UDiv: case OP_UMod:
+        return is_const32(m, w[4], &divisor) && divisor;
+    case OP_ImageSampleImplicitLod: case OP_ImageSampleDrefImplicit:
+    case OP_ImageSampleProjImplicit: case OP_ImageQueryLod:
+    /* All, Any, BroadcastFirst, Ballot, BallotBitExtract, Shuffle and the KHR ballot, all and any */
+    case 334: case 335: case 338: case 339: case 341: case 345: case 4421: case 4428: case 4429:
+        return uniform;
+    case OP_Select: case OP_Bitcast: case OP_CopyObject:
+    case OP_Load: case OP_AccessChain: case OP_ArrayLength:
+    case OP_Image: case OP_ImageFetch: case OP_SampledImage:
+    case OP_ImageSampleExplicitLod: case OP_ImageSampleDrefExplicit: case OP_ImageSampleProjExplicit:
+    case OP_ImageGather: case OP_ImageDrefGather: case OP_ImageRead:
+    case OP_ImageQuerySizeLod: case OP_ImageQueryLevels: case OP_ImageQuerySamples:
     case OP_CompositeExtract: case OP_CompositeConstruct: case OP_CompositeInsert:
     case OP_VectorShuffle: case OP_VectorExtractDynamic: case OP_VectorInsertDynamic:
-    case OP_IAdd: case OP_ISub: case OP_IMul: case OP_UDiv: case OP_SDiv:
+    case OP_IAdd: case OP_ISub: case OP_IMul:
     case OP_IAddCarry: case OP_ISubBorrow: case OP_UMulExtended: case OP_SMulExtended:
-    case OP_UMod: case OP_SRem: case OP_SMod:
     case OP_FAdd: case OP_FSub: case OP_FMul: case OP_FDiv: case OP_FRem: case OP_FMod:
     case OP_SNegate: case OP_FNegate:
     case OP_ShiftRightLogical: case OP_ShiftRightArithmetic: case OP_ShiftLeftLogical:
@@ -4079,15 +4281,10 @@ static bool is_speculatable_arm_op(const struct spv_mod *m, const struct opt_ins
     case OP_QuantizeToF16:
     case OP_LogicalEqual: case OP_LogicalNotEqual: case OP_LogicalOr: case OP_LogicalAnd: case OP_LogicalNot:
     case OP_Any: case OP_All: case OP_IsNan: case OP_IsInf: case OP_Ordered: case OP_Unordered:
-    /* Subgroup and quad operations see the same active lanes when every branch
-     * in the shader is wave-uniform. */
-    case 334: case 335: case 338: case 339: case 341: /* All, Any, BroadcastFirst, Ballot, BallotBitExtract */
-    case 345:                                     /* Shuffle */
-    case 4421: case 4428: case 4429:              /* Subgroup Ballot/All/Any KHR */
         return true;
     case OP_ExtInst:
-        /* GLSL.std.450 math and packing instructions emitted here are pure. */
-        return w[3] == m->glsl_ext_id;
+        /* All of GLSL.std.450 is, but Modf and Frexp, which store a result, and interpolation, which is up to the quad. */
+        return w[3] == m->glsl_ext_id && w[4] != 35u && w[4] != 51u && !(w[4] >= 76u && w[4] <= 78u);
     default:
         return false;
     }
@@ -4097,7 +4294,7 @@ static bool is_speculatable_arm_op(const struct spv_mod *m, const struct opt_ins
  * unconditionally: move the arm before the branch and replace the merge phis
  * with selects.  This removes the branch and phi moves without duplicating
  * any instruction. */
-static bool fn_speculate_pure_arms(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+static bool fn_speculate_arms(struct spv_mod *m, struct opt_fn *fn, bool *changed_out, struct resource_uses *uses)
 {
     UINT32 n = fn->bb_cnt, iter, b, count = 0;
     const UINT32 arm_slope = 8u, arm_base = 32u, min_arm = 1200u, min_cand = 3u;
@@ -4119,6 +4316,12 @@ static bool fn_speculate_pure_arms(struct spv_mod *m, struct opt_fn *fn, bool *c
     {
         count = 0;
         memset(used, 0, n * sizeof(*used));
+        if (!collect_resource_uses(m, fn, uses))
+        {
+            HeapFree(GetProcessHeap(), 0, cands);
+            HeapFree(GetProcessHeap(), 0, used);
+            return false;
+        }
         for (b = 0; b < n; ++b)
         {
             struct opt_bb *hbb = &fn->bbs[b];
@@ -4167,7 +4370,7 @@ static bool fn_speculate_pure_arms(struct spv_mod *m, struct opt_fn *fn, bool *c
             for (ii = abb->first; ii >= 0 && (UINT32)ii != abb->last; ii = fn->insts[ii].next)
             {
                 if (fn->insts[ii].dead) continue;
-                if (!is_speculatable_arm_op(m, &fn->insts[ii])) break;
+                if (!is_speculatable_arm_op(m, fn, uses, &fn->insts[ii], b, id_is_uniform(m, cond))) break;
                 arm_n++;
             }
             if (ii < 0 || (UINT32)ii != abb->last) continue;
@@ -4251,14 +4454,14 @@ static bool fn_speculate_pure_arms(struct spv_mod *m, struct opt_fn *fn, bool *c
             for (ii = tbb->first; ii >= 0 && (UINT32)ii != tbb->last; ii = fn->insts[ii].next)
                 if (!fn->insts[ii].dead)
                 {
-                    if (!is_speculatable_arm_op(m, &fn->insts[ii])) { ok = false; break; }
+                    if (!is_speculatable_arm_op(m, fn, uses, &fn->insts[ii], b, id_is_uniform(m, cond))) { ok = false; break; }
                     arm_n++;
                 }
             if (!ok) continue;
             for (ii = fbb->first; ii >= 0 && (UINT32)ii != fbb->last; ii = fn->insts[ii].next)
                 if (!fn->insts[ii].dead)
                 {
-                    if (!is_speculatable_arm_op(m, &fn->insts[ii])) { ok = false; break; }
+                    if (!is_speculatable_arm_op(m, fn, uses, &fn->insts[ii], b, id_is_uniform(m, cond))) { ok = false; break; }
                     arm_n++;
                 }
             if (!ok) continue;
@@ -4456,7 +4659,7 @@ static UINT32 mod_get_bool_vec_type(struct spv_mod *m, UINT32 width)
 
 /* Speculate small pure selection switches: execute every switch arm ahead of
  * the selection and replace merge phis with an equality-select chain. */
-static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+static bool fn_speculate_switches(struct spv_mod *m, struct opt_fn *fn, bool *changed_out, struct resource_uses *uses)
 {
     UINT32 n = fn->bb_cnt, iter, b, fidx = (UINT32)(fn - m->fns);
     const UINT32 arm_slope = 8u, arm_base = 32u;
@@ -4468,6 +4671,7 @@ static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, boo
     for (iter = 0; iter <= n; ++iter)
     {
         bool did = false;
+        if (!collect_resource_uses(m, fn, uses)) return false;
         for (b = 0; b < n && !did; ++b)
         {
             struct opt_bb *hbb = &fn->bbs[b], *mbb;
@@ -4540,7 +4744,7 @@ static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, boo
                         ii = fn->insts[ii].next)
                 {
                     if (fn->insts[ii].dead) continue;
-                    if (!is_speculatable_arm_op(m, &fn->insts[ii])) break;
+                    if (!is_speculatable_arm_op(m, fn, uses, &fn->insts[ii], b, id_is_uniform(m, selector))) break;
                     arm_n++;
                 }
                 if (ii < 0 || (UINT32)ii != fn->bbs[arm_bb[k]].last) break;
@@ -4651,13 +4855,13 @@ static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, boo
                     }
                     for (t = 0; t < ncase; ++t)
                     {
+                        /* A case without a test of its own gets the default. */
                         UINT32 v = phi_val[k][t + 1u];
                         if (v != cur)
                         {
                             ev[ne] = v;
                             ec[ne] = t;
                             ++ne;
-                            cur = v;
                         }
                     }
                     if (!ne)
@@ -4725,6 +4929,16 @@ static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, boo
     }
     if (changed && changed_out) *changed_out = true;
     return true;
+}
+
+static bool fn_speculate_branches(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    struct resource_uses uses = {0};
+    bool ret;
+
+    ret = fn_speculate_switches(m, fn, changed_out, &uses) && fn_speculate_arms(m, fn, changed_out, &uses);
+    HeapFree(GetProcessHeap(), 0, uses.uses);
+    return ret;
 }
 
 /* Insert a boolean instruction before `before` in `bb`. New function-local
@@ -5850,8 +6064,32 @@ fail:
  * Pass 5: Natural-Loop LICM (Loop-Invariant Code Motion)
  * ============================================================================ */
 
-static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
-        const struct opt_inst *in, bool unconditional_in_loop)
+/* The last block that is run whenever the loop at HDR is entered. A loop can end on its first pass, so that takes a block
+ * that dominates all ways out; dominating the way back isn't enough. */
+static UINT32 loop_exit_dominator(const struct opt_fn *fn, UINT32 hdr, UINT32 merge)
+{
+    UINT32 i, k, b, s, ret = UINT32_MAX;
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        bool leaves;
+
+        b = fn->rpo[i];
+        if (!bb_dominates(fn, hdr, b) || (merge < fn->bb_cnt && bb_dominates(fn, merge, b))) continue;
+        leaves = !fn->bbs[b].succ_cnt;
+        for (k = 0; k < fn->bbs[b].succ_cnt && !leaves; ++k)
+        {
+            s = fn->succs[fn->bbs[b].succ_off + k];
+            leaves = !bb_dominates(fn, hdr, s) || (merge < fn->bb_cnt && bb_dominates(fn, merge, s));
+        }
+        if (leaves) ret = ret == UINT32_MAX ? b : intersect_dom(fn, ret, b);
+    }
+    return ret == UINT32_MAX ? hdr : ret;
+}
+
+/* ALWAYS says that the instruction is run whenever the loop is entered, PRE is the block it would go to. */
+static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn, const struct resource_uses *uses,
+        const struct opt_inst *in, UINT32 pre, bool unconditional_in_loop, bool always)
 {
     const UINT32 *w = m->wp.data + in->w_off;
     UINT16 op = in->op;
@@ -5885,7 +6123,7 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
                     && m->wp.data[m->ginsts[gi].w_off + 3] != SC_Input)
                 return false;
         }
-        return true;
+        return always || is_readable_at(m, fn, uses, in, pre);
     }
     if (op == OP_ImageFetch)
     {
@@ -5900,13 +6138,14 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
         /* Pure metadata helpers (e.g. fn_translate_heap_idx) clamp indices on the always-resident
          * stride buffer and cannot fault, so they can safely hoist once operands are loop-invariant. */
         return w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN) != 0
-                && !(w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM));
+                && !(w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
+                && (always || is_speculatable_call(m, w[3]));
     }
     if (op == OP_Phi || op == OP_Variable || op == OP_CopyObject) return false;
     /* Never hoist NonUniform-decorated ops out of conditional blocks */
     if (!unconditional_in_loop && w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
         return false;
-    return is_gvn_pure_inst(m, fn, in);
+    return is_gvn_pure_inst(m, fn, in) && (always || is_readable_at(m, fn, uses, in, pre));
 }
 
 static bool licm_load_is_uniform(struct spv_mod *m, struct opt_fn *fn, UINT32 ptr)
@@ -5937,7 +6176,8 @@ struct licm_scan_ctx
     struct spv_mod *m;
     struct opt_fn *fn;
     INT32 fi;
-    UINT32 hdr, merge, cont, pre;
+    UINT32 hdr, merge, cont, pre, last;
+    const struct resource_uses *uses;
     UINT32 *loc_bb;
     UINT8 *state; /* 0 unset, 1 visiting, 2 invariant, 3 not invariant */
 };
@@ -5969,7 +6209,7 @@ static bool licm_scan_hoist(struct licm_scan_ctx *s, UINT32 k)
     w = s->m->wp.data + in->w_off;
     if (!inst_res_id(w) || in->wc < 2u) { s->state[k] = 3; return false; }
     uncond = (bi == s->hdr) || (s->cont < s->fn->bb_cnt && bb_dominates(s->fn, bi, s->cont));
-    if (!is_licm_safe_inst(s->m, s->fn, in, uncond))
+    if (!is_licm_safe_inst(s->m, s->fn, s->uses, in, s->pre, uncond, bb_dominates(s->fn, bi, s->last)))
     {
         s->state[k] = 3;
         return false;
@@ -5995,7 +6235,7 @@ static bool licm_scan_hoist(struct licm_scan_ctx *s, UINT32 k)
     return true;
 }
 
-static void fn_licm_scan_loads(struct spv_mod *m, struct opt_fn *fn,
+static void fn_licm_scan_loads(struct spv_mod *m, struct opt_fn *fn, const struct resource_uses *uses,
         UINT32 *hoist_count, bool *has_uniform)
 {
     UINT32 i, k, total_loads = 0;
@@ -6093,6 +6333,8 @@ static void fn_licm_scan_loads(struct spv_mod *m, struct opt_fn *fn,
             ctx.merge = merge;
             ctx.cont = cont;
             ctx.pre = pre;
+            ctx.last = loop_exit_dominator(fn, hdr, merge);
+            ctx.uses = uses;
             ctx.loc_bb = loc_bb;
             ctx.state = state;
             for (ci = 0; ci < cand_cnt; ++ci)
@@ -6124,11 +6366,14 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
     UINT32 i, loop_cnt = 0;
     INT32 fi = (INT32)(fn - m->fns);
     bool auto_hdr = false, auto_skip_loads = false;
+    struct resource_uses uses = {0};
 
     if (!m->licm) return true;
 
     for (i = 0; i < fn->bb_cnt; ++i)
         if (fn->bbs[i].is_loop_hdr) loop_cnt++;
+    if (!loop_cnt) return true;
+    if (!collect_resource_uses(m, fn, &uses)) return false;
     if (m->licm_auto)
     {
         if (!fn->licm_policy)
@@ -6152,7 +6397,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
             {
                 UINT32 hoisted = 0;
                 bool has_uniform = false;
-                fn_licm_scan_loads(m, fn, &hoisted, &has_uniform);
+                fn_licm_scan_loads(m, fn, &uses, &hoisted, &has_uniform);
                 fn->licm_policy = (hoisted >= 8u && !has_uniform) ? 2 : 1;
             }
         }
@@ -6164,7 +6409,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
     for (i = fn->rpo_cnt; i-- > 0; )
     {
         UINT32 hdr = fn->rpo[i];
-        UINT32 merge, cont, pre = UINT32_MAX, k, out_preds = 0, j;
+        UINT32 merge, cont, pre = UINT32_MAX, k, out_preds = 0, j, last;
         bool moved = true;
 
         if (!fn->bbs[hdr].is_loop_hdr) continue;
@@ -6190,6 +6435,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                 continue;
         }
 
+        last = loop_exit_dominator(fn, hdr, merge);
         /* Hoist invariant instructions from blocks in natural loop(hdr) */
         while (moved)
         {
@@ -6197,12 +6443,13 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
             for (j = i; j < fn->rpo_cnt; ++j)
             {
                 UINT32 bi = fn->rpo[j];
-                bool uncond;
+                bool uncond, always;
                 INT32 ii, nxt;
                 if (bi == merge || !bb_dominates(fn, hdr, bi)) continue;
                 if (merge < fn->bb_cnt && bb_dominates(fn, merge, bi)) continue;
 
                 uncond = (bi == hdr) || (cont < fn->bb_cnt && bb_dominates(fn, bi, cont));
+                always = bb_dominates(fn, bi, last);
                 for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
                 {
                     struct opt_inst *in = &fn->insts[ii];
@@ -6217,7 +6464,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                     mem_inst = load_inst || in->op == OP_ImageFetch || in->op == OP_FunctionCall;
                     if (auto_skip_loads && mem_inst) continue;
                     rid = inst_res_id(w);
-                    if (!rid || !is_licm_safe_inst(m, fn, in, uncond)) continue;
+                    if (!rid || !is_licm_safe_inst(m, fn, &uses, in, pre, uncond, always)) continue;
                     if ((m->licm_force_hdr || auto_hdr) && load_inst)
                         target = hdr;
                     else
@@ -6247,6 +6494,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
             }
         }
     }
+    HeapFree(GetProcessHeap(), 0, uses.uses);
     return true;
 }
 
@@ -8272,12 +8520,7 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
             for (fi = 0; fi < m.fn_cnt; ++fi)
             {
                 if (m.fns[fi].dead) continue;
-                if (!fn_speculate_pure_switches(&m, &m.fns[fi], &round_changed))
-                {
-                    mod_free(&m);
-                    return false;
-                }
-                if (!fn_speculate_pure_arms(&m, &m.fns[fi], &round_changed))
+                if (!fn_speculate_branches(&m, &m.fns[fi], &round_changed))
                 {
                     mod_free(&m);
                     return false;

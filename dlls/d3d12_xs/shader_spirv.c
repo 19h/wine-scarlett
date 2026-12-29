@@ -21682,6 +21682,352 @@ static void emit_cfg_direct_latch(struct spv_ctx *c, const struct spv_cfg_ctx *c
     emit_cfg_end_guard(c, entry_guard);
 }
 
+/* A backwards SOPP branch can enter the body from a later loop test.
+ * Schedule blocks by control flow while retaining guest indices for PC
+ * values, instruction provenance and resource analysis. The synthetic
+ * parent at index n owns all blocks outside a loop. */
+struct cfg_step
+{
+    UINT32 succ[2], count;
+    UINT32 pred, link[2]; /* Intrusive lists of source block * 2 + edge. */
+    UINT32 cursor, visited, rpo, stamp;
+    UINT32 parent, child, next;
+    UINT32 pos, end; /* Half-open interval including nested loops. */
+    UINT32 first_in, last_in, block_out, loop_out; /* Scheduled positions of forward edges. */
+    UINT32 cont, merge;
+    bool header;
+};
+
+struct cfg_schedule
+{
+    struct cfg_step *step;
+    UINT32 *order;
+    UINT32 count;
+};
+
+static bool cfg_schedule_children(struct cfg_schedule *plan, UINT32 parent, UINT32 depth)
+{
+    struct cfg_step *steps = plan->step;
+    UINT32 b;
+
+    if (depth > ARRAY_SIZE(((struct spv_ctx *)0)->loop_iter_var)) return false;
+    for (b = steps[parent].child; b != ~0u; b = steps[b].next)
+    {
+        steps[b].pos = plan->count;
+        plan->order[plan->count++] = b;
+        if (steps[b].header && !cfg_schedule_children(plan, b, depth + 1)) return false;
+        steps[b].end = plan->count;
+    }
+    return true;
+}
+
+/* Removing edges to dominating headers must leave a DAG. In reverse
+ * postorder a retreating edge is usable only if the reverse predecessor
+ * walk reaches its header on every path from the entry. A path around
+ * the header would encounter an earlier block. Reject that graph. */
+static bool cfg_schedule_order(struct cfg_schedule *plan, UINT32 n, UINT32 *stack)
+{
+    struct cfg_step *s = plan->step;
+    UINT32 i, b, p, k, h, top = 0, first = n, *order = plan->order;
+    bool disorder = false;
+
+    for (b = 0; b <= n; ++b)
+    {
+        s[b].parent = n;
+        s[b].pred = s[b].child = s[b].stamp = s[b].first_in = ~0u;
+    }
+    stack[top++] = 0;
+    s[0].visited = 1;
+    while (top)
+    {
+        b = stack[top - 1];
+        if (s[b].cursor == s[b].count)
+        {
+            order[--first] = b;
+            s[b].rpo = first;
+            --top;
+            continue;
+        }
+        k = s[b].cursor++;
+        h = s[b].succ[k];
+        s[b].link[k] = s[h].pred;
+        s[h].pred = b * 2 + k;
+        if (s[h].visited) continue;
+        s[h].visited = 1;
+        stack[top++] = h;
+    }
+
+    for (i = n; i-- > first;)
+    {
+        h = order[i];
+        for (k = s[h].pred; k != ~0u; k = s[p].link[k & 1])
+        {
+            p = k / 2;
+            if (s[p].rpo < i)
+            {
+                if (p > h) disorder = true;
+                continue;
+            }
+            if (p < h) disorder = true;
+            s[h].header = true;
+            if (p == h || s[p].stamp == h) continue;
+            s[p].stamp = h;
+            stack[top++] = p;
+        }
+        while (top)
+        {
+            b = stack[--top];
+            if (s[b].rpo < i) return false;
+            if (s[b].parent == n) s[b].parent = h;
+            for (k = s[b].pred; k != ~0u; k = s[p].link[k & 1])
+            {
+                p = k / 2;
+                if (p == h || s[p].stamp == h) continue;
+                s[p].stamp = h;
+                stack[top++] = p;
+            }
+        }
+    }
+    /* Keep lexical loops on the existing direct-latch path. */
+    if (!disorder) return false;
+
+    /* Sort siblings by reverse postorder, with nested loops contracted
+     * to their headers. This puts each natural loop in one interval. */
+    for (i = n; i-- > first;)
+    {
+        b = order[i];
+        p = s[b].parent;
+        s[b].next = s[p].child;
+        s[p].child = b;
+    }
+    plan->count = 0;
+    if (!cfg_schedule_children(plan, n, 0) || plan->count != n - first || order[0]) return false;
+
+    for (i = 0; i < plan->count; ++i)
+    {
+        b = order[i];
+        if (!s[b].count) s[b].block_out = n;
+        for (k = 0; k < s[b].count; ++k)
+        {
+            UINT32 dst = s[b].succ[k], j = s[dst].pos;
+
+            if (j <= i && (!s[dst].header || s[dst].end <= i)) return false;
+            if (j > i && i < s[dst].first_in) s[dst].first_in = i;
+            if (j > i) s[dst].last_in = i;
+            s[b].block_out = max(s[b].block_out, j > i ? j : n);
+
+            /* An edge leaving a child can also leave its parent. Count
+             * it at each boundary, excluding the child's own back edges. */
+            for (h = s[b].header ? b : s[b].parent; h != n; h = s[h].parent)
+            {
+                if (j >= s[h].pos && j < s[h].end) break;
+                s[h].loop_out = max(s[h].loop_out, j < s[h].pos ? n : j);
+            }
+        }
+    }
+    for (i = 1; i < plan->count; ++i)
+    {
+        b = order[i];
+        if (s[b].first_in == ~0u || (s[b].parent != n && s[b].first_in < s[s[b].parent].pos))
+            return false;
+    }
+    return true;
+}
+
+static UINT32 emit_scheduled_range(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
+        const struct cfg_schedule *plan, UINT32 lo, UINT32 hi, UINT32 body, UINT32 depth, UINT32 guards);
+
+static void emit_scheduled_loop(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
+        const struct cfg_schedule *plan, UINT32 b, UINT32 depth, UINT32 guards)
+{
+    const struct cfg_step *s = &plan->step[b];
+    UINT32 header = alloc_id(c), body = alloc_id(c), cont = alloc_id(c), merge = alloc_id(c);
+    UINT32 abort_label = alloc_id(c), start = alloc_id(c), iter, count, limit, again;
+    UINT32 i, last = plan->order[s->end - 1], cap = XS_LOOP_CAP_CS;
+
+    ++c->num_loops;
+    for (i = s->pos; i < s->end && plan->order[i] == b + i - s->pos; ++i) {}
+    if (i == s->end)
+        cap = loop_pass_cap(c, cfg, b, last, depth, NULL);
+    else
+    {
+        c->cur_pc = cfg->bb_pcs[b];
+        note_gap(c, XS_GAP_APPROX, XS_GAP_ENC_TRANSLATOR, XS_GAP_OP_LOOP_CAP);
+    }
+
+    if (!c->loop_iter_var[depth])
+        c->loop_iter_var[depth] = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+    iter = c->loop_iter_var[depth];
+    emit_store(c, iter, const_u32(c, 0));
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, header);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, header);
+    count = emit_load(c, c->t_u32, iter);
+    limit = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, count, const_u32(c, cap));
+    spv_op(&c->sec_body, SpvOpLoopMerge, 4);
+    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, cont); spv_put(&c->sec_body, SpvLoopControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, body);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, body);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, start); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, limit); spv_put(&c->sec_body, abort_label); spv_put(&c->sec_body, start);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, abort_label);
+    spv_op(&c->sec_body, SpvOpReturn, 1);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, start);
+
+    plan->step[b].cont = cont;
+    plan->step[b].merge = merge;
+    emit_scheduled_range(c, cfg, plan, s->pos, s->end, b, depth + 1, guards);
+
+    again = emit_binop(c, SpvOpIEqual, c->t_bool, emit_load(c, c->t_u32, c->pc_var), const_u32(c, b));
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, again); spv_put(&c->sec_body, cont); spv_put(&c->sec_body, merge);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, cont);
+    emit_store(c, iter, emit_binop(c, SpvOpIAdd, c->t_u32, count, const_u32(c, 1)));
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, header);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
+}
+
+/* The caller guarantees entry at lo. Until the furthest pending jump,
+ * guard a complete single-entry interval with one comparison. No guest
+ * block or edge is duplicated. A back edge exits this forward pass. */
+static UINT32 emit_scheduled_range(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
+        const struct cfg_schedule *plan, UINT32 lo, UINT32 hi, UINT32 body, UINT32 depth, UINT32 guards)
+{
+    const struct cfg_step *s = plan->step;
+    UINT32 i, far = lo, b, out, end, merge;
+
+    for (i = lo; i < hi; i = end)
+    {
+        b = plan->order[i];
+        end = s[b].header && b != body ? s[b].end : i + 1;
+        merge = far > i ? emit_cfg_pc_guard(c, b) : 0;
+        if (merge && guards < 16 && end < hi && s[plan->order[end]].first_in >= i)
+        {
+            do ++end; while (end < hi && s[plan->order[end]].first_in >= i);
+            out = emit_scheduled_range(c, cfg, plan, i, end, body, depth, guards + 1);
+        }
+        else if (s[b].header && b != body)
+        {
+            emit_scheduled_loop(c, cfg, plan, b, depth, guards);
+            out = s[b].loop_out;
+        }
+        else
+        {
+            UINT32 take = s[b].succ[0], fall = s[b].succ[1];
+            UINT32 x = s[take].pos, y = s[fall].pos;
+            UINT32 tail = max(x, y), first = min(x, y);
+            bool left = x <= i || x >= s[body].end, right = y <= i || y >= s[body].end;
+
+            c->cur_block_guaranteed = !merge && !guards && !depth;
+            c->cur_block_deferred_barrier = false;
+            if (s[b].count == 2 && body < cfg->num_bbs && left != right)
+            {
+                UINT32 next = alloc_id(c), target = left ? take : fall;
+                UINT32 jump = target == body ? s[body].cont : s[body].merge;
+                UINT32 cond = emit_cfg_block(c, cfg, b, true);
+
+                emit_store(c, c->pc_var, emit_triop(c, SpvOpSelect, c->t_u32, cond, const_u32(c, take), const_u32(c, fall)));
+                spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+                spv_put(&c->sec_body, next); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+                spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+                spv_put(&c->sec_body, cond); spv_put(&c->sec_body, left ? jump : next); spv_put(&c->sec_body, right ? jump : next);
+                spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, next);
+                out = left ? y : x;
+            }
+            else if (s[b].count == 2 && !merge && guards < 16 && first == i + 1
+                    && tail < hi && tail > first && s[plan->order[first]].last_in == i)
+            {
+                UINT32 arm = alloc_id(c), join = alloc_id(c);
+                UINT32 other = s[plan->order[tail]].last_in == i ? alloc_id(c) : join;
+                UINT32 cond = emit_cfg_block(c, cfg, b, true);
+
+                if (other == join) emit_store(c, c->pc_var, const_u32(c, plan->order[tail]));
+                spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+                spv_put(&c->sec_body, join); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+                spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+                spv_put(&c->sec_body, cond); spv_put(&c->sec_body, x == first ? arm : other); spv_put(&c->sec_body, x == first ? other : arm);
+                spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, arm);
+                out = emit_scheduled_range(c, cfg, plan, first, tail, body, depth, guards + 1);
+                end = tail;
+                if (other != join)
+                {
+                    UINT32 alt;
+                    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, join);
+                    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, other);
+                    do ++end; while (end < hi && s[plan->order[end]].first_in >= tail);
+                    alt = emit_scheduled_range(c, cfg, plan, tail, end, body, depth, guards + 1);
+                    out = max(out, alt);
+                }
+                else out = max(out, tail);
+                emit_cfg_end_guard(c, join);
+            }
+            else
+            {
+                emit_cfg_block(c, cfg, b, false);
+                out = s[b].block_out;
+            }
+        }
+        if (merge) emit_cfg_end_guard(c, merge);
+        far = max(far, out);
+    }
+    return far;
+}
+
+static bool emit_cfg_schedule(struct spv_ctx *c, const struct spv_cfg_ctx *cfg)
+{
+    struct cfg_schedule plan;
+    UINT32 b, n = cfg->num_bbs;
+    bool ok = false;
+
+    /* Preserve the original placement of workgroup barriers and hardware
+     * ray traversal. The latter has a separate loop recognizer. Collect all
+     * graph information before allocating IDs or emitting any instructions. */
+    if (c->prog->stage != XS_STAGE_CS || !xs_spv_feature_opt_in("XS_SPV_CS_NATURAL_LOOPS")
+            || c->diag_on || c->rt_enabled
+            || !cfg->forward || !cfg->num_bes || !n || n > 4096
+            || !cfg->bb_in_prov || !cfg->bb_in_vcode || !cfg->bb_reached
+            || getenv("XS_CUT") || getenv("XS_LOOP_LIMIT")) return false;
+    for (b = 0; b < cfg->num_insts; ++b)
+        if (cfg->insts[b].enc == GFX10_ENC_SOPP && cfg->insts[b].op == 0x0au)
+            return false;
+    /* Follow the block table with the emitted order and a DFS stack. */
+    if (!(plan.step = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            (n + 1) * sizeof(*plan.step) + 2 * n * sizeof(UINT32)))) return false;
+    plan.order = (UINT32 *)(plan.step + n + 1);
+    for (b = 0; b < n; ++b)
+    {
+        struct cfg_step *s = &plan.step[b];
+        UINT32 end = cfg_block_succs(cfg, b, s->succ, &s->count);
+
+        if (end < cfg->bb_end_inst[b])
+        {
+            const struct xs_gfx10_inst *in = &cfg->insts[end];
+            if (in->op == 0x02 && s->count != 1) goto done;
+            if (in->op >= 0x04 && in->op <= 0x09 && s->count != 2) goto done;
+        }
+    }
+    if (!cfg_schedule_order(&plan, n, plan.order + n)) goto done;
+    for (b = 0; b < plan.count; ++b)
+        if (!cfg->bb_reached[plan.order[b]]) goto done;
+
+    /* Avoid reducing the limit for any long counter loop recognized in
+     * the original instruction order, even if its blocks moved. */
+    for (b = 0; b < cfg->num_bes; ++b)
+    {
+        bool masked;
+
+        if (cfg_loop_const_trips(cfg, cfg->be_dst[b], cfg->be_src[b],
+                c->cs_mask_mode && c->prog->wave32, &masked) > XS_LOOP_CAP_CS) goto done;
+    }
+
+    ok = true;
+    emit_scheduled_range(c, cfg, &plan, 0, plan.count, n, 0, 0);
+done:
+    HeapFree(GetProcessHeap(), 0, plan.step);
+    return ok;
+}
+
 static void cfg_init_loop_arms(const struct spv_ctx *c, struct spv_cfg_ctx *cfg, enum xs_hw_stage stage)
 {
     UINT32 b, i;
@@ -23351,9 +23697,12 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
-            cfg_init_loop_arms(c, &cfg, prog->stage);
-            emit_cfg_region(c, &cfg, 0, num_bbs, false, 0, 0);
-            if (cfg.arm_preds && cfg.arm_preds != cfg.forward) HeapFree(GetProcessHeap(), 0, cfg.arm_preds);
+            if (!emit_cfg_schedule(c, &cfg))
+            {
+                cfg_init_loop_arms(c, &cfg, prog->stage);
+                emit_cfg_region(c, &cfg, 0, num_bbs, false, 0, 0);
+                if (cfg.arm_preds && cfg.arm_preds != cfg.forward) HeapFree(GetProcessHeap(), 0, cfg.arm_preds);
+            }
             c->cur_inst_flags = 0x0fu;
             c->ana = NULL;
             xs_analysis_free(&ana);

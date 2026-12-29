@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x585343bbu/* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering, hot helper outlining, PS/VS/CS forward branches, wider deferred lane masks incl. mesh/folded-wave64 integer and float writes, three-round pure-arm/switch if-conversion with large-arm gating, scalar retention and load/image/SDWA/DS/FLAT/VOP3C/readfirstlane/VINTRP deferral of lane-local VGPR merges, expanded lane-local opcode set incl. VOP2 pack/f16/co-issue carry and partial-bool-type switch support, entry-block lane mask for compute mask tests, raw VOP1 float-to-int conversion, shared buffer-coordinate dword shifts, wrap-safe ALU shift distribution, default all-stage KHR ballot lowering, observed old-destination liveness with cmpx/saveexec narrowing, bitcast-aware nested-select arm combining gated on block-local condition reuse, select-operand factoring across private same-op select arms, shared-condition select folding and same-condition wrapped-arm collapse, single-use AND/OR nested-select folding, guarded nested-select condition implication, dynamic image copies and scalar mask provenance, single-use non-mesh nested-select arm combining, generic folded-wave64 compute loop form, mesh groups of independent waves run as a loop over one 32-lane host group. */
+#define SHADER_CACHE_VERSION 0x585343bcu/* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering, hot helper outlining, PS/VS/CS forward branches, wider deferred lane masks incl. mesh/folded-wave64 integer and float writes, three-round pure-arm/switch if-conversion with large-arm gating, scalar retention and load/image/SDWA/DS/FLAT/VOP3C/readfirstlane/VINTRP deferral of lane-local VGPR merges, expanded lane-local opcode set incl. VOP2 pack/f16/co-issue carry and partial-bool-type switch support, entry-block lane mask for compute mask tests, raw VOP1 float-to-int conversion, shared buffer-coordinate dword shifts, wrap-safe ALU shift distribution, default all-stage KHR ballot lowering, observed old-destination liveness with cmpx/saveexec narrowing, bitcast-aware nested-select arm combining gated on block-local condition reuse, select-operand factoring across private same-op select arms, shared-condition select folding and same-condition wrapped-arm collapse, single-use AND/OR nested-select folding, guarded nested-select condition implication, dynamic image copies and scalar mask provenance, single-use non-mesh nested-select arm combining, generic folded-wave64 compute loop form, mesh groups of independent waves run as a loop over one 32-lane host group, only what has no effect and can't fault runs ahead of its branch. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */
@@ -526,6 +526,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
         h0 *= 1099511628211ull;
         h1 ^= (UINT64)b[i] + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
     }
+    if (stage == XS_STAGE_CS && xs_spv_feature_opt_in("XS_SPV_CS_NATURAL_LOOPS"))
+        h1 ^= 0x585343534c4f4f01ull;
     *h0_out = h0;
     *h1_out = h1;
 }
@@ -814,6 +816,26 @@ LONG xs_capture_guest_pso(struct xs_pso *p)
     return id;
 }
 
+void xs_observed_gfx_state_init(struct xs_observed_gfx_state *state, const struct xs_pso *p)
+{
+    memset(state, 0, sizeof(*state));
+    state->version = XS_OBSERVED_GFX_VERSION;
+    state->depth_bounds = p->depth_bounds_enable ? 1u : 0u;
+    state->sample_mask = p->gfx_desc.SampleMask;
+    state->num_render_targets = p->gfx_desc.NumRenderTargets;
+    state->ib_strip_cut = (UINT32)p->gfx_desc.IBStripCutValue;
+    state->topology = (UINT32)p->gfx_desc.PrimitiveTopologyType;
+    state->dsv_format = (UINT32)p->gfx_desc.DSVFormat;
+    state->sample_count = p->gfx_desc.SampleDesc.Count;
+    state->sample_quality = p->gfx_desc.SampleDesc.Quality;
+    state->node_mask = p->gfx_desc.NodeMask;
+    state->flags = (UINT32)p->gfx_desc.Flags;
+    memcpy(state->rtv_formats, p->gfx_desc.RTVFormats, sizeof(state->rtv_formats));
+    state->blend = p->gfx_desc.BlendState;
+    state->rasterizer = p->gfx_desc.RasterizerState;
+    state->depth = p->gfx_desc.DepthStencilState;
+}
+
 /* XS_CORPUS_DIR: record a compute or mesh pipeline the worker actually builds.
  * used-pso.jsonl is the replay manifest. used-compute.jsonl stays the compute subset. */
 void xs_capture_observed_pso(struct xs_pso *p)
@@ -822,6 +844,8 @@ void xs_capture_observed_pso(struct xs_pso *p)
     struct xs_observed_gfx_state state;
     char cs_hex[65], ms_hex[65], ps_hex[65], state_hex[65], path[MAX_PATH], line[640];
     const char *dir;
+    UINT64 frame;
+    LONG world;
     int len;
 
     if (!p || !p->dev || !p->dev->capture_used_compute) return;
@@ -832,6 +856,10 @@ void xs_capture_observed_pso(struct xs_pso *p)
     if (p->is_mesh && (!p->ms.data || !p->ms.size)) return;
     if (InterlockedCompareExchange(&p->used_compute_captured, 1, 0)) return;
 
+    /* Sample before waiting on report_cs. This marks the first materialization
+     * request, which can run on a preload worker well before the first draw. */
+    world = InterlockedCompareExchange(&p->dev->in_3d_world, 0, 0);
+    frame = p->dev->dbg_present_count;
     rs = p->rs;
     EnterCriticalSection(&report_cs);
     capture_prepare_dirs(dir);
@@ -854,39 +882,25 @@ void xs_capture_observed_pso(struct xs_pso *p)
         }
         len = snprintf(line, sizeof(line),
                 "{\"kind\":\"cs\",\"cs\":\"%s\",\"rs\":\"%016I64x\",\"node_mask\":%u,\"flags\":%u,"
-                "\"has_root\":%s,\"replay\":true}\n",
+                "\"has_root\":%s,\"replay\":true,\"world\":%ld,\"frame\":%I64u}\n",
                 cs_hex, rs ? rs->blob_hash : 0ull, p->cmp_desc.NodeMask, (UINT)p->cmp_desc.Flags,
-                rs ? "true" : "false");
+                rs ? "true" : "false", world, frame);
     }
     else
     {
         BOOL replay = p->num_input_elems == 0;
         capture_one_blob(dir, p->ms.data, p->ms.size, ms_hex);
         capture_one_blob(dir, p->ps.data, p->ps.size, ps_hex);
-        memset(&state, 0, sizeof(state));
-        state.version = XS_OBSERVED_GFX_VERSION;
-        state.depth_bounds = p->depth_bounds_enable ? 1u : 0u;
-        state.sample_mask = p->gfx_desc.SampleMask;
-        state.num_render_targets = p->gfx_desc.NumRenderTargets;
-        state.ib_strip_cut = (UINT32)p->gfx_desc.IBStripCutValue;
-        state.topology = (UINT32)p->gfx_desc.PrimitiveTopologyType;
-        state.dsv_format = (UINT32)p->gfx_desc.DSVFormat;
-        state.sample_count = p->gfx_desc.SampleDesc.Count;
-        state.sample_quality = p->gfx_desc.SampleDesc.Quality;
-        state.node_mask = p->gfx_desc.NodeMask;
-        state.flags = (UINT32)p->gfx_desc.Flags;
-        memcpy(state.rtv_formats, p->gfx_desc.RTVFormats, sizeof(state.rtv_formats));
-        state.blend = p->gfx_desc.BlendState;
-        state.rasterizer = p->gfx_desc.RasterizerState;
-        state.depth = p->gfx_desc.DepthStencilState;
+        xs_observed_gfx_state_init(&state, p);
         xs_sha256_hex(&state, sizeof(state), state_hex);
         snprintf(path, sizeof(path), "%s\\state\\%s.bin", dir, state_hex);
         write_file_once(path, &state, sizeof(state));
         len = snprintf(line, sizeof(line),
                 "{\"kind\":\"mesh\",\"ms\":\"%s\",\"ps\":\"%s\",\"rs\":\"%016I64x\",\"state\":\"%s\","
-                "\"has_root\":%s,\"input_elems\":%u,\"replay\":%s}\n",
+                "\"has_root\":%s,\"input_elems\":%u,\"replay\":%s,\"world\":%ld,\"frame\":%I64u,\"preload\":%s}\n",
                 ms_hex, ps_hex, rs ? rs->blob_hash : 0ull, state_hex,
-                rs ? "true" : "false", p->num_input_elems, replay ? "true" : "false");
+                rs ? "true" : "false", p->num_input_elems, replay ? "true" : "false", world, frame,
+                xs_mesh_preload_eligible(p) ? "true" : "false");
     }
     if (len > 0 && len < (int)sizeof(line))
     {

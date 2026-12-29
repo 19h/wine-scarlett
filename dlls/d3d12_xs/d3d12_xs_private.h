@@ -1333,6 +1333,7 @@ struct xs_device
     struct xs_large_upload_heap *large_upload_heaps;
     UINT large_upload_heap_count;
     bool large_upload_slabs;
+    struct xs_mesh_plan *mesh_plan;
 };
 void xs_linear_pool_release(struct xs_linear_pool *pool);
 void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size);
@@ -1696,6 +1697,7 @@ struct xs_root_sig
     UINT                       compute_batch_dwords;
     bool                       compute_batch_cbv;
     UINT16                     compute_batch_max_records;
+    struct xs_prepared_mesh   *prepared_meshes;
 };
 
 static inline UINT32 xs_root_push_bytes(const struct xs_root_sig *rs)
@@ -1841,8 +1843,18 @@ struct xs_pso
     UINT32                           table_slot_max[XS_PSO_MAX_TABLES];
     UINT64                           table_slot_mask[XS_PSO_MAX_TABLES][XS_PSO_SLOT_WORDS];
     LONG                             capture_id;
+    struct xs_prepared_mesh         *preload_target;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
+
+void xs_observed_gfx_state_init(struct xs_observed_gfx_state *state, const struct xs_pso *p);
+
+static inline bool xs_mesh_preload_eligible(const struct xs_pso *p)
+{
+    return p->is_mesh && !p->is_compute && p->ms.size && p->rs && p->rs->orig_blob
+            && !p->quad_pixel_mask && !p->num_input_elems && !p->as.size
+            && !p->vs.size && !p->gs.size && !p->hs.size && !p->ds.size && !p->cs.size;
+}
 
 struct xs_fence
 {

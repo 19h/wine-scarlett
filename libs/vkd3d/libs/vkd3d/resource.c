@@ -3499,7 +3499,9 @@ static uint64_t vkd3d_queue_completed_retire_seq(const struct d3d12_device *devi
             ;
         return max(done, prev);
     }
-    return UINT64_MAX;
+    /* A failed query doesn't prove completion. Only trust a previously
+     * published value, as the driver may have overwritten the output. */
+    return __atomic_load_n(&q->retire_completed_seq, __ATOMIC_ACQUIRE);
 }
 
 static bool d3d12_device_capture_retire_fence(const struct d3d12_device *device,
@@ -3691,6 +3693,7 @@ void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force)
             }
             ready = device->retired_view_batches[head];
             device->retired_view_batch_head = (head + 1) % device->retired_view_batches_size;
+            __atomic_store_n(&device->retired_view_count, device->retired_view_count - ready.view_count, __ATOMIC_RELEASE);
             __atomic_store_n(&device->retired_view_batch_count, device->retired_view_batch_count - 1, __ATOMIC_RELEASE);
             vkd3d_mutex_unlock(&device->retired_views_mutex);
 
@@ -3815,7 +3818,7 @@ static void vkd3d_desc_cache_unpin(struct vkd3d_desc_object_cache *cache, struct
 }
 
 static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
-        void **views, size_t view_count, size_t views_size)
+        void **views, size_t view_count, size_t views_size, bool defer)
 {
     struct vkd3d_retire_fence fence;
     size_t j, tail;
@@ -3826,10 +3829,12 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
         return;
     }
 
-    if (d3d12_device_has_pending_retirements(device))
+    if (!defer && d3d12_device_has_pending_retirements(device))
         d3d12_device_drain_retired_views(device, false);
 
-    if (!d3d12_device_capture_retire_fence(device, &fence))
+    /* Capture the queue positions at publication even when another thread
+     * will release the references. A fence with no queues is ready now. */
+    if (!d3d12_device_capture_retire_fence(device, &fence) && !defer)
     {
         for (j = 0; j < view_count; ++j)
             vkd3d_view_decref(views[j], device);
@@ -3855,6 +3860,7 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
         b->view_count = view_count;
         b->views_size = views_size;
         b->fence = fence;
+        __atomic_store_n(&device->retired_view_count, device->retired_view_count + view_count, __ATOMIC_RELEASE);
         __atomic_store_n(&device->retired_view_batch_count, device->retired_view_batch_count + 1, __ATOMIC_RELEASE);
     }
     vkd3d_mutex_unlock(&device->retired_views_mutex);
@@ -3862,7 +3868,7 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
 
 void d3d12_device_retire_flushed_views(struct d3d12_device *device, void **views, size_t view_count)
 {
-    d3d12_device_retire_flushed_views_sized(device, views, view_count, view_count);
+    d3d12_device_retire_flushed_views_sized(device, views, view_count, view_count, false);
 }
 
 void d3d12_device_retired_views_cleanup(struct d3d12_device *device)
@@ -4369,13 +4375,7 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
         d3d12_desc_publish_group_batch();
     d3d12_heap_detach_displaced_views(descriptor_heap, &flushed_views, &flushed_view_count, &flushed_views_size);
     if ((i = vkd3d_atomic_exchange_u32(&descriptor_heap->dirty_list_head, UINT_MAX)) == UINT_MAX)
-    {
-        if (flushed_view_count)
-            d3d12_device_retire_flushed_views_sized(device, flushed_views, flushed_view_count, flushed_views_size);
-        else if (d3d12_device_has_pending_retirements(device))
-            d3d12_device_drain_retired_views(device, false);
-        return;
-    }
+        goto retire;
 
     writes.heap = descriptor_heap;
     writes.count = 0;
@@ -4419,9 +4419,14 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
     }
 
     descriptor_writes_flush(&writes, device);
+
+retire:
+    /* With Scarlett tables the caller services the queue after unlocking
+     * all heaps. Keep publication synchronous, including the last write. */
     if (flushed_view_count)
-        d3d12_device_retire_flushed_views_sized(device, flushed_views, flushed_view_count, flushed_views_size);
-    else if (d3d12_device_has_pending_retirements(device))
+        d3d12_device_retire_flushed_views_sized(device, flushed_views, flushed_view_count,
+                flushed_views_size, d3d12_device_defer_retirements(device));
+    else if (!d3d12_device_defer_retirements(device) && d3d12_device_has_pending_retirements(device))
         d3d12_device_drain_retired_views(device, false);
 }
 
@@ -7011,7 +7016,7 @@ static ULONG STDMETHODCALLTYPE d3d12_descriptor_heap_Release(ID3D12DescriptorHea
                     d3d12_heap_detach_displaced_views(heap, &flushed_views, &flushed_view_count, &flushed_views_size);
                     if (flushed_view_count)
                         d3d12_device_retire_flushed_views_sized(device, flushed_views,
-                                flushed_view_count, flushed_views_size);
+                                flushed_view_count, flushed_views_size, false);
                 }
 
                 break;

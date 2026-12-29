@@ -2073,6 +2073,7 @@ struct d3d12_device
     struct vkd3d_mutex worker_wake_mutex;
     struct vkd3d_cond worker_cond;
     bool worker_pending;
+    bool worker_retire;
     bool worker_should_exit;
     unsigned int worker_notify_count;
 
@@ -2169,6 +2170,7 @@ struct d3d12_device
     struct vkd3d_retired_view_batch *retired_view_batches;
     size_t retired_view_batch_head;
     size_t retired_view_batch_count;
+    size_t retired_view_count;
     size_t retired_view_batches_size;
     struct vkd3d_retired_gpu_backing *retired_gpu_backings;
     size_t retired_gpu_backing_head;
@@ -2180,6 +2182,11 @@ struct d3d12_device
 
 #define VKD3D_MAX_RETIRE_QUEUES 7u
 
+static inline bool d3d12_device_defer_retirements(const struct d3d12_device *device)
+{
+    return device->scarlett_descriptor_tables && device->vk_info.KHR_timeline_semaphore;
+}
+
 static inline bool d3d12_device_has_pending_retirements(const struct d3d12_device *device)
 {
     return __atomic_load_n(&device->retired_view_batch_count, __ATOMIC_ACQUIRE) != 0
@@ -2190,6 +2197,7 @@ void d3d12_device_retire_flushed_views(struct d3d12_device *device, void **views
 void d3d12_device_retire_gpu_backing(struct d3d12_device *device,
         VkImage vk_image, VkBuffer vk_buffer, VkDeviceMemory vk_memory, bool unmap);
 void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force);
+void d3d12_device_schedule_retirements(struct d3d12_device *device);
 void d3d12_device_retired_views_cleanup(struct d3d12_device *device);
 
 void d3d12_device_invalidate_fb_cache_view(struct d3d12_device *device, VkImageView view);

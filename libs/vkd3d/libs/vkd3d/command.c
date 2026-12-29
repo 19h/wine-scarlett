@@ -507,9 +507,19 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_queue *object;
     const char *intervals = getenv("VKD3D_QUEUE_INTERVALS");
+    VkResult vr;
 
     if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
+
+    /* A queue missing its completion timeline would be invisible to
+     * descriptor and allocation retirement on a timeline device. */
+    if (device->vk_info.KHR_timeline_semaphore
+            && (vr = vkd3d_create_timeline_semaphore(device, 0, &object->retire_timeline)) < 0)
+    {
+        vkd3d_free(object);
+        return hresult_from_vk_result(vr);
+    }
 
     vkd3d_mutex_init(&object->mutex);
     object->checkpoint_history = NULL;
@@ -533,15 +543,11 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
     object->sparse_execute_signaled = false;
     object->sparse_failed = false;
 
-    object->retire_timeline = VK_NULL_HANDLE;
     object->retire_next_seq = 0;
     object->retire_inflight_seq = 0;
     object->retire_completed_seq = 0;
     object->retire_enqueued_execs = 0;
     object->retire_submitted_execs = 0;
-    if (device->vk_info.KHR_timeline_semaphore
-            && vkd3d_create_timeline_semaphore(device, 0, &object->retire_timeline) < 0)
-        object->retire_timeline = VK_NULL_HANDLE;
 
     object->vk_family_index = family_index;
     object->vk_queue_flags = properties->queueFlags;
@@ -4478,6 +4484,8 @@ static void command_list_add_descriptor_heap(struct d3d12_command_list *list, st
             vkd3d_mutex_lock(&heap->vk_sets_mutex);
             d3d12_desc_flush_vk_heap_updates_locked(heap, list->device);
             vkd3d_mutex_unlock(&heap->vk_sets_mutex);
+            if (d3d12_device_defer_retirements(list->device))
+                d3d12_device_schedule_retirements(list->device);
             return;
         }
         list->descriptor_heaps[list->descriptor_heap_count++] = heap;
@@ -12046,8 +12054,8 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
                     (uintptr_t)command_lists[i], cmd_list->checkpoint_operations};
         }
     }
-    if (!flushed_heap_count && d3d12_device_has_pending_retirements(queue->device))
-        d3d12_device_drain_retired_views(queue->device, false);
+    if (!flushed_heap_count || d3d12_device_defer_retirements(queue->device))
+        d3d12_device_schedule_retirements(queue->device);
 
     for (i = 0; i < wait_count; ++i)
     {

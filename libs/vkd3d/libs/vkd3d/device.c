@@ -7689,34 +7689,41 @@ static void *device_worker_main(void *arg)
     vkd3d_mutex_lock(&device->worker_wake_mutex);
     for (;;)
     {
-        while (!device->worker_pending && !device->worker_should_exit)
+        bool publish;
+
+        while (!device->worker_pending && !device->worker_retire && !device->worker_should_exit)
             vkd3d_cond_wait(&device->worker_cond, &device->worker_wake_mutex);
         if (device->worker_should_exit)
             break;
-        device->worker_pending = false;
+        publish = device->worker_pending;
+        __atomic_store_n(&device->worker_pending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&device->worker_retire, false, __ATOMIC_RELEASE);
         vkd3d_mutex_unlock(&device->worker_wake_mutex);
 
-        /* Don't hold the notification lock across descriptor publication.
-         * A producer can queue the next flush while this one is running. */
-        TRACE("Publishing pending descriptor heap writes for device %p.\n", device);
-        vkd3d_mutex_lock(&device->worker_mutex);
-        for (i = 0; i < device->heap_count; ++i)
+        /* Don't start a second publication in the middle of a write batch
+         * just because an earlier submission requested retirement. */
+        if (publish)
         {
-            /* Move publication ahead of the synchronous flush at submission,
-             * without blocking on vk_sets_mutex if the submit thread is already flushing. */
-            heap = device->heaps[i];
-            if (__atomic_load_n(&heap->dirty_list_head, __ATOMIC_ACQUIRE) == UINT_MAX
-                    && !__atomic_load_n(&heap->displaced_views_count, __ATOMIC_ACQUIRE))
-                continue;
-            if (!vkd3d_mutex_trylock(&heap->vk_sets_mutex))
-                continue;
-            d3d12_desc_flush_vk_heap_updates_locked(heap, device);
-            vkd3d_mutex_unlock(&heap->vk_sets_mutex);
+            TRACE("Publishing pending descriptor heap writes for device %p.\n", device);
+            vkd3d_mutex_lock(&device->worker_mutex);
+            for (i = 0; i < device->heap_count; ++i)
+            {
+                /* The submit thread can already be flushing this heap. */
+                heap = device->heaps[i];
+                if (__atomic_load_n(&heap->dirty_list_head, __ATOMIC_ACQUIRE) == UINT_MAX
+                        && !__atomic_load_n(&heap->displaced_views_count, __ATOMIC_ACQUIRE))
+                    continue;
+                if (!vkd3d_mutex_trylock(&heap->vk_sets_mutex))
+                    continue;
+                d3d12_desc_flush_vk_heap_updates_locked(heap, device);
+                vkd3d_mutex_unlock(&heap->vk_sets_mutex);
+            }
+            vkd3d_mutex_unlock(&device->worker_mutex);
         }
+
+        /* Displaced views own their backing independently of the heaps. */
         if (d3d12_device_has_pending_retirements(device))
             d3d12_device_drain_retired_views(device, false);
-
-        vkd3d_mutex_unlock(&device->worker_mutex);
         vkd3d_mutex_lock(&device->worker_wake_mutex);
     }
 
@@ -7787,6 +7794,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     {
         memset(&device->worker_thread, 0, sizeof(device->worker_thread));
         device->worker_pending = false;
+        device->worker_retire = false;
         device->worker_should_exit = false;
         vkd3d_mutex_init(&device->worker_mutex);
         vkd3d_mutex_init(&device->worker_wake_mutex);
@@ -7837,6 +7845,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->retired_view_batches = NULL;
     device->retired_view_batch_head = 0;
     device->retired_view_batch_count = 0;
+    device->retired_view_count = 0;
     device->retired_view_batches_size = 0;
     device->retired_gpu_backings = NULL;
     device->retired_gpu_backing_head = 0;
@@ -7992,17 +8001,35 @@ void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descr
     descriptor_write_batch = batch;
 }
 
-static void d3d12_device_wake_descriptor_worker(struct d3d12_device *device)
+static void d3d12_device_wake_descriptor_worker(struct d3d12_device *device, bool *pending)
 {
-    if (__atomic_load_n(&device->worker_pending, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(pending, __ATOMIC_ACQUIRE))
         return;
     vkd3d_mutex_lock(&device->worker_wake_mutex);
-    if (!device->worker_pending)
+    if (!*pending)
     {
-        __atomic_store_n(&device->worker_pending, true, __ATOMIC_RELEASE);
+        __atomic_store_n(pending, true, __ATOMIC_RELEASE);
         vkd3d_cond_signal(&device->worker_cond);
     }
     vkd3d_mutex_unlock(&device->worker_wake_mutex);
+}
+
+void d3d12_device_schedule_retirements(struct d3d12_device *device)
+{
+    if (!d3d12_device_has_pending_retirements(device))
+        return;
+
+    /* A large descriptor stream can outpace the worker. Help reclaim
+     * completed batches outside the publication locks once the queued
+     * view pointers alone occupy 2 MiB on a 64-bit host. Neither path
+     * waits for the GPU or changes which submission owns the views. */
+    if (d3d12_device_defer_retirements(device)
+            && __atomic_load_n(&device->retired_view_count, __ATOMIC_ACQUIRE) < 256 * 1024
+            && __atomic_load_n(&device->retired_view_batch_count, __ATOMIC_ACQUIRE) < 1024
+            && __atomic_load_n(&device->retired_gpu_backing_count, __ATOMIC_ACQUIRE) < 1024)
+        d3d12_device_wake_descriptor_worker(device, &device->worker_retire);
+    else
+        d3d12_device_drain_retired_views(device, false);
 }
 
 void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch)
@@ -8054,7 +8081,7 @@ void d3d12_device_notify_descriptor_write(struct d3d12_device *device)
             return;
     }
 
-    d3d12_device_wake_descriptor_worker(device);
+    d3d12_device_wake_descriptor_worker(device, &device->worker_pending);
 }
 
 void d3d12_device_remove_descriptor_heap(struct d3d12_device *device, struct d3d12_descriptor_heap *heap)

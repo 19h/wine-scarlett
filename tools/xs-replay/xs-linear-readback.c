@@ -215,7 +215,7 @@ static int run_batch(HMODULE dll, struct xs_device *device, void *queue, ID3D12F
     CHECK(METHOD(device, 27, committed_fn)(device, &heap, 0, &buf, D3D12_RESOURCE_STATE_GENERIC_READ,
             NULL, IID_XS(Resource), (void **)&upload));
     CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&data));
-    for (i = 0; i < COUNT; ++i) memset(data + i * SIZE, i + 1, SIZE);
+    for (i = 0; i < COUNT; ++i) memset(data + i * SIZE, i + value, SIZE);
     ID3D12Resource_Unmap(upload, 0, NULL);
     src.pResource = upload;
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -254,7 +254,7 @@ static int run_batch(HMODULE dll, struct xs_device *device, void *queue, ID3D12F
     for (i = 0; i < COUNT; ++i)
     {
         for (j = 0; j < STRIDE; ++j)
-            EXPECT(guest[i * STRIDE + j] == (i != 2 && j < SIZE && j % ROW < image.Width * 4 ? i + 1 : 0xa5));
+            EXPECT(guest[i * STRIDE + j] == (i != 2 && j < SIZE && j % ROW < image.Width * 4 ? i + value : 0xa5));
         IUnknown_Release((IUnknown *)textures[i]);
     }
     CloseHandle(event);
@@ -279,6 +279,7 @@ int main(void)
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, IID_XS(Fence), (void **)&fence));
     for (pass = 1; pass <= 9; ++pass) EXPECT(!run(dll, device, queue, fence, pass));
     EXPECT(!run_batch(dll, device, queue, fence, pass));
+    EXPECT(!run_batch(dll, device, queue, fence, pass + 1));
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)queue);
     IUnknown_Release((IUnknown *)device);

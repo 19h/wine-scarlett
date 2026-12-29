@@ -32,6 +32,7 @@ struct test_device
     UINT view_inc, sampler_inc;
     void (__cdecl *begin_batch)(ID3D12Device *, struct descriptor_write_batch *);
     void (__cdecl *end_batch)(struct descriptor_write_batch *);
+    void (__cdecl *set_group_batch)(ID3D12DescriptorHeap *);
 };
 
 static int finish_submit(struct test_device *d)
@@ -68,6 +69,7 @@ static UINT heap_slot(UINT i)
 struct writer
 {
     struct test_device *d;
+    ID3D12DescriptorHeap *heap;
     D3D12_CPU_DESCRIPTOR_HANDLE dst_view, dst_sampler, views[3], samplers[2];
     D3D12_GPU_VIRTUAL_ADDRESS constants;
     UINT pass, first, stride;
@@ -79,6 +81,9 @@ static DWORD WINAPI write_descriptors(void *arg)
     const struct writer *w = arg;
     UINT i;
 
+    /* Exercise both explicit group publication and ordinary writes with
+     * sequential and interleaved producers. Leave the sampler heap unbatched. */
+    if (w->pass & 2) w->d->set_group_batch(w->heap);
     for (i = w->first; i < SLOTS; i += w->stride)
     {
         UINT logical = w->ordered ? i : (41 * i) % SLOTS, slot = heap_slot(logical);
@@ -98,6 +103,7 @@ static DWORD WINAPI write_descriptors(void *arg)
         ID3D12Device_CopyDescriptorsSimple(w->d->device, 1, view, w->views[variant], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         ID3D12Device_CopyDescriptorsSimple(w->d->device, 1, sampler, w->samplers[filter], D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     }
+    if (w->pass & 2) w->d->set_group_batch(NULL);
     return 0;
 }
 
@@ -177,6 +183,7 @@ static int test_publication(struct test_device *d, ID3D12Resource *const *textur
 
     table = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heaps[0]);
     table_sampler = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heaps[1]);
+    writers[0].heap = heaps[0];
     writers[0].dst_view = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heaps[0]);
     writers[0].dst_sampler = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heaps[1]);
     writers[0].views[0] = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(src[0]);
@@ -281,12 +288,17 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
             "[numthreads(1,1,1)] void main() { result.Store(0, asuint(tex[uint2(0, 0)])); }\n";
     static const char texel_code[] = "RWBuffer<float> tex : register(u1); RWByteAddressBuffer result : register(u0);\n"
             "[numthreads(1,1,1)] void main() { result.Store(0, asuint(tex[0])); }\n";
+    static const char cbv_code[] = "cbuffer Marker : register(b0) { float tag; }; RWByteAddressBuffer result : register(u0);\n"
+            "[numthreads(1,1,1)] void main() { result.Store(0, asuint(tag)); }\n";
+    const BOOL cbv = !strcmp(mode, "--cbv-group");
+    const BOOL group = cbv || !strcmp(mode, "--group");
     const BOOL texel = !strncmp(mode, "--texel-uav", sizeof("--texel-uav") - 1);
     const BOOL storage = texel || !strcmp(mode, "--storage");
     const BOOL bulk = !strcmp(mode, "--storage") || !strcmp(mode, "--bulk") || !strcmp(mode, "--texel-uav");
     const UINT stride = !strcmp(mode, "--spread") ? 32 : 1;
     const BOOL sparse = !strcmp(mode, "--sparse");
-    const D3D12_DESCRIPTOR_RANGE range = {storage ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+    const D3D12_DESCRIPTOR_RANGE range = {cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV
+            : storage ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             1, storage ? 1 : 0, 0, 0};
     const D3D12_ROOT_PARAMETER params[] = {
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}},
@@ -301,6 +313,8 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
     D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * count};
     D3D12_CPU_DESCRIPTOR_HANDLE first_src, first_dst;
     ID3D12DescriptorHeap *src, *dst;
+    ID3D12Resource *constants = NULL;
+    D3D12_GPU_VIRTUAL_ADDRESS address = 0;
     ID3D12Resource *output, *readback;
     ID3D12RootSignature *root;
     ID3D12PipelineState *pipeline;
@@ -311,13 +325,29 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
     float *result;
 
     EXPECT(count && !(count & (count - 1)) && count <= 32768 && QueryPerformanceFrequency(&frequency));
+    if (cbv)
+    {
+        const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+        D3D12_RESOURCE_DESC data = buffer;
+
+        data.Width = 2 * count * D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+        data.Flags = 0;
+        CHECK(ID3D12Device_CreateCommittedResource(d->device, &up, 0, &data, D3D12_RESOURCE_STATE_GENERIC_READ,
+                NULL, &IID_ID3D12Resource, (void **)&constants));
+        CHECK(ID3D12Resource_Map(constants, 0, NULL, (void **)&result));
+        for (i = 0; i < 2 * count; ++i)
+            result[i * D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT / sizeof(float)] = (float)(i + 1);
+        ID3D12Resource_Unmap(constants, 0, NULL);
+        address = ID3D12Resource_GetGPUVirtualAddress(constants);
+        desc.NumDescriptors = 1;
+    }
     CHECK(ID3D12Device_CreateDescriptorHeap(d->device, &desc, &IID_ID3D12DescriptorHeap, (void **)&src));
     desc.NumDescriptors = sparse ? 999936 : count * stride;
     desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     CHECK(ID3D12Device_CreateDescriptorHeap(d->device, &desc, &IID_ID3D12DescriptorHeap, (void **)&dst));
     first_src = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(src);
     first_dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(dst);
-    for (i = 0; i < 2 * count; ++i)
+    for (i = 0; !cbv && i < 2 * count; ++i)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE handle = {first_src.ptr + i * d->view_inc};
 
@@ -337,7 +367,8 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
     buffer.Flags = 0;
     CHECK(ID3D12Device_CreateCommittedResource(d->device, &down, 0, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, &IID_ID3D12Resource, (void **)&readback));
-    if (create_pipeline(d, &root_desc, texel ? texel_code : storage ? storage_code : code, &root, &pipeline)) return 3;
+    if (create_pipeline(d, &root_desc, cbv ? cbv_code : texel ? texel_code : storage ? storage_code : code, &root, &pipeline))
+        return 3;
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&result));
 
     d->begin_batch(d->device, &batch);
@@ -345,8 +376,10 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
     {
         D3D12_CPU_DESCRIPTOR_HANDLE bank = {first_src.ptr + (pass % 2) * count * d->view_inc};
         D3D12_GPU_DESCRIPTOR_HANDLE table = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(dst);
-        const UINT slot = texel ? (97 * pass) & (count - 1) : 0;
-        const float expected = texel ? texel_value(pass % 2, slot) : pass % 2 ? 0.25f : 0.5f;
+        const UINT slot = texel || cbv ? (97 * pass) & (count - 1) : 0;
+        const UINT first = (pass % 2) * count;
+        const float expected = cbv ? (float)(first + ((193 * slot) & (count - 1)) + 1)
+                : texel ? texel_value(pass % 2, slot) : pass % 2 ? 0.25f : 0.5f;
 
         table.ptr += slot * d->view_inc;
         CHECK(ID3D12CommandAllocator_Reset(d->allocator));
@@ -365,7 +398,21 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
         ID3D12GraphicsCommandList_ResourceBarrier(d->list, 1, &barrier);
         CHECK(ID3D12GraphicsCommandList_Close(d->list));
         QueryPerformanceCounter(&before);
-        if (bulk) ID3D12Device_CopyDescriptorsSimple(d->device, count, first_dst, bank, desc.Type);
+        if (group) d->set_group_batch(dst);
+        if (cbv)
+        {
+            /* New immutable payloads for all slots, including after the first
+             * bank and its displaced descriptors have been recycled. */
+            for (i = 0; i < count; ++i)
+            {
+                UINT row = first + ((193 * i) & (count - 1));
+                D3D12_CONSTANT_BUFFER_VIEW_DESC view = {address + 256 * row, 256};
+                D3D12_CPU_DESCRIPTOR_HANDLE to = {first_dst.ptr + i * d->view_inc};
+
+                ID3D12Device_CreateConstantBufferView(d->device, &view, to);
+            }
+        }
+        else if (bulk) ID3D12Device_CopyDescriptorsSimple(d->device, count, first_dst, bank, desc.Type);
         else for (i = 0; i < count; ++i)
         {
             UINT slot = (193 * i) & (count - 1);
@@ -374,6 +421,7 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
 
             ID3D12Device_CopyDescriptorsSimple(d->device, 1, to, from, desc.Type);
         }
+        if (group) d->set_group_batch(NULL);
         QueryPerformanceCounter(&written);
         ID3D12CommandQueue_ExecuteCommandLists(d->queue, 1, (ID3D12CommandList *const *)&d->list);
         QueryPerformanceCounter(&submitted);
@@ -391,7 +439,7 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
     }
     d->end_batch(&batch);
     printf("%u %s slots, %.3f ms CPU write and %.3f ms CPU submit over %u warm passes.\n", count,
-            texel ? "storage texel" : "image",
+            cbv ? "CBV" : texel ? "storage texel" : "image",
             1000.0 * write_ticks / (frequency.QuadPart * (PASSES - WARMUP)),
             1000.0 * submit_ticks / (frequency.QuadPart * (PASSES - WARMUP)), PASSES - WARMUP);
     ID3D12Resource_Unmap(readback, 0, NULL);
@@ -401,6 +449,7 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *resour
     ID3D12RootSignature_Release(root);
     ID3D12DescriptorHeap_Release(dst);
     ID3D12DescriptorHeap_Release(src);
+    if (constants) ID3D12Resource_Release(constants);
     return 0;
 }
 
@@ -430,7 +479,8 @@ int main(int argc, char **argv)
     CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&d.device));
     d.begin_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_begin_descriptor_write_batch");
     d.end_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_end_descriptor_write_batch");
-    EXPECT(d.begin_batch && d.end_batch);
+    d.set_group_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_set_descriptor_group_batch");
+    EXPECT(d.begin_batch && d.end_batch && d.set_group_batch);
     CHECK(ID3D12Device_CreateCommandQueue(d.device, &queue_desc, &IID_ID3D12CommandQueue, (void **)&d.queue));
     CHECK(ID3D12Device_CreateCommandAllocator(d.device, D3D12_COMMAND_LIST_TYPE_DIRECT,
             &IID_ID3D12CommandAllocator, (void **)&d.allocator));

@@ -615,9 +615,12 @@ by reading back copies after queue completion. The fence case also checks
 that a busy quarter did not advance its generation.
 
 Run `xs-native-srv-parity.exe --mirror-spills` to fragment all four quarters
-and force 64 multi-page views into separate overflow buffers. The test
+and force 64 multi-page views into disjoint overflow slices. The test
 interleaves them with native SRVs and checks that rebinding in reverse order
-preserves each backing address and view extent.
+preserves each backing address and view extent. It collects the upload
+buffers during binding, changes overlapping guest ranges after Close and
+compares every byte of the GPU copies on two submissions. It also reports
+the number of backing buffers so individual allocation fallback is visible.
 
 Run `xs-native-srv-parity.exe --stage-layout` and `--read-layout` to
 check all 16 four-page visibility patterns, invalidation of an empty
@@ -1740,9 +1743,10 @@ attempt, including rejected mappings.
 
 Use the matching private header to build the fixture with the queue fixture's
 compiler flags. Run it on the software runner with two host queues.
-The 67-image case crosses the VA journal and multiple transfer batches.
-It checks row padding, images already in copy-source state, and a temporary
-alias that must suppress exactly one publication.
+The 67-image case crosses the VA journal, multiple readback blocks and
+transfer batches. It checks row padding, images already in copy-source
+state and a temporary alias that must suppress exactly one publication.
+It repeats with different contents after completion to check slot reuse.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \

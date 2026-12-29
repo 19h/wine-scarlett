@@ -7426,7 +7426,13 @@ static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *li
 
     if (!d3d12_command_allocator_get_root_buffer_view(list->allocator, gpu_address,
             root_parameter->parameter_type, &vk_buffer_view))
+    {
+        /* Returning with the previous descriptor still bound would let later
+         * commands read or write an unrelated resource. */
+        d3d12_command_list_mark_as_invalid(list, "Failed to bind root buffer %u at %#"PRIx64".",
+                index, gpu_address);
         return;
+    }
 
     if (vk_info->KHR_push_descriptor)
     {
@@ -11947,12 +11953,12 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
     {
         cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
 
-        if (cmd_list->is_recording)
+        if (cmd_list->is_recording || !cmd_list->is_valid)
         {
             if (target_vq)
                 __atomic_add_fetch(&target_vq->retire_submitted_execs, 1, __ATOMIC_RELEASE);
             d3d12_device_mark_as_removed(queue->device, DXGI_ERROR_INVALID_CALL,
-                    "Command list %p is in recording state.", command_lists[i]);
+                    "Command list %p was not closed successfully.", command_lists[i]);
             vkd3d_free(buffers);
             return DXGI_ERROR_INVALID_CALL;
         }

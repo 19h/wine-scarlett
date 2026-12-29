@@ -3165,6 +3165,7 @@ static void *vkd3d_desc_object_cache_get(struct vkd3d_desc_object_cache *cache)
             return NULL;
         }
 
+        memset(block->pinned, 0, sizeof(block->pinned));
         storage = (uint8_t *)align((uintptr_t)block->storage, 64);
         for (i = 0; i < ARRAY_SIZE(block->items); ++i)
             block->items[i] = &storage[i * cache->size];
@@ -3735,6 +3736,84 @@ void d3d12_device_drain_retired_views(struct d3d12_device *device, bool force)
     }
 }
 
+/* Failure to grow a retirement array must not release a view while a
+ * publisher or the GPU can still read it. Keep one reference per object
+ * in its allocation block until device teardown. The free pointer arrays
+ * are shuffled between blocks, so identify objects by storage address. */
+static bool vkd3d_desc_cache_pin(struct vkd3d_desc_object_cache *cache, void *object)
+{
+    struct vkd3d_desc_cache_block *block, *lists[2];
+    unsigned int i, index;
+    uintptr_t offset;
+    bool pinned;
+    uint64_t bit;
+
+    C_ASSERT(ARRAY_SIZE(block->items) == 64 * ARRAY_SIZE(block->pinned));
+    vkd3d_mutex_lock(&cache->mutex);
+    lists[0] = cache->available;
+    lists[1] = cache->empty;
+    for (i = 0; i < ARRAY_SIZE(lists); ++i)
+    {
+        for (block = lists[i]; block; block = block->next)
+        {
+            offset = (uintptr_t)object - align((uintptr_t)block->storage, 64);
+            if (offset >= ARRAY_SIZE(block->items) * cache->size)
+                continue;
+            VKD3D_ASSERT(!(offset % cache->size));
+            index = offset / cache->size;
+            bit = UINT64_C(1) << (index % 64);
+            if (!block->pinned[0] && !block->pinned[1])
+            {
+                block->pinned_next = cache->pinned;
+                cache->pinned = block;
+            }
+            pinned = !!(block->pinned[index / 64] & bit);
+            block->pinned[index / 64] |= bit;
+            vkd3d_mutex_unlock(&cache->mutex);
+            return !pinned;
+        }
+    }
+    vkd3d_mutex_unlock(&cache->mutex);
+    ERR("Descriptor %p has no allocation block. Retaining its reference.\n", object);
+    return true;
+}
+
+static void d3d12_device_pin_displaced_views(struct d3d12_device *device, void * const *views, size_t count)
+{
+    struct vkd3d_desc_object_cache *cache;
+    struct vkd3d_desc_header *header;
+    size_t i;
+
+    WARN("Retaining %zu displaced descriptors after allocation failure.\n", count);
+    for (i = 0; i < count; ++i)
+    {
+        header = views[i];
+        if (__atomic_load_n(&header->refcount, __ATOMIC_RELAXED) == VKD3D_VIEW_REFCOUNT_IMMORTAL)
+            continue;
+        cache = header->magic == VKD3D_DESCRIPTOR_MAGIC_CBV || header->vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                ? &device->cbuffer_desc_cache : &device->view_desc_cache;
+        if (!vkd3d_desc_cache_pin(cache, header))
+            vkd3d_view_decref(header, device);
+    }
+}
+
+static void vkd3d_desc_cache_unpin(struct vkd3d_desc_object_cache *cache, struct d3d12_device *device)
+{
+    struct vkd3d_desc_cache_block *block;
+    unsigned int i;
+
+    /* Returning a view to the cache may move its block between free lists. */
+    while ((block = cache->pinned))
+    {
+        uint8_t *storage = (uint8_t *)align((uintptr_t)block->storage, 64);
+
+        cache->pinned = block->pinned_next;
+        for (i = 0; i < ARRAY_SIZE(block->items); ++i)
+            if (block->pinned[i / 64] & (UINT64_C(1) << (i % 64)))
+                vkd3d_view_decref(storage + i * cache->size, device);
+    }
+}
+
 static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
         void **views, size_t view_count, size_t views_size)
 {
@@ -3764,13 +3843,8 @@ static void d3d12_device_retire_flushed_views_sized(struct d3d12_device *device,
     if (!vkd3d_retire_reserve((void **)&device->retired_view_batches, &device->retired_view_batches_size,
             device->retired_view_batch_head, device->retired_view_batch_count, sizeof(*device->retired_view_batches), &tail))
     {
-        const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-
         vkd3d_mutex_unlock(&device->retired_views_mutex);
-        if (d3d12_device_removed_reason(device) == S_OK)
-            VK_CALL(vkDeviceWaitIdle(device->vk_device));
-        for (j = 0; j < view_count; ++j)
-            vkd3d_view_decref(views[j], device);
+        d3d12_device_pin_displaced_views(device, views, view_count);
         vkd3d_free(views);
         return;
     }
@@ -3795,8 +3869,11 @@ void d3d12_device_retired_views_cleanup(struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
-    if (d3d12_device_has_pending_retirements(device) && d3d12_device_removed_reason(device) == S_OK)
+    if ((d3d12_device_has_pending_retirements(device) || device->view_desc_cache.pinned
+            || device->cbuffer_desc_cache.pinned) && d3d12_device_removed_reason(device) == S_OK)
         VK_CALL(vkDeviceWaitIdle(device->vk_device));
+    vkd3d_desc_cache_unpin(&device->view_desc_cache, device);
+    vkd3d_desc_cache_unpin(&device->cbuffer_desc_cache, device);
     d3d12_device_drain_retired_views(device, true);
     vkd3d_free(device->retired_view_batches);
     device->retired_view_batches = NULL;
@@ -3813,8 +3890,6 @@ void d3d12_device_retired_views_cleanup(struct d3d12_device *device)
 static void d3d12_heap_push_displaced_views(struct d3d12_descriptor_heap *heap,
         void * const *views, size_t count, struct d3d12_device *device)
 {
-    size_t i;
-
     if (!count)
         return;
     vkd3d_mutex_lock(&heap->displaced_views_mutex);
@@ -3830,12 +3905,12 @@ static void d3d12_heap_push_displaced_views(struct d3d12_descriptor_heap *heap,
         }
         vkd3d_mutex_unlock(&device->retired_views_mutex);
     }
-    if (!vkd3d_array_reserve((void **)&heap->displaced_views, &heap->displaced_views_size,
+    if (count > SIZE_MAX - heap->displaced_views_count
+            || !vkd3d_array_reserve((void **)&heap->displaced_views, &heap->displaced_views_size,
             heap->displaced_views_count + count, sizeof(*heap->displaced_views)))
     {
         vkd3d_mutex_unlock(&heap->displaced_views_mutex);
-        for (i = 0; i < count; ++i)
-            vkd3d_view_decref(views[i], device);
+        d3d12_device_pin_displaced_views(device, views, count);
         return;
     }
     memcpy(heap->displaced_views + heap->displaced_views_count, views, count * sizeof(*views));
@@ -3874,10 +3949,8 @@ struct descriptor_writes
     VkDescriptorBufferInfo vk_buffer_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkBufferView vk_texel_buffer_views[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkWriteDescriptorSet vk_descriptor_writes[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE * 2];
-    void *held_refs[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     unsigned int count;
     unsigned int slot_count;
-    unsigned int held_ref_count;
 };
 
 static const VkDescriptorImageInfo null_sampled_images[4096] =
@@ -3958,19 +4031,16 @@ static unsigned int project_sampled_images(struct descriptor_writes *writes)
 static void descriptor_writes_flush(struct descriptor_writes *writes, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    unsigned int i, total;
+    unsigned int total;
 
     if (writes->count)
     {
-        TRACE("Publishing %u Vulkan descriptor writes with %u referenced objects.\n",
-                writes->count, writes->held_ref_count);
+        TRACE("Publishing %u Vulkan descriptor writes.\n", writes->count);
         total = (writes->heap && writes->heap->sampled_set) ? project_sampled_images(writes) : writes->count;
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, total, writes->vk_descriptor_writes, 0, NULL));
         writes->count = 0;
     }
-    for (i = 0; i < writes->held_ref_count; ++i)
-        vkd3d_view_decref(writes->held_refs[i], device);
-    writes->slot_count = writes->held_ref_count = 0;
+    writes->slot_count = 0;
 }
 
 static enum vkd3d_vk_descriptor_set_index vkd3d_vk_descriptor_set_index_from_vk_descriptor_type(
@@ -4099,7 +4169,7 @@ static VkDescriptorImageInfo d3d12_desc_get_image_info(const struct vkd3d_view *
 }
 
 static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_heap, unsigned int dst_array_element,
-        struct descriptor_writes *writes, void *object, bool retained, struct d3d12_device *device)
+        struct descriptor_writes *writes, void *object, struct d3d12_device *device)
 {
     unsigned int first = ARRAY_SIZE(writes->vk_image_infos) - writes->slot_count;
     VkDescriptorImageInfo *image_info = &writes->vk_image_infos[first];
@@ -4201,14 +4271,8 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
     }
     if (is_null && device->vk_info.EXT_robustness2)
     {
-        /* The null write uses immutable payloads, so this object need not
-         * occupy a reference slot until the pending Vulkan update. */
+        /* Null writes use the shared immutable payload arrays. */
         --writes->slot_count;
-        if (retained)
-        {
-            --writes->held_ref_count;
-            vkd3d_view_decref(object, device);
-        }
         d3d12_desc_write_vk_heap_null_descriptor(descriptor_heap, dst_array_element, writes, device, type);
         return;
     }
@@ -4237,29 +4301,22 @@ static inline void d3d12_desc_flush_vk_slot(struct d3d12_descriptor_heap *heap, 
         struct descriptor_writes *writes, struct d3d12_device *device)
 {
     const struct d3d12_desc *desc = (const struct d3d12_desc *)heap->descriptors + index;
-    void *object = writes->held_ref_count ? writes->held_refs[writes->held_ref_count - 1] : NULL;
-    bool retained = !object || object != __atomic_load_n(&desc->s.u.object, __ATOMIC_ACQUIRE);
+    void *object;
 
-    /* A retained object cannot be recycled, even if a writer replaces
-     * this slot after the atomic load. Its immutable payload can share
-     * the previous reference until the Vulkan update returns. */
-    if (retained)
+    /* vk_sets_mutex serializes publication. This flush has already detached
+     * the previous batch of displaced views. Any writer replacing a slot
+     * we read transfers its reference to a later batch, so the immutable
+     * payload stays live through vkUpdateDescriptorSets. Other readers,
+     * including descriptor copies, must still acquire their own reference. */
+    if (!(object = __atomic_load_n(&desc->s.u.object, __ATOMIC_ACQUIRE)))
     {
-        if (!(object = d3d12_desc_get_object_ref(desc, device)))
-        {
-            if (device->vk_info.EXT_robustness2)
-                d3d12_desc_write_vk_heap_null_descriptor(heap, index, writes, device, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-            return;
-        }
-        if (__atomic_load_n(&((struct vkd3d_desc_header *)object)->refcount, __ATOMIC_RELAXED)
-                != VKD3D_VIEW_REFCOUNT_IMMORTAL)
-            writes->held_refs[writes->held_ref_count++] = object;
-        else
-            retained = false;
+        if (device->vk_info.EXT_robustness2)
+            d3d12_desc_write_vk_heap_null_descriptor(heap, index, writes, device, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        return;
     }
 
     ++writes->slot_count;
-    d3d12_desc_write_vk_heap(heap, index, writes, object, retained, device);
+    d3d12_desc_write_vk_heap(heap, index, writes, object, device);
     if (writes->count >= VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE - 1
             || writes->slot_count == ARRAY_SIZE(writes->vk_image_infos))
         descriptor_writes_flush(writes, device);
@@ -4303,7 +4360,7 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
 
     writes.heap = descriptor_heap;
     writes.count = 0;
-    writes.slot_count = writes.held_ref_count = 0;
+    writes.slot_count = 0;
 
     if (descriptor_heap->dirty_groups)
     {
@@ -4382,33 +4439,6 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
         d3d12_device_notify_descriptor_write(device);
 }
 
-/* Take the reference returned by the exchange. Its payload can be cold even
- * when the descriptor table itself fits in cache. Defer inspecting the
- * payload until after the group's replacements have been published. */
-static inline void d3d12_desc_queue_displaced(void **views, unsigned int *count, void *old)
-{
-    __builtin_prefetch(old, 0);
-    views[(*count)++] = old;
-}
-
-static void d3d12_desc_retire_group(struct d3d12_descriptor_heap *heap, void **views,
-        unsigned int count, struct d3d12_device *device)
-{
-    unsigned int i, fenced = 0;
-
-    for (i = 0; i < count; ++i)
-    {
-        void *view = views[i];
-
-        if (d3d12_desc_needs_fenced_retire(view))
-            views[fenced++] = view;
-        else
-            vkd3d_view_decref(view, device);
-    }
-    if (fenced)
-        d3d12_heap_push_displaced_views(heap, views, fenced, device);
-}
-
 static void d3d12_desc_publish_group_batch(void)
 {
     struct d3d12_descriptor_heap *heap = descriptor_group_batch.heap;
@@ -4428,7 +4458,7 @@ static void d3d12_desc_publish_group_batch(void)
         unsigned int count = descriptor_group_batch.displaced_count;
 
         descriptor_group_batch.displaced_count = 0;
-        d3d12_desc_retire_group(heap, descriptor_group_batch.displaced, count, heap->device);
+        d3d12_heap_push_displaced_views(heap, descriptor_group_batch.displaced, count, heap->device);
     }
 }
 
@@ -4504,19 +4534,17 @@ static inline void descriptor_heap_write_atomic(struct d3d12_descriptor_heap *de
     else if (!dst->next)
         d3d12_desc_mark_as_modified(dst, descriptor_heap, device);
 
+    /* Even a buffer descriptor without a backing owner may still supply
+     * pBufferInfo to a concurrent publisher. Keep every displaced payload. */
     if (old && descriptor_group_batch.heap == descriptor_heap)
     {
-        d3d12_desc_queue_displaced(descriptor_group_batch.displaced, &descriptor_group_batch.displaced_count, old);
+        descriptor_group_batch.displaced[descriptor_group_batch.displaced_count++] = old;
         if (descriptor_group_batch.displaced_count == VKD3D_DESCRIPTOR_GROUP_BATCH_DISPLACED)
             d3d12_desc_publish_group_batch();
     }
-    else if (d3d12_desc_needs_fenced_retire(old))
+    else if (old)
     {
         d3d12_heap_push_displaced_views(descriptor_heap, &old, 1, device);
-    }
-    else
-    {
-        d3d12_desc_release_old_immediate(old, device);
     }
 }
 
@@ -4579,7 +4607,7 @@ static bool d3d12_desc_copy_shared_group(struct d3d12_descriptor_heap *dst_heap,
         void *old = vkd3d_atomic_exchange_ptr(&dst[bit].s.u.object, u.object);
 
         if (dst_heap->use_vk_heaps && old && old != u.object)
-            d3d12_desc_queue_displaced(displaced, displaced_count, old);
+            displaced[(*displaced_count)++] = old;
         else
             d3d12_desc_release_old_immediate(old, device);
     }
@@ -4633,7 +4661,7 @@ void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src,
                 new_obj = d3d12_desc_get_object_ref(&src[i], device);
                 old = vkd3d_atomic_exchange_ptr(&dst[i].s.u.object, new_obj);
                 if (dst_heap->use_vk_heaps && old && old != new_obj)
-                    d3d12_desc_queue_displaced(displaced, &displaced_count, old);
+                    displaced[displaced_count++] = old;
                 else
                     d3d12_desc_release_old_immediate(old, device);
                 if (old != new_obj)
@@ -4644,7 +4672,7 @@ void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src,
             d3d12_desc_mark_group_mask(dst_heap, dst->index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE,
                     mask << group_offset, device);
         if (displaced_count)
-            d3d12_desc_retire_group(dst_heap, displaced, displaced_count, device);
+            d3d12_heap_push_displaced_views(dst_heap, displaced, displaced_count, device);
         dst += length;
         src += length;
         count -= length;
@@ -4872,7 +4900,8 @@ static bool vkd3d_create_vk_buffer_view(struct d3d12_device *device, uint64_t se
     else bv_prof_note(9);
     if (range <= (256u * 1024u) - (offset % (256u * 1024u))) bv_prof_note(10);
     if ((vr = VK_CALL(vkCreateBufferView(device->vk_device, &view_desc, NULL, vk_view))) < 0)
-        WARN("Failed to create Vulkan buffer view, vr %d.\n", vr);
+        ERR("Failed to create Vulkan buffer view (buffer %#"PRIx64", format %u, offset %#"PRIx64
+                ", range %#"PRIx64"), vr %d.\n", (uint64_t)vk_buffer, format->vk_format, offset, range, vr);
     return vr == VK_SUCCESS;
 }
 

@@ -137,6 +137,8 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION, EXT_shader_demote_to_helper_invocation),
     VK_EXTENSION(EXT_SHADER_IMAGE_ATOMIC_INT64, EXT_shader_image_atomic_int64),
     VK_EXTENSION(EXT_SHADER_STENCIL_EXPORT, EXT_shader_stencil_export),
+    VK_EXTENSION(EXT_SHADER_SUBGROUP_BALLOT, EXT_shader_subgroup_ballot),
+    VK_EXTENSION(EXT_SHADER_SUBGROUP_VOTE, EXT_shader_subgroup_vote),
     VK_EXTENSION(EXT_SHADER_VIEWPORT_INDEX_LAYER, EXT_shader_viewport_index_layer),
     VK_EXTENSION(EXT_SUBGROUP_SIZE_CONTROL, EXT_subgroup_size_control),
     VK_EXTENSION(EXT_TEXEL_BUFFER_ALIGNMENT, EXT_texel_buffer_alignment),
@@ -4817,6 +4819,9 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         if (device->use_vk_heaps)
             device_worker_stop(device);
 
+        /* Destroying retired image views can still invalidate framebuffers
+         * and release the image allocation behind the view. */
+        d3d12_device_retired_views_cleanup(device);
         vkd3d_checkpoint_ops_cleanup(device);
         vkd3d_mutex_destroy(&device->fences_mutex);
         if (device->latency.semaphore)
@@ -4871,7 +4876,6 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         vkd3d_image_allocation_cache_cleanup(device);
         vkd3d_vk_descriptor_heap_layouts_cleanup(device);
         vkd3d_uav_clear_state_cleanup(&device->uav_clear_state, device);
-        d3d12_device_retired_views_cleanup(device);
         /* kept views can name the null resources' buffers */
         vkd3d_buffer_view_cache_cleanup(device);
         vkd3d_destroy_null_resources(&device->null_resources, device);
@@ -5162,6 +5166,20 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         if (!feature_data || feature_data_size != sizeof(BOOL))
             return E_INVALIDARG;
         *(BOOL *)feature_data = device->vk_info.KHR_fragment_shader_barycentric;
+        return S_OK;
+    }
+    if (feature == WINE_D3D12_FEATURE_SHADER_SUBGROUP_VOTE)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL))
+            return E_INVALIDARG;
+        *(BOOL *)feature_data = device->vk_info.EXT_shader_subgroup_vote;
+        return S_OK;
+    }
+    if (feature == WINE_D3D12_FEATURE_SHADER_SUBGROUP_BALLOT)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL))
+            return E_INVALIDARG;
+        *(BOOL *)feature_data = device->vk_info.EXT_shader_subgroup_ballot;
         return S_OK;
     }
     if (feature == WINE_D3D12_FEATURE_PACKED_B5_UAV)

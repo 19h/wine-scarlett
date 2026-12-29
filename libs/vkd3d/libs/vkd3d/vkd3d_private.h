@@ -180,6 +180,8 @@ struct vkd3d_vulkan_info
     bool EXT_shader_demote_to_helper_invocation;
     bool EXT_shader_image_atomic_int64;
     bool EXT_shader_stencil_export;
+    bool EXT_shader_subgroup_ballot;
+    bool EXT_shader_subgroup_vote;
     bool EXT_shader_viewport_index_layer;
     bool EXT_subgroup_size_control;
     bool EXT_texel_buffer_alignment;
@@ -2008,6 +2010,8 @@ void vkd3d_uav_clear_state_cleanup(struct vkd3d_uav_clear_state *state, struct d
 struct vkd3d_desc_cache_block
 {
     struct vkd3d_desc_cache_block *next;
+    struct vkd3d_desc_cache_block *pinned_next;
+    uint64_t pinned[2];
     void *items[128];
     uint8_t storage[];
 };
@@ -2015,7 +2019,7 @@ struct vkd3d_desc_cache_block
 struct vkd3d_desc_object_cache
 {
     struct vkd3d_mutex mutex;
-    struct vkd3d_desc_cache_block *available, *empty;
+    struct vkd3d_desc_cache_block *available, *empty, *pinned;
     unsigned int count; /* free pointers in the first available block, all others are full */
     size_t size;
     uint64_t id;

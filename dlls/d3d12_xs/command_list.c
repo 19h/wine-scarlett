@@ -4030,11 +4030,10 @@ static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_reso
 struct xs_linear_copy
 {
     struct xs_linear_copy *next, **prev;
-    struct xs_linear_pool *pool;
-    UINT bucket;
+    struct xs_linear_block *block;
     LONG refs;
     struct xs_resource *owner;
-    ID3D12Resource *image, *buffer;
+    ID3D12Resource *image;
     D3D12_RESOURCE_STATES state;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     struct gameos_readback copy;
@@ -4042,12 +4041,24 @@ struct xs_linear_copy
     bool invalid;
 };
 
+/* Private copy destinations are never returned to the guest. Keep the
+ * mapping live across recordings and reserve a disjoint footprint for
+ * every copy until its last recording and completion reference is gone. */
+struct xs_linear_block
+{
+    struct xs_linear_block *next, **prev;
+    struct xs_linear_pool *pool;
+    ID3D12Resource *buffer;
+    UINT bucket, available, mask;
+    struct xs_linear_copy slots[];
+};
+
 struct xs_linear_pool
 {
     SRWLOCK lock;
     LONG refs;
-    UINT idle;
-    struct xs_linear_copy *free_list[7];
+    UINT64 idle;
+    struct xs_linear_block *free_list[7];
     struct xs_linear_copy *active[XS_VA_REGION_COUNT];
 };
 
@@ -4076,7 +4087,7 @@ void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size
 
 static void xs_linear_track(struct xs_device *dev, struct xs_linear_copy *c, UINT64 generation)
 {
-    struct xs_linear_pool *pool = c->pool;
+    struct xs_linear_pool *pool = c->block->pool;
     UINT slot = (c->range.first >> XS_VA_REGION_SHIFT) % ARRAY_SIZE(pool->active);
 
     AcquireSRWLockExclusive(&pool->lock);
@@ -4088,35 +4099,82 @@ static void xs_linear_track(struct xs_device *dev, struct xs_linear_copy *c, UIN
     ReleaseSRWLockExclusive(&pool->lock);
 }
 
-static void xs_free_linear_copy(struct xs_linear_copy *c)
+static void xs_free_linear_block(struct xs_linear_block *block)
 {
-    ID3D12Resource_Unmap(c->buffer, 0, NULL);
-    ID3D12Resource_Release(c->buffer);
-    free(c);
+    ID3D12Resource_Unmap(block->buffer, 0, NULL);
+    ID3D12Resource_Release(block->buffer);
+    free(block);
 }
 
 void xs_linear_pool_release(struct xs_linear_pool *pool)
 {
-    struct xs_linear_copy *c;
+    struct xs_linear_block *block;
     UINT i;
     if (!pool || InterlockedDecrement(&pool->refs)) return;
     for (i = 0; i < ARRAY_SIZE(pool->free_list); ++i)
-        while ((c = pool->free_list[i]))
+        while ((block = pool->free_list[i]))
         {
-            pool->free_list[i] = c->next;
-            xs_free_linear_copy(c);
+            pool->free_list[i] = block->next;
+            xs_free_linear_block(block);
         }
     free(pool);
 }
 
-static struct xs_linear_copy *xs_linear_acquire(struct xs_device *dev, UINT64 bytes)
+static struct xs_linear_block *xs_create_linear_block(struct xs_device *dev,
+        struct xs_linear_pool *pool, UINT bucket, UINT count)
 {
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    struct xs_linear_pool *pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
     D3D12_RESOURCE_DESC bd = {0};
-    struct xs_linear_copy *c;
-    UINT bucket = 0;
+    struct xs_linear_block *block;
+    UINT i, size = 65536u << bucket;
     void *data;
+
+    if (!(block = calloc(1, sizeof(*block) + count * sizeof(*block->slots)))) return NULL;
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = size * count;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, &IID_ID3D12Resource, (void **)&block->buffer))
+            || FAILED(ID3D12Resource_Map(block->buffer, 0, NULL, &data)))
+    {
+        if (block->buffer) ID3D12Resource_Release(block->buffer);
+        free(block);
+        return NULL;
+    }
+
+    block->pool = pool;
+    block->bucket = bucket;
+    block->mask = block->available = UINT_MAX >> (32 - count);
+    for (i = 0; i < count; ++i)
+    {
+        block->slots[i].block = block;
+        block->slots[i].copy.source = (UINT_PTR)data + i * size;
+    }
+    return block;
+}
+
+/* List only blocks with a free slot. pool->lock protects both indexes
+ * and the idle byte count, including unused space in partial blocks. */
+static void xs_linear_link_block(struct xs_linear_block *block)
+{
+    block->prev = &block->pool->free_list[block->bucket];
+    if ((block->next = *block->prev)) block->next->prev = &block->next;
+    *block->prev = block;
+}
+
+static void xs_linear_unlink_block(struct xs_linear_block *block)
+{
+    *block->prev = block->next;
+    if (block->next) block->next->prev = block->prev;
+}
+
+static struct xs_linear_copy *xs_linear_acquire(struct xs_device *dev, UINT64 bytes)
+{
+    struct xs_linear_pool *pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
+    struct xs_linear_block *block;
+    struct xs_linear_copy *c;
+    UINT bucket = 0, count, slot;
 
     while ((65536u << bucket) < bytes && bucket + 1 < ARRAY_SIZE(pool->free_list)) ++bucket;
     if ((65536u << bucket) < bytes) return NULL;
@@ -4131,31 +4189,25 @@ static struct xs_linear_copy *xs_linear_acquire(struct xs_device *dev, UINT64 by
         }
     }
     AcquireSRWLockExclusive(&pool->lock);
-    if ((c = pool->free_list[bucket]))
+    if (!(block = pool->free_list[bucket]))
     {
-        pool->free_list[bucket] = c->next;
-        pool->idle -= 65536u << bucket;
-    }
-    ReleaseSRWLockExclusive(&pool->lock);
-    if (!c)
-    {
-        if (!(c = calloc(1, sizeof(*c)))) return NULL;
-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 65536u << bucket;
-        bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
-                NULL, &IID_ID3D12Resource, (void **)&c->buffer))
-                || FAILED(ID3D12Resource_Map(c->buffer, 0, NULL, &data)))
+        ReleaseSRWLockExclusive(&pool->lock);
+        count = max(1u, 32u >> bucket);
+        if (!(block = xs_create_linear_block(dev, pool, bucket, count)))
         {
-            if (c->buffer) ID3D12Resource_Release(c->buffer);
-            free(c);
-            return NULL;
+            if (count == 1 || !(block = xs_create_linear_block(dev, pool, bucket, 1))) return NULL;
+            count = 1;
         }
-        c->copy.source = (UINT_PTR)data;
-        c->bucket = bucket;
-        c->pool = pool;
+        AcquireSRWLockExclusive(&pool->lock);
+        xs_linear_link_block(block);
+        pool->idle += count * (65536u << bucket);
     }
+    slot = __builtin_ctz(block->available);
+    block->available &= block->available - 1;
+    if (!block->available) xs_linear_unlink_block(block);
+    pool->idle -= 65536u << bucket;
+    ReleaseSRWLockExclusive(&pool->lock);
+    c = &block->slots[slot];
     InterlockedIncrement(&pool->refs);
     c->refs = 1;
     return c;
@@ -4185,22 +4237,26 @@ void xs_readbacks_release(const struct xs_readback *records, UINT count)
     for (i = 0; i < count; ++i)
     {
         struct xs_linear_copy *c = records[i].linear;
+        struct xs_linear_block *block;
         struct xs_linear_pool *pool;
         if (!c || InterlockedDecrement(&c->refs)) continue;
         ID3D12Resource_Release(c->image);
-        pool = c->pool;
+        block = c->block;
+        pool = block->pool;
         AcquireSRWLockExclusive(&pool->lock);
         *c->prev = c->next;
         if (c->next) c->next->prev = c->prev;
-        if (pool->idle + (65536u << c->bucket) <= (64u << 20))
+        if (!block->available) xs_linear_link_block(block);
+        block->available |= 1u << (c - block->slots);
+        pool->idle += 65536u << block->bucket;
+        if (block->available == block->mask && pool->idle > (64u << 20))
         {
-            c->next = pool->free_list[c->bucket];
-            pool->free_list[c->bucket] = c;
-            pool->idle += 65536u << c->bucket;
-            c = NULL;
+            xs_linear_unlink_block(block);
+            pool->idle -= (UINT64)__builtin_popcount(block->mask) << (16 + block->bucket);
         }
+        else block = NULL;
         ReleaseSRWLockExclusive(&pool->lock);
-        if (c) xs_free_linear_copy(c);
+        if (block) xs_free_linear_block(block);
         xs_linear_pool_release(pool);
     }
 }
@@ -4276,6 +4332,7 @@ static void xs_linear_transition(struct xs_cmd_list *cl, struct xs_resource *r,
     c->copy.pitch = fp.Footprint.RowPitch;
     c->copy.row_bytes = row_size;
     c->footprint = fp;
+    c->footprint.Offset = (UINT64)(c - c->block->slots) << (16 + c->block->bucket);
     xs_linear_track(cl->dev, c, generation);
     cl->rb[cl->rb_count++] = (struct xs_readback){.linear = c};
 }
@@ -4307,7 +4364,7 @@ static void xs_record_linear_copies(struct xs_cmd_list *cl, struct xs_linear_cop
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     for (i = 0; i < count; ++i)
     {
-        dst.pResource = copies[i]->buffer;
+        dst.pResource = copies[i]->block->buffer;
         dst.PlacedFootprint = copies[i]->footprint;
         src.pResource = copies[i]->image;
         ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &dst, 0, 0, 0, &src, NULL);

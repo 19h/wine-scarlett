@@ -1173,12 +1173,20 @@ struct xs_spill_page
     struct xs_mirror_spill *spill;
 };
 
+struct xs_mirror_block
+{
+    struct xs_mirror_block *next;
+    ID3D12Resource *buffer;
+    BYTE *data;
+    UINT64 va, size, used;
+};
+
 struct xs_mirror_spill
 {
     struct xs_mirror_spill *next;
-    ID3D12Resource *buffer;
+    struct xs_mirror_block *block;
     BYTE *data;
-    UINT64 va, capacity;
+    UINT64 va, offset, capacity;
     UINT64 pending_signal;
     UINT users;
     bool occupied;
@@ -1198,6 +1206,7 @@ struct xs_mirror_pages
     UINT64 pending_signal[12288];
     SRWLOCK spill_lock;
     struct xs_mirror_spill *spills;
+    struct xs_mirror_block *blocks;
     struct xs_spill_page *buckets[1u << XS_SPILL_HASH_BITS];
 };
 
@@ -1233,37 +1242,80 @@ ID3D12Resource *xs_mirror_spill_backing(const struct xs_device *dev, UINT64 va, 
 
         if (va >= p->va && va - p->va < p->capacity)
         {
-            if (offset) *offset = va - p->va;
+            if (offset) *offset = p->offset + (va - p->va);
             if (available) *available = p->capacity - (va - p->va);
-            return p->buffer;
+            return p->block->buffer;
         }
     }
     return NULL;
 }
 
-static struct xs_mirror_spill *xs_allocate_mirror_spill(struct xs_device *dev, UINT size)
+/* Each mirror keeps its own fence, users and byte bounds. Only the backing
+ * allocation is shared. The stage lock serializes carving out fresh slices.
+ * The blocks and their mappings live as long as the immutable VA index. */
+static bool xs_back_mirror_spill(struct xs_device *dev, struct xs_mirror_spill *spill)
 {
+    const UINT64 alignment = 3 * XS_STAGE_ALIGNMENT; /* Includes 12-byte typed views. */
+    const UINT64 block_size = 2u << 20;
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    struct xs_mirror_spill *p, *best = NULL;
+    struct xs_mirror_block *block;
+    UINT64 offset = 0;
     void *data;
+
+    for (block = dev->mirror_map->blocks; block; block = block->next)
+    {
+        offset = (block->used + alignment - 1) / alignment * alignment;
+        if (offset + spill->capacity <= block->size) break;
+    }
+    if (!block)
+    {
+        if (!(block = calloc(1, sizeof(*block)))) return false;
+        desc.Width = spill->capacity <= block_size / 2 ? block_size : spill->capacity;
+        if (!xs_create_shader_upload(dev, &desc, false, &block->buffer, &data))
+        {
+            if (desc.Width == spill->capacity) goto failed;
+            desc.Width = spill->capacity;
+            if (!xs_create_shader_upload(dev, &desc, false, &block->buffer, &data)) goto failed;
+        }
+        block->data = data;
+        block->va = ID3D12Resource_GetGPUVirtualAddress(block->buffer);
+        block->size = desc.Width;
+        block->next = dev->mirror_map->blocks;
+        dev->mirror_map->blocks = block;
+        offset = 0;
+    }
+    block->used = offset + spill->capacity;
+    spill->block = block;
+    spill->offset = offset;
+    spill->data = block->data + offset;
+    spill->va = block->va + offset;
+    return true;
+
+failed:
+    free(block);
+    return false;
+}
+
+static struct xs_mirror_spill *xs_allocate_mirror_spill(struct xs_device *dev, UINT size)
+{
+    struct xs_mirror_spill *p, *best = NULL;
+    UINT64 capacity;
 
     for (p = dev->mirror_map->spills; p; p = p->next)
         if (!p->occupied && p->capacity >= size && (!best || p->capacity < best->capacity)) best = p;
     if (!best)
     {
-        desc.Width = ((UINT64)size + 65535) & ~65535ull;
+        capacity = ((UINT64)size + 65535) & ~65535ull;
         /* Reserve one extra link for a base that is not page aligned. */
         if (!(best = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                sizeof(*best) + ((desc.Width >> 16) + 1) * sizeof(*best->pages)))) return NULL;
-        if (!xs_create_shader_upload(dev, &desc, false, &best->buffer, &data))
+                sizeof(*best) + ((capacity >> 16) + 1) * sizeof(*best->pages)))) return NULL;
+        best->capacity = capacity;
+        if (!xs_back_mirror_spill(dev, best))
         {
             HeapFree(GetProcessHeap(), 0, best);
             return NULL;
         }
-        best->data = data;
-        best->va = ID3D12Resource_GetGPUVirtualAddress(best->buffer);
-        best->capacity = desc.Width;
         best->next = dev->mirror_map->spills;
         dev->mirror_map->spills = best;
         xs_index_mirror_spill(dev->mirror_map, best);
@@ -1275,13 +1327,19 @@ static struct xs_mirror_spill *xs_allocate_mirror_spill(struct xs_device *dev, U
 void xs_mirror_pages_destroy(struct xs_device *dev)
 {
     struct xs_mirror_spill *p, *next;
+    struct xs_mirror_block *block;
     if (!dev->mirror_map) return;
     for (p = dev->mirror_map->spills; p; p = next)
     {
         next = p->next;
-        ID3D12Resource_Unmap(p->buffer, 0, NULL);
-        ID3D12Resource_Release(p->buffer);
         HeapFree(GetProcessHeap(), 0, p);
+    }
+    while ((block = dev->mirror_map->blocks))
+    {
+        dev->mirror_map->blocks = block->next;
+        ID3D12Resource_Unmap(block->buffer, 0, NULL);
+        ID3D12Resource_Release(block->buffer);
+        free(block);
     }
     HeapFree(GetProcessHeap(), 0, dev->mirror_map);
     dev->mirror_map = NULL;
@@ -10157,10 +10215,10 @@ bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording
                         memset(chunk->ptr + aligned + c->avail, 0, c->size - c->avail);
                     if (c->spill)
                     {
-                        ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, c->spill->buffer, 0,
+                        ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, c->spill->block->buffer, c->spill->offset,
                                 chunk->buf, aligned, c->size);
                         if (upload->type != D3D12_COMMAND_LIST_TYPE_COPY)
-                            xs_publish_buffer_uploads(host_cl, upload->type, 1, &c->spill->buffer);
+                            xs_publish_buffer_uploads(host_cl, upload->type, 1, &c->spill->block->buffer);
                     }
                     else if (copy_regions)
                     {

@@ -4905,25 +4905,100 @@ static bool guard_set_has(const UINT8 *cnt, const UINT32 *lits, UINT32 cap,
     return false;
 }
 
+/* Evaluate a pure boolean expression under assumed guard literals:
+ * -1 unknown, 0 false, 1 true, 2 contradiction (unreachable). */
+static int guard_eval_bool(const struct spv_mod *m, const struct opt_fn *fn,
+        const UINT32 *bdef, UINT32 cap, UINT32 id, const UINT32 *lits,
+        UINT32 n, UINT32 depth)
+{
+    const struct opt_inst *in;
+    const UINT32 *w;
+    INT32 found = -1;
+    UINT32 k, bi;
+
+    if (!id || id >= cap || depth > 8u) return -1;
+    if (id == m->c_true) return 1;
+    if (id == m->c_false) return 0;
+    for (k = 0; k < n; ++k)
+    {
+        if ((lits[k] & 0x7fffffffu) == id)
+        {
+            INT32 v = (lits[k] & 0x80000000u) ? 1 : 0;
+            if (found >= 0 && found != v) return 2;
+            found = v;
+        }
+    }
+    if (found >= 0) return found;
+    bi = bdef[id];
+    if (bi == UINT32_MAX || (UINT32)bi >= fn->inst_cnt) return -1;
+    in = &fn->insts[bi];
+    if (in->dead) return -1;
+    w = m->wp.data + in->w_off;
+    if (in->op == OP_LogicalNot && in->wc >= 4u)
+    {
+        int a = guard_eval_bool(m, fn, bdef, cap, w[3], lits, n, depth + 1u);
+        if (a == 0) return 1;
+        if (a == 1) return 0;
+        return a;
+    }
+    if ((in->op == OP_LogicalAnd || in->op == OP_LogicalOr) && in->wc >= 5u)
+    {
+        int a = guard_eval_bool(m, fn, bdef, cap, w[3], lits, n, depth + 1u);
+        int b = guard_eval_bool(m, fn, bdef, cap, w[4], lits, n, depth + 1u);
+        if (in->op == OP_LogicalAnd)
+        {
+            if (a == 0 || b == 0) return 0;
+            if (a == 1 && b == 1) return 1;
+            return -1;
+        }
+        if (a == 1 || b == 1) return 1;
+        if (a == 0 && b == 0) return 0;
+        return -1;
+    }
+    return -1;
+}
+
 static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 {
     UINT32 cap = m->id_cap, i;
     UINT8 *gcnt = NULL;
-    UINT32 *glits = NULL, *rep = NULL;
+    UINT32 *glits = NULL, *rep = NULL, *lbl_bb = NULL, *bdef = NULL;
     bool unwrapped = false;
 
     if (fn->rpo_cnt == 0) return true;
     gcnt = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(UINT8));
     glits = HeapAlloc(GetProcessHeap(), 0, (size_t)cap * XS_GUARD_MAX * sizeof(UINT32));
-    if (!gcnt || !glits)
+    lbl_bb = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(UINT32));
+    bdef = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(UINT32));
+    if (!gcnt || !glits || !lbl_bb || !bdef)
     {
         HeapFree(GetProcessHeap(), 0, gcnt);
         HeapFree(GetProcessHeap(), 0, glits);
+        HeapFree(GetProcessHeap(), 0, lbl_bb);
+        HeapFree(GetProcessHeap(), 0, bdef);
         return false;
     }
     memset(gcnt, XS_GUARD_UNSEEN, cap * sizeof(UINT8));
+    memset(lbl_bb, 0xff, cap * sizeof(UINT32));
+    memset(bdef, 0xff, cap * sizeof(UINT32));
+    for (i = 0; i < fn->bb_cnt; ++i)
+        if (fn->bbs[i].label_id < cap) lbl_bb[fn->bbs[i].label_id] = i;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            UINT32 rid = inst_res_id(w);
+            if (!in->dead && rid && rid < cap
+                    && (in->op == OP_LogicalNot || in->op == OP_LogicalAnd || in->op == OP_LogicalOr))
+                bdef[rid] = (UINT32)ii;
+        }
+    }
 
-    /* Pre-mark all OpPhi operands as unguarded so loop backedges are 100% sound */
+    /* Pre-mark backedge OpPhi operands unguarded so loop-carried literals stay sound. */
     for (i = 0; i < fn->rpo_cnt; ++i)
     {
         UINT32 bi = fn->rpo[i];
@@ -4935,7 +5010,12 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
             if (fn->insts[ii].op != OP_Phi) break;
             w = m->wp.data + fn->insts[ii].w_off;
             wc = fn->insts[ii].wc;
-            for (k = 3; k < wc; k += 2) guard_set_merge(gcnt, glits, cap, w[k], NULL, 0);
+            for (k = 3; k < wc; k += 2)
+            {
+                UINT32 pb = find_bb_by_label(lbl_bb, cap, w[k + 1u]);
+                if (pb == UINT32_MAX || fn->bbs[pb].rpo_idx >= fn->bbs[bi].rpo_idx)
+                    guard_set_merge(gcnt, glits, cap, w[k], NULL, 0);
+            }
         }
     }
 
@@ -4954,7 +5034,22 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
             UINT32 wc = in->wc, rid = inst_res_id(w), k;
             UINT32 g_self = (rid && rid < cap) ? gcnt[rid] : 0;
 
-            if (in->op == OP_Phi) continue; /* already marked */
+            if (in->op == OP_Phi)
+            {
+                if (rid && g_self != XS_GUARD_UNSEEN)
+                {
+                    UINT32 gn = (g_self > 0 && g_self != XS_GUARD_UNSEEN)
+                            ? (g_self > XS_GUARD_MAX ? XS_GUARD_MAX : g_self) : 0;
+                    const UINT32 *src = gn ? &glits[(size_t)rid * XS_GUARD_MAX] : NULL;
+                    for (k = 3; k + 1u < wc; k += 2u)
+                    {
+                        UINT32 pb = find_bb_by_label(lbl_bb, cap, w[k + 1u]);
+                        if (pb != UINT32_MAX && fn->bbs[pb].rpo_idx < fn->bbs[bi].rpo_idx)
+                            guard_set_merge(gcnt, glits, cap, w[k], src, gn);
+                    }
+                }
+                continue;
+            }
             if (rid && g_self == XS_GUARD_UNSEEN && !is_side_effect_inst(m, in))
                 continue; /* dead instruction imposes no demand */
 
@@ -5009,9 +5104,17 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
             if (in->op == OP_Select && in->wc == 6 && w[3] < cap && m->id_type[w[3]] == m->t_bool)
             {
                 UINT32 rid = w[2], cond = w[3], a = w[4], b = w[5];
-                if (rid && rid < cap)
+                if (rid && rid < cap && gcnt[rid] != XS_GUARD_UNSEEN && gcnt[rid] > 0)
                 {
-                    if (guard_set_has(gcnt, glits, cap, rid, cond | 0x80000000u)) rep_id = a;
+                    UINT32 gl[XS_GUARD_MAX], gn = gcnt[rid], k;
+                    int ev;
+                    if (gn > XS_GUARD_MAX) gn = XS_GUARD_MAX;
+                    for (k = 0; k < gn; ++k)
+                        gl[k] = glits[(size_t)rid * XS_GUARD_MAX + k];
+                    ev = guard_eval_bool(m, fn, bdef, cap, cond, gl, gn, 0);
+                    if (ev == 1 || ev == 2) rep_id = a;
+                    else if (ev == 0) rep_id = b;
+                    else if (guard_set_has(gcnt, glits, cap, rid, cond | 0x80000000u)) rep_id = a;
                     else if (guard_set_has(gcnt, glits, cap, rid, cond)) rep_id = b;
                     if (rep_id && rep_id != rid)
                     {
@@ -5022,6 +5125,8 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
                             {
                                 HeapFree(GetProcessHeap(), 0, gcnt);
                                 HeapFree(GetProcessHeap(), 0, glits);
+                                HeapFree(GetProcessHeap(), 0, lbl_bb);
+                                HeapFree(GetProcessHeap(), 0, bdef);
                                 return false;
                             }
                         }
@@ -5059,6 +5164,8 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
     HeapFree(GetProcessHeap(), 0, rep);
     HeapFree(GetProcessHeap(), 0, glits);
     HeapFree(GetProcessHeap(), 0, gcnt);
+    HeapFree(GetProcessHeap(), 0, lbl_bb);
+    HeapFree(GetProcessHeap(), 0, bdef);
     return true;
 }
 

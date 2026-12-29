@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853439eu /* Guard-set select unwrapping, pressure-aware LICM, page-table lookup, KHR vote. */
+#define SHADER_CACHE_VERSION 0x585343a0u /* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */

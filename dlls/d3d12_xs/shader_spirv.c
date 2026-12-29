@@ -21634,7 +21634,12 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->opt_w64_smart          = xs_spv_feature_on("XS_SPV_W64_SMART");
     c->opt_w64_unfold         = xs_spv_feature_on("XS_SPV_W64_UNFOLD");
     c->opt_img_load_direct    = xs_spv_feature_on("XS_SPV_IMG_LOAD_DIRECT");
-    c->opt_cs_tile            = prog->stage == XS_STAGE_CS && !getenv("XS_CUT") && xs_spv_feature_on("XS_SPV_CS_TILE_OPT");
+    /* The compute tile fast paths shrink SPIR-V but expand to more final SASS
+     * than the legacy lowering on the hot 32/64-lane kernels (73f5cf8a:
+     * 37,208 -> 35,784, a24a0ce3: 42,616 -> 40,696).  Keep them opt-in until
+     * live frame time is compared; XS_SPV_CS_TILE_OPT=1 restores them. */
+    c->opt_cs_tile            = prog->stage == XS_STAGE_CS && !getenv("XS_CUT")
+            && xs_spv_feature_opt_in("XS_SPV_CS_TILE_OPT");
     c->track_exec_constants   = c->opt_cs_tile && prog->lds_bytes;
     c->opt_hoist_desc         = xs_spv_feature_opt_in("XS_SPV_HOIST_DESC") && (num_insts <= 16384u);
     c->opt_emit_simplify      = xs_spv_feature_on("XS_SPV_EMIT_SIMPLIFY");

@@ -169,15 +169,74 @@ static int check_slabs(struct xs_cmd_list *list, void *allocator, void *other, B
     return 0;
 }
 
+static int check_upload_ranges(const struct xs_indirect_upload *pages, bool shared)
+{
+    const struct xs_indirect_upload *p, *q;
+
+    for (p = pages; p; p = p->next)
+    {
+        EXPECT(!!p->heap == shared);
+        if (!p->heap) continue;
+        EXPECT(!(p->heap_offset % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+        EXPECT(p->heap_offset + (UINT64)p->size <= (32ull << 20));
+        for (q = p->next; q; q = q->next)
+            if (p->heap == q->heap)
+                EXPECT(p->heap_offset + p->size <= q->heap_offset || q->heap_offset + q->size <= p->heap_offset);
+    }
+    return 0;
+}
+
+/* Keep all pages live. The final page fits a heap but crosses the
+ * per-device reservation limit. Use the maximum size for an IA snapshot. */
+static int check_upload_limit(struct xs_cmd_list *list, void *allocator, void *other)
+{
+    struct xs_cmd_alloc *alloc = list->alloc;
+    struct xs_device *dev = alloc->dev;
+    const struct xs_indirect_upload *page;
+    const BYTE *copies[65];
+    const UINT size = 8u << 20;
+    BYTE *source;
+    UINT i;
+
+    EXPECT(dev->large_upload_slabs && !dev->large_upload_heap_count);
+    EXPECT((source = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    for (i = 0; i < ARRAYSIZE(copies); ++i)
+    {
+        ID3D12Resource *resource;
+        UINT64 va, offset;
+
+        source[0] = i + 1;
+        source[size - 1] = 255 - i;
+        va = bind_snapshot(list, source, size);
+        copies[i] = snapshot_data(list, va, size, &resource, &offset);
+        EXPECT(copies[i] && !offset);
+        for (page = alloc->indirect_uploads; page && page->resource != resource; page = page->next) {}
+        EXPECT(page && page->size == size);
+        EXPECT(!!page->heap == (i + 1 < ARRAYSIZE(copies)));
+        EXPECT(dev->large_upload_heap_count == min(i / 4 + 1, 16u));
+    }
+    for (i = 0; i < ARRAYSIZE(copies); ++i)
+        EXPECT(copies[i][0] == i + 1 && copies[i][size - 1] == 255 - i);
+    VirtualFree(source, 0, MEM_RELEASE);
+    if (reset_idle_allocator(list, allocator, other)) return 1;
+    EXPECT(!alloc->indirect_uploads && dev->large_upload_heap_count < 16);
+    EXPECT(dev->indirect_upload_large_bytes <= (256ull << 20));
+    EXPECT(dev->indirect_upload_large_allocated - dev->indirect_upload_large_freed
+            == dev->indirect_upload_large_bytes);
+    CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    puts("Upload heap overflow preserved every snapshot.");
+    return 0;
+}
+
 /* Increasing an IA view in small steps must not pin every previous
- * dedicated upload until destruction of a long-lived command allocator. */
+ * upload until destruction of a long-lived command allocator. */
 static int check_growth(struct xs_cmd_list *list, void *allocator, void *other, BYTE *source)
 {
     struct xs_cmd_alloc *alloc = list->alloc;
     struct xs_device *dev = alloc->dev;
     const struct xs_indirect_upload *page;
     UINT64 peak = 0, idle = 0, first = 0;
-    UINT i;
+    UINT i, round;
 
     for (i = 1; i <= 256; ++i)
     {
@@ -210,14 +269,48 @@ static int check_growth(struct xs_cmd_list *list, void *allocator, void *other, 
     }
     for (page = alloc->indirect_uploads; page; page = page->next) idle += page->size;
     EXPECT(idle == 240ull * SOURCE_BYTES && !dev->indirect_upload_large_bytes);
+    EXPECT(!check_upload_ranges(alloc->indirect_uploads, dev->large_upload_slabs));
+    EXPECT(dev->large_upload_heap_count == (dev->large_upload_slabs ? 9 : 0));
     if (reset_idle_allocator(list, allocator, other)) return 1;
     idle = 0;
     for (page = dev->indirect_upload_large; page; page = page->next) idle += page->size;
     EXPECT(!alloc->indirect_uploads && idle == dev->indirect_upload_large_bytes);
     EXPECT(idle && idle <= 256ull * 1024 * 1024);
     EXPECT(dev->indirect_upload_large_allocated - dev->indirect_upload_large_freed == idle);
-    printf("Idle dedicated pages after a 270 MiB recording: %llu bytes.\n", (unsigned long long)idle);
+    printf("Idle upload pages after a 270 MiB recording: %llu bytes.\n", (unsigned long long)idle);
     CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    if (!dev->large_upload_slabs) return 0;
+
+    /* Alternate sizes after the burst forces evictions and leaves holes.
+     * Recheck the oldest live bytes after placing the last resource. */
+    EXPECT((source = VirtualAlloc(NULL, 8u << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    for (round = 0; round < 4; ++round)
+    {
+        const BYTE *copies[48];
+        UINT sizes[ARRAYSIZE(copies)];
+
+        for (i = 0; i < ARRAYSIZE(copies); ++i)
+        {
+            ID3D12Resource *resource;
+            UINT64 va, offset;
+
+            sizes[i] = (9u + (i * 13 + round * 7) % 56) << 17;
+            source[0] = i + 1;
+            source[sizes[i] - 1] = round + 1;
+            va = bind_snapshot(list, source, sizes[i]);
+            copies[i] = snapshot_data(list, va, sizes[i], &resource, &offset);
+            EXPECT(copies[i]);
+        }
+        EXPECT(!check_upload_ranges(alloc->indirect_uploads, true));
+        for (i = 0; i < ARRAYSIZE(copies); ++i)
+            EXPECT(copies[i][0] == i + 1 && copies[i][sizes[i] - 1] == round + 1);
+        if (reset_idle_allocator(list, allocator, other)) return 1;
+        EXPECT(dev->indirect_upload_large_bytes <= (256ull << 20));
+        EXPECT(!check_upload_ranges(dev->indirect_upload_large, true));
+        CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    }
+    VirtualFree(source, 0, MEM_RELEASE);
+    puts("Mixed widths survived upload heap reuse and eviction.");
     return 0;
 }
 
@@ -256,7 +349,7 @@ int main(void)
                 .count = wrap ? 1 : BINDS, .repeat = repeat, .reverse = reverse};
     }
 
-    if (getenv("XS_TEST_STAGE_SLABS") || getenv("XS_TEST_STAGE_GROWTH"))
+    if (getenv("XS_TEST_STAGE_SLABS") || getenv("XS_TEST_STAGE_GROWTH") || getenv("XS_TEST_STAGE_UPLOAD_LIMIT"))
     {
         void *other;
         int result;
@@ -264,6 +357,8 @@ int main(void)
         CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &other));
         if (getenv("XS_TEST_STAGE_SLABS"))
             result = check_slabs(work[0].list, allocators[0], other, data);
+        else if (getenv("XS_TEST_STAGE_UPLOAD_LIMIT"))
+            result = check_upload_limit(work[0].list, allocators[0], other);
         else
             result = check_growth(work[0].list, allocators[0], other, data);
         IUnknown_Release((IUnknown *)other);

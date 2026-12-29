@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <stdio.h>
 #include <string.h>
+#include "wine/d3d12_private.h"
 #include "vkd3d.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d failed: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -20,6 +21,9 @@ static PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions;
 static PFN_vkGetPhysicalDeviceQueueFamilyProperties get_families;
 static PFN_vkGetDeviceQueue get_queue;
 static PFN_vkQueueSubmit submit;
+static PFN_vkCreateBufferView create_view;
+static BOOL view_loss, fail_view;
+static unsigned int view_failures;
 static PFN_vkWaitSemaphoresKHR wait_semaphores;
 static LONG fail_wait;
 static BOOL wait_loss;
@@ -27,6 +31,7 @@ static PFN_vkQueueWaitIdle wait_idle;
 static PFN_vkGetPhysicalDeviceProperties get_properties;
 static uintptr_t markers[12];
 static unsigned int marker_count, queries, faults, errors, extension_requests;
+static unsigned int vote_requests, ballot_requests;
 static unsigned int queried_queues;
 static BOOL fail_submit, extra_queue, operations, wrap, unsupported;
 static BOOL work, evict, flooding, grouped, short_group;
@@ -252,7 +257,13 @@ static VkResult WINAPI make_device(VkPhysicalDevice physical, const VkDeviceCrea
         else if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME))
             ++binding_requests;
         else
+        {
+            if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_SHADER_SUBGROUP_VOTE_EXTENSION_NAME))
+                ++vote_requests;
+            if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_SHADER_SUBGROUP_BALLOT_EXTENSION_NAME))
+                ++ballot_requests;
             names[copy.enabledExtensionCount++] = info->ppEnabledExtensionNames[i];
+        }
     }
     if (!!fault != !!fault_info || (fault && (!fault->deviceFault || fault->deviceFaultVendorBinary))) ++errors;
     if (fault) parent->pNext = fault->pNext;
@@ -336,9 +347,25 @@ static VkResult WINAPI wait_timeline(VkDevice device, const VkSemaphoreWaitInfoK
     return vr;
 }
 
+static VkResult WINAPI create_buffer_view(VkDevice device, const VkBufferViewCreateInfo *info,
+        const VkAllocationCallbacks *alloc, VkBufferView *view)
+{
+    if (fail_view)
+    {
+        ++view_failures;
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    return create_view(device, info, alloc, view);
+}
+
 static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
+    if (view_loss && !strcmp(name, "vkCreateBufferView"))
+    {
+        create_view = (void *)orig;
+        return (PFN_vkVoidFunction)create_buffer_view;
+    }
     if (bindings && !strcmp(name, "vkBindBufferMemory"))
     {
         bind_buffer = (void *)orig;
@@ -394,6 +421,67 @@ static HRESULT signal_event(HANDLE event)
     return SetEvent(event) ? S_OK : E_FAIL;
 }
 
+static int failed_root_binding(ID3D12Device *device, ID3D12CommandQueue *queue,
+        ID3D12CommandAllocator *allocator, ID3D12GraphicsCommandList *first, BOOL compute)
+{
+    D3D12_ROOT_PARAMETER param = {.ParameterType = compute
+            ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_SRV};
+    D3D12_ROOT_SIGNATURE_DESC desc = {.NumParameters = 1, .pParameters = &param};
+    D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 4096,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ID3D12GraphicsCommandList *second;
+    ID3D12CommandList *batch[2];
+    ID3D12RootSignature *root;
+    ID3D12Resource *resource;
+    D3D12_GPU_VIRTUAL_ADDRESS va;
+    ID3DBlob *blob;
+
+    CHECK(SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob),
+            ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&root)));
+    ID3D10Blob_Release(blob);
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &heap, 0, &buffer, D3D12_RESOURCE_STATE_COMMON,
+            NULL, &IID_ID3D12Resource, (void **)&resource)));
+    va = ID3D12Resource_GetGPUVirtualAddress(resource);
+    CHECK(va && create_view);
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+            NULL, &IID_ID3D12GraphicsCommandList, (void **)&second)));
+    if (compute)
+    {
+        ID3D12GraphicsCommandList_SetComputeRootSignature(second, root);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(second, 0, va);
+    }
+    else
+    {
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(second, root);
+        ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(second, 0, va);
+    }
+    /* A failed replacement must not leave the original binding executable.
+     * Simulate an application that ignores the Close failure. */
+    view_failures = 0;
+    fail_view = TRUE;
+    if (compute)
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(second, 0, va + 256);
+    else
+        ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(second, 0, va + 256);
+    fail_view = FALSE;
+    CHECK(view_failures == 1);
+    CHECK(ID3D12GraphicsCommandList_Close(second) == E_INVALIDARG);
+    CHECK(ID3D12Device_GetDeviceRemovedReason(device) == S_OK);
+    batch[0] = (ID3D12CommandList *)first;
+    batch[1] = (ID3D12CommandList *)second;
+    fail_submit = TRUE;
+    ID3D12CommandQueue_ExecuteCommandLists(queue, 2, batch);
+    fail_submit = FALSE;
+    CHECK(!faults && ID3D12Device_GetDeviceRemovedReason(device) == DXGI_ERROR_INVALID_CALL);
+    ID3D12GraphicsCommandList_Release(second);
+    ID3D12Resource_Release(resource);
+    ID3D12RootSignature_Release(root);
+    return 0;
+}
+
 static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
 {
     const struct vkd3d_application_info app = {.type = VKD3D_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -418,12 +506,22 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12Device *device;
     ID3D12Fence *fence, *idle;
     HANDLE event, idle_event;
+    BOOL vote = -1, ballot = -1;
 
     fail_submit = FALSE;
     marker_count = queries = queried_queues = faults = errors = extension_requests = 0;
+    vote_requests = ballot_requests = 0;
     dispatch_count = indirect_count = 0;
     binding_requests = fault_requests = fault_queries = 0;
     CHECK(SUCCEEDED(create(&info, &IID_ID3D12Device, (void **)&device)));
+    CHECK(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SHADER_SUBGROUP_VOTE,
+            NULL, sizeof(vote)) == E_INVALIDARG);
+    CHECK(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SHADER_SUBGROUP_BALLOT,
+            &ballot, 1) == E_INVALIDARG && ballot == -1);
+    CHECK(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SHADER_SUBGROUP_VOTE,
+            &vote, sizeof(vote)) == S_OK && vote_requests <= 1 && vote == (BOOL)vote_requests);
+    CHECK(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SHADER_SUBGROUP_BALLOT,
+            &ballot, sizeof(ballot)) == S_OK && ballot_requests <= 1 && ballot == (BOOL)ballot_requests);
     CHECK(extension_requests == (enabled || operations));
     CHECK(fault_requests == !!fault_info);
     CHECK(binding_requests == (bindings && !no_binding_feature));
@@ -564,7 +662,11 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(idle, UINT64_MAX, idle_event)));
     CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
     CHECK(WaitForSingleObject(idle_event, 0) == WAIT_TIMEOUT);
-    if (wait_loss)
+    if (view_loss)
+    {
+        CHECK(!failed_root_binding(device, queue, allocator, list, extra_queue));
+    }
+    else if (wait_loss)
     {
         CHECK(wait_semaphores);
         InterlockedExchange(&fail_wait, 1);
@@ -581,13 +683,13 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(WaitForSingleObject(idle_event, 1000) == WAIT_OBJECT_0);
     printf("extra=%d requested=%u markers=%u faults=%u queries=%u errors=%u\n",
             extra_queue, extension_requests, marker_count, faults, queries, errors);
-    CHECK(faults == (wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
+    CHECK(faults == (view_loss ? 0 : wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
     CHECK(queried_queues == (enabled || operations ? (extra_queue ? 3 : 1) : 0));
     CHECK(fault_queries == (fault_info ? 2 : 0));
     for (i = 0; i < 2; ++i)
         if (placed[i]) ID3D12Resource_Release(placed[i]);
     if (live) ID3D12Resource_Release(live);
-    CHECK(ID3D12Device_GetDeviceRemovedReason(device) == DXGI_ERROR_DEVICE_REMOVED);
+    CHECK(ID3D12Device_GetDeviceRemovedReason(device) == (view_loss ? DXGI_ERROR_INVALID_CALL : DXGI_ERROR_DEVICE_REMOVED));
     CHECK(ID3D12Fence_GetCompletedValue(fence) == UINT64_MAX);
     CHECK(ID3D12Fence_GetCompletedValue(idle) == UINT64_MAX);
     CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(idle, 1, idle_event)));
@@ -623,7 +725,8 @@ int main(int argc, char **argv)
     work = grouped || evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
     enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
     wait_loss = argc == 2 && !strcmp(argv[1], "--wait-loss");
-    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || fault_only);
+    view_loss = argc == 2 && !strcmp(argv[1], "--view-loss");
+    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || view_loss || fault_only);
 
     CHECK((backend = LoadLibraryA("wined3d.dll")) && (vulkan = LoadLibraryA("vulkan-1.dll")));
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));

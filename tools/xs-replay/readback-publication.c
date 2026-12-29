@@ -102,12 +102,62 @@ static int test(DWORD flags)
     return 0;
 }
 
+/* Start one page before a region boundary. A four MiB copy then touches
+ * three consecutive layout regions. No single region can prove it current. */
+static int test_unaligned(DWORD flags)
+{
+    enum { REGION = 2 << 20, PAGE = 4096, SIZE = REGION * 2 };
+    struct gameos_readback copy = {0}, bad;
+    BYTE *base, *right, *dst, *src;
+    DWORD old;
+    unsigned int i;
+
+    CHECK((base = VirtualAlloc(NULL, 6 * REGION, MEM_RESERVE | MEM_COMMIT | flags, PAGE_READWRITE)));
+    CHECK((src = VirtualAlloc(NULL, SIZE + PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    right = (BYTE *)(((UINT_PTR)base + 2 * REGION) & ~(UINT_PTR)(REGION - 1));
+    dst = right - PAGE;
+    copy.address = (UINT_PTR)dst;
+    copy.source = (UINT_PTR)src;
+    copy.rows = SIZE / PAGE;
+    copy.pitch = copy.row_bytes = PAGE;
+    memset(src, 0x37, SIZE);
+    memset(dst, 0xcb, SIZE);
+    CHECK(capture(&copy));
+    CHECK(VirtualProtect(right + SIZE, PAGE, PAGE_READONLY, &old));
+    CHECK(!publish(&copy));
+    CHECK(!memcmp(dst, src, SIZE));
+    bad = copy;
+    ++bad.rows;
+    CHECK(publish(&bad));
+    CHECK(!capture(&bad));
+
+    memset(src, 0x55, SIZE);
+    for (i = 0; i < 3; ++i)
+    {
+        BYTE *page = i ? right + (i - 1) * REGION : dst;
+        CHECK(capture(&copy));
+        CHECK(VirtualFree(page, PAGE, MEM_DECOMMIT));
+        CHECK(VirtualAlloc(page, PAGE, MEM_COMMIT, PAGE_READWRITE) == page);
+        page[0] = 0x41;
+        CHECK(publish(&copy));
+        CHECK(page[0] == 0x41 && dst[SIZE - 1] == 0x37);
+    }
+    CHECK(capture(&copy));
+    CHECK(!publish(&copy));
+    CHECK(!memcmp(dst, src, SIZE));
+    CHECK(VirtualFree(src, 0, MEM_RELEASE));
+    CHECK(VirtualFree(base, 0, MEM_RELEASE));
+    return 0;
+}
+
 int main(void)
 {
     call = (graphics_call)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     CHECK(call);
     CHECK(!test(0));
     CHECK(!test(MEM_WRITE_WATCH));
+    CHECK(!test_unaligned(0));
+    CHECK(!test_unaligned(MEM_WRITE_WATCH));
     puts("readback publication passed");
     return 0;
 }

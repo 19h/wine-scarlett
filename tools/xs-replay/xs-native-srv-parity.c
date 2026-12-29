@@ -1288,19 +1288,27 @@ static int check_mirror_density(HMODULE dll, struct xs_cmd_list *list, struct xs
     return ret;
 }
 
-static const ID3D12Device2Vtbl *spill_host;
+static CONST_VTBL ID3D12Device2Vtbl *spill_host;
 static ID3D12Resource *spill_buffers[SLOTS];
-static UINT spill_count;
+static UINT spill_count, reserve_attempts, fail_reserve;
+static bool reserving;
 
 /* Collect the backing allocations independently of the XS mirror index. */
 static HRESULT WINAPI capture_spill(ID3D12Device2 *iface, const D3D12_HEAP_PROPERTIES *props,
         D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
         const D3D12_CLEAR_VALUE *clear, REFIID iid, void **out)
 {
-    HRESULT hr = spill_host->CreateCommittedResource(iface, props, flags, desc, state, clear, iid, out);
+    bool upload = props->Type == D3D12_HEAP_TYPE_UPLOAD && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    bool reserve = reserving && upload && desc->Width == (16u << 20);
+    HRESULT hr;
 
-    if (SUCCEEDED(hr) && out && *out && props->Type == D3D12_HEAP_TYPE_UPLOAD
-            && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && spill_count < ARRAY_SIZE(spill_buffers))
+    if (reserve && ++reserve_attempts == fail_reserve)
+    {
+        if (out) *out = NULL;
+        return E_OUTOFMEMORY;
+    }
+    hr = spill_host->CreateCommittedResource(iface, props, flags, desc, state, clear, iid, out);
+    if (SUCCEEDED(hr) && out && *out && upload && (!reserving || reserve) && spill_count < ARRAYSIZE(spill_buffers))
     {
         spill_buffers[spill_count++] = *out;
         ID3D12Resource_AddRef((ID3D12Resource *)*out);
@@ -1311,7 +1319,10 @@ static HRESULT WINAPI capture_spill(ID3D12Device2 *iface, const D3D12_HEAP_PROPE
 static int check_mirror_spills(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
         D3D12_GPU_DESCRIPTOR_HANDLE table, struct xs_resource *native)
 {
-    enum { QUARTER = 4 * WIDTH, EXTENT = 3 * WIDTH, SPILLS = SLOTS / 2 };
+    enum { SPILLS = SLOTS / 2 };
+    const UINT QUARTER = (getenv("XS_TEST_MIRROR_LARGE") ? 8 : 4) * WIDTH;
+    const UINT EXTENT = QUARTER - WIDTH;
+    const char *expected = getenv("XS_TEST_MIRROR_BLOCKS"), *fail = getenv("XS_TEST_MIRROR_FAIL");
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = SPILLS * EXTENT,
@@ -1326,7 +1337,7 @@ static int check_mirror_spills(HMODULE dll, struct xs_cmd_list *list, struct xs_
     HANDLE done;
     BYTE *data = VirtualAlloc(NULL, EXTENT + SLOTS * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     UINT64 addresses[SPILLS];
-    UINT i, j, pass;
+    UINT i, j, pass, reserved;
     BYTE *mapped;
 
     EXPECT(data);
@@ -1335,8 +1346,18 @@ static int check_mirror_spills(HMODULE dll, struct xs_cmd_list *list, struct xs_
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &props, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    spill_host = device->host_dev->lpVtbl;
+    vtbl.CreateCommittedResource = capture_spill;
+    if (fail) fail_reserve = strtoul(fail, NULL, 10);
+    reserving = true;
+    device->host_dev->lpVtbl = &vtbl;
     write_srv(heap, 0, (UINT_PTR)data, 256);
     bind_and_consume(list, 0, table);
+    device->host_dev->lpVtbl = spill_host;
+    reserving = false;
+    reserved = spill_count;
+    if (expected) EXPECT(reserved == strtoul(expected, NULL, 10));
+    if (fail_reserve) EXPECT(reserve_attempts == fail_reserve);
     EXPECT(device->transient_size >= 4 * QUARTER);
     device->transient_size = 4 * QUARTER;
 
@@ -1351,11 +1372,11 @@ static int check_mirror_spills(HMODULE dll, struct xs_cmd_list *list, struct xs_
     }
     for (i = 0; i < SPILLS; ++i)
         write_srv(heap, 2 * i, (UINT_PTR)data + i * PAGE, EXTENT);
-    spill_host = device->host_dev->lpVtbl;
-    vtbl.CreateCommittedResource = capture_spill;
     device->host_dev->lpVtbl = &vtbl;
     bind_and_consume(list, 0, table);
     device->host_dev->lpVtbl = spill_host;
+    if (reserved >= (EXTENT > 3 * WIDTH ? 2 : 1)) EXPECT(spill_count == reserved);
+    else EXPECT(spill_count > reserved);
     for (i = 0; i < SPILLS; ++i)
     {
         addresses[i] = entries[2 * i].staged_host_va;
@@ -1401,8 +1422,8 @@ static int check_mirror_spills(HMODULE dll, struct xs_cmd_list *list, struct xs_
     IUnknown_Release((IUnknown *)queue);
     CloseHandle(done);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
-    printf("Rebound and refreshed %u overflow mirrors in %u upload buffers alongside native SRVs\n",
-            SPILLS, spill_count);
+    printf("Rebound and refreshed %u overflow mirrors alongside native SRVs. Upload buffers %u (%u reserved).\n",
+            SPILLS, spill_count, reserved);
     return 0;
 }
 

@@ -523,20 +523,41 @@ static int check_pool_budget_mixed(HMODULE dll, struct xs_device *device, struct
 {
     const UINT64 block_bytes = 64ull << 20;
     const bool expect_reuse = !!getenv("XS_TEST_POOL_BUDGET_REUSE");
+    const bool buffers = !!getenv("XS_TEST_POOL_BUDGET_BUFFER");
     D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
             DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
     const GUID *iid = GUID_EXPORT(IID_ID3D12Resource);
-    struct xs_mem_pool *pool = &device->mem_pools[0];
+    struct xs_mem_pool *pool = &device->mem_pools[buffers];
+    struct xs_spill_reserve *spares = &device->spill[buffers];
+    const UINT other_count = device->spill[!buffers].count;
     struct xs_resource *resources[5], *spill, *replacement;
+    const char *reserve = getenv("XS_TEST_SPILL_HEAPS");
+    ID3D12Heap *next = NULL;
+    unsigned int count = reserve ? strtoul(reserve, NULL, 10) : 0;
     unsigned int i;
 
-    /* With an 80 MiB budget the fifth 16 MiB image grows the pool in L0. */
+    if (buffers)
+    {
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 16ull << 20;
+        desc.Height = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    }
+    if (reserve)
+    {
+        EXPECT(spares->count == count && !pool->block_count);
+        if (count) next = spares->heaps[count - 1];
+    }
+    /* With an 80 MiB budget the fifth 16 MiB resource grows the pool in L0. */
     for (i = 0; i < ARRAYSIZE(resources); ++i)
     {
         CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, iid, (void **)&resources[i]));
         EXPECT(resources[i]->host_is_pooled && resources[i]->host_pool_block == (i == 4));
+        if (reserve) EXPECT(spares->count == count - (count && i == 4));
     }
+    if (next) EXPECT(pool->blocks[1].heap == next);
     EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == 2
             && !pool->blocks[0].sysmem && pool->blocks[1].sysmem);
     desc.Width *= 2;
@@ -544,8 +565,11 @@ static int check_pool_budget_mixed(HMODULE dll, struct xs_device *device, struct
             NULL, iid, (void **)&spill));
     EXPECT(!spill->host_is_pooled && spill->host_in_sysmem);
 
+    /* A buffer slice is limited to 16 MiB. Keep the 32 MiB request above
+     * as the dedicated control and retire exactly one buffer slice. */
+    if (buffers) desc.Width /= 2;
     IUnknown_Release((IUnknown *)resources[0]);
-    IUnknown_Release((IUnknown *)resources[1]);
+    if (!buffers) IUnknown_Release((IUnknown *)resources[1]);
     Sleep(3100);
     CHECK(present(queue));
     EXPECT(!device->retired_count);
@@ -554,11 +578,28 @@ static int check_pool_budget_mixed(HMODULE dll, struct xs_device *device, struct
     EXPECT(replacement->host_is_pooled == expect_reuse && replacement->host_in_sysmem != expect_reuse);
     if (expect_reuse) EXPECT(!replacement->host_pool_block && !replacement->host_pool_off);
     EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == 2);
+    if (reserve) EXPECT(spares->count == count - !!count);
+    if (count == 1 && expect_reuse)
+    {
+        struct xs_resource *more[4];
+
+        if (!buffers) desc.Width /= 2;
+        for (i = 0; i < ARRAYSIZE(more); ++i)
+        {
+            CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, iid, (void **)&more[i]));
+            EXPECT(more[i]->host_is_pooled && more[i]->host_pool_block == 1 + (i == 3));
+        }
+        EXPECT(!spares->count && pool->block_count == 3 && pool->blocks[2].sysmem);
+        EXPECT(device->vram_placed_bytes == block_bytes);
+        for (i = 0; i < ARRAYSIZE(more); ++i) IUnknown_Release((IUnknown *)more[i]);
+    }
+    EXPECT(device->spill[!buffers].count == other_count);
     printf("Mixed budget: spilled with only L0 space available, retired local range reused: %u\n",
             (unsigned int)replacement->host_is_pooled);
     IUnknown_Release((IUnknown *)replacement);
     IUnknown_Release((IUnknown *)spill);
-    for (i = 2; i < ARRAYSIZE(resources); ++i) IUnknown_Release((IUnknown *)resources[i]);
+    for (i = buffers ? 1 : 2; i < ARRAYSIZE(resources); ++i) IUnknown_Release((IUnknown *)resources[i]);
     return 0;
 }
 

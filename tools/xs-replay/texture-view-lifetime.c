@@ -1,4 +1,4 @@
-/* Check the native lifetime of Scarlett texture descriptors at the Vulkan boundary. */
+/* Check the native lifetime of Scarlett descriptors at the Vulkan boundary. */
 #define COBJMACROS
 #define INITGUID
 #define WIDL_C_INLINE_WRAPPERS
@@ -30,6 +30,9 @@ static volatile LONG tracking, creating_heap, created, destroyed, early, publish
 static volatile LONG creating_placed, placed_tracking, placed_seq;
 static volatile LONG placed_view_destroy_seq, placed_image_destroy_seq, placed_mem_free_seq;
 static HANDLE changed;
+static HANDLE resume_update;
+static volatile LONG cbv_phase;
+static VkDescriptorBufferInfo first_cbv, last_cbv;
 
 static VkResult WINAPI create_image(VkDevice device, const VkImageCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkImage *out)
@@ -105,8 +108,44 @@ static void WINAPI update_descriptors(VkDevice device, uint32_t count, const VkW
 {
     unsigned int i;
     BOOL found = FALSE, sampled_found = FALSE;
+    BOOL finish_cbv = FALSE;
+
+    if (InterlockedCompareExchange(&cbv_phase, 0, 0))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            const VkWriteDescriptorSet *w = &writes[i];
+            const VkDescriptorBufferInfo *info;
+
+            if (w->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || w->dstArrayElement > SLOT
+                    || SLOT - w->dstArrayElement >= w->descriptorCount)
+                continue;
+            info = &w->pBufferInfo[SLOT - w->dstArrayElement];
+            if (InterlockedCompareExchange(&cbv_phase, 2, 1) == 1)
+            {
+                /* The worker has read the live pointer but has not yet
+                 * passed it to Vulkan. Let the producer overwrite it. */
+                first_cbv = *info;
+                SetEvent(changed);
+                if (WaitForSingleObject(resume_update, 5000) != WAIT_OBJECT_0
+                        || info->buffer != first_cbv.buffer || info->offset != first_cbv.offset
+                        || info->range != first_cbv.range)
+                    InterlockedIncrement(&errors);
+            }
+            else
+            {
+                last_cbv = *info;
+                finish_cbv = TRUE;
+            }
+        }
+    }
 
     update_sets(device, count, writes, copy_count, copies);
+    if (finish_cbv)
+    {
+        InterlockedExchange(&cbv_phase, 0);
+        SetEvent(changed);
+    }
     if (InterlockedCompareExchange(&creating_heap, 0, 0))
     {
         if (count && writes[0].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
@@ -219,6 +258,60 @@ static PFN_vkVoidFunction WINAPI instance_proc(VkInstance instance, const char *
         return (PFN_vkVoidFunction)device_proc;
     }
     return orig;
+}
+
+static int check_concurrent_cbvs(HMODULE backend, ID3D12Device *device)
+{
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 1024,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+    void (CDECL *set_group_batch)(ID3D12DescriptorHeap *);
+    void (CDECL *enable_transient)(ID3D12Resource *);
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    ID3D12DescriptorHeap *heap;
+    ID3D12Resource *buffer;
+    unsigned int pass, i;
+
+    CHECK((set_group_batch = (void *)GetProcAddress(backend, "vkd3d_set_descriptor_group_batch")));
+    CHECK((enable_transient = (void *)GetProcAddress(backend, "vkd3d_enable_transient_buffer_srv_cache")));
+    CHECK((resume_update = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &hp, 0, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&buffer)));
+    /* A transient descriptor has no backing owner. Its CPU payload still
+     * has to outlive the update, even on a small ungrouped heap. */
+    enable_transient(buffer);
+    for (pass = 0; pass < 2; ++pass)
+    {
+        hd.NumDescriptors = pass ? 2048 : SLOT + 1;
+        CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap)));
+        dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+        dst.ptr += SLOT * ID3D12Device_GetDescriptorHandleIncrementSize(device, hd.Type);
+        cbv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(buffer);
+        cbv.SizeInBytes = 256;
+        ResetEvent(changed);
+        InterlockedExchange(&cbv_phase, 1);
+        ID3D12Device_CreateConstantBufferView(device, &cbv, dst);
+        CHECK(WaitForSingleObject(changed, 5000) == WAIT_OBJECT_0);
+        if (pass) set_group_batch(heap);
+        for (i = 0; i < 4096; ++i)
+        {
+            cbv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(buffer) + 256 * (1 + (i & 1));
+            ID3D12Device_CreateConstantBufferView(device, &cbv, dst);
+        }
+        if (pass) set_group_batch(NULL);
+        SetEvent(resume_update);
+        CHECK(WaitForSingleObject(changed, 5000) == WAIT_OBJECT_0);
+        CHECK(!errors && !cbv_phase && first_cbv.buffer && first_cbv.buffer == last_cbv.buffer
+                && first_cbv.range == 256 && last_cbv.range == 256 && last_cbv.offset == first_cbv.offset + 512);
+        CHECK(!ID3D12DescriptorHeap_Release(heap));
+    }
+    CHECK(!ID3D12Resource_Release(buffer));
+    CloseHandle(resume_update);
+    return 0;
 }
 
 static HRESULT signal_event(HANDLE event)
@@ -392,6 +485,7 @@ int main(void)
         InterlockedExchange(&placed_tracking, 0);
     }
 
+    CHECK(!check_concurrent_cbvs(backend, device));
     CHECK(!ID3D12Device_Release(device));
     CloseHandle(changed);
     printf("%ld texture view publications, %ld distinct views, %ld released with image, placed order %ld->%ld->%ld.\n",

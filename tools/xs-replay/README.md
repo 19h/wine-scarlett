@@ -283,6 +283,12 @@ Vulkan validation and a CPU Vulkan implementation with one queue family.
 It injects the NV extension, an optional second queue and synthetic submit
 failures in process. The CPU driver sees the successful submissions only.
 
+`--view-loss` injects `VK_ERROR_TOO_MANY_OBJECTS` during a graphics root SRV
+replacement and a compute root UAV replacement. It checks that Close fails,
+submitting a batch containing the invalid list removes the device before any
+Vulkan submit, and both fence waiters wake. The buffer view errors in this
+test are expected.
+
 ```sh
 x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
     -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
@@ -290,7 +296,10 @@ x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
     -o queue-checkpoints.exe "$src/tools/xs-replay/queue-checkpoints.c" -lucrt -luuid
 unset XS_CHECKPOINTS VKD3D_QUEUE_CHECKPOINTS
 "$build/wine" queue-checkpoints.exe
+VKD3D_DISABLE_EXTENSIONS=VK_EXT_shader_subgroup_vote "$build/wine" queue-checkpoints.exe
+VKD3D_DISABLE_EXTENSIONS=VK_EXT_shader_subgroup_ballot "$build/wine" queue-checkpoints.exe
 "$build/wine" queue-checkpoints.exe --wait-loss
+"$build/wine" queue-checkpoints.exe --view-loss
 export VKD3D_QUEUE_CHECKPOINTS=1
 "$build/wine" queue-checkpoints.exe --enabled
 "$build/wine" queue-checkpoints.exe --wrap
@@ -312,6 +321,13 @@ signal. With timeline semaphores, `--wait-loss` instead injects loss in the
 fence worker after a successful software wait. Both check that pending and
 new waits on unrelated fences wake and that the device reports removal.
 The watchdog probes before the failure must leave the device healthy.
+
+The test also compares the subgroup vote and ballot features reported by
+CheckFeatureSupport with the extension list passed to vkCreateDevice. Run
+each disabled-extension case in a fresh process. The experimental
+`XS_SPV_KHR_BALLOT=1` path uses SPV_KHR_shader_ballot only for compute
+shaders on a device with the ballot extension enabled. It uses a distinct
+shader cache key. Other stages and unsupported devices keep core ballots.
 
 Run `xs-present-parity.exe --removed` on the same isolated software stack
 with `XS_LINEAR_READBACK=0` and `1`. The test removes the host device through
@@ -511,6 +527,16 @@ Lanes 32–63 write (17, 18, 12, 10) in `suffix.spv` and (11, 7, 9, 10)
 in `break.spv`, where the loop exits into the middle of the suffix.
 Lanes 0–31 still write (5, 7, 9, 9) in both cases.
 
+Build `shift-wrap.c` against the same XS compiler objects. With the default
+optimizer it checks logical shifts after both wrapping and bounded 32-bit
+additions and subtractions. Pass a directory to save `shift32.spv` and
+`shift64.spv` for Vulkan 1.3 validation. Dispatch one group with a storage
+texel buffer at set 0, binding 0, initialized to 512 guard dwords. For each
+local index `i` below the wave size, the four dwords at byte offset `32*i`
+must equal `(~i + 4u) >> 2`, `(i - 4u) >> 2`, `((i & 15u) + 4u) >> 2`
+and `((i | 4u) - 4u) >> 2`, evaluated with 32-bit unsigned arithmetic.
+All remaining dwords retain the guard value.
+
 The opt-in `XS_TESS_MESH_1D=1` recognizes tessellation-domain mesh entry
 points in PSV0 runtime info version 3 or later. Some producers populate
 only the X count of a three-word indirect mesh record. In that case the
@@ -570,6 +596,30 @@ uses the same inputs and forces counted creation to fail after the ordinary
 bind. Neither mode submits captured shader work. Use an isolated software
 Vulkan runner for these fixtures on a desktop host.
 
+## Descriptor publication
+
+Build the fixture against the matching Wine headers and run it with the
+matching wined3d in an isolated software Vulkan prefix.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -o descriptor-publication-parity.exe \
+    descriptor-publication-parity.c -ld3d12 -ld3dcompiler -luuid
+```
+
+The default test writes descriptors after command-list close with two CPU
+writers and checks the GPU result after each submission. It alternates
+ordinary updates with grouped updates. For virtual heaps, use
+`--before-recording` to publish the same writes before binding the table.
+
+With Vulkan descriptor sets, `--group 32768` measures grouped, permuted
+image copies. `--cbv-group 32768` creates new constant-buffer views over
+alternating banks of tagged data and checks a different table entry each
+pass. Both modes accept a power-of-two count through 32768, defaulting to
+8192. They check all 16 passes and report mean CPU time for the writes and
+submission separately over the last 12. Keep validation enabled for
+correctness checks and compare timing runs under the same validation
+settings. These times measure CPU overhead in the fixture.
+
 ## CPU scratch buffer descriptors
 
 Run `xs-native-srv-parity.exe --scratch-inline` and
@@ -621,6 +671,20 @@ preserves each backing address and view extent. It collects the upload
 buffers during binding, changes overlapping guest ranges after Close and
 compares every byte of the GPU copies on two submissions. It also reports
 the number of backing buffers so individual allocation fallback is visible.
+
+Set `XS_MIRROR_RESERVE_MB` to prepare system upload buffers when the shader
+ring is initialized. This opt-in reserve accepts 16 through 1024 MiB,
+is capped at one sixteenth of available RAM and rounds down to 16 MiB
+blocks. The ordinary overflow allocator takes slices from them and can
+grow on demand. A partial reserve remains usable if allocation fails.
+The reserve changes neither the ring size nor the reuse rules for a slice.
+
+Run `--mirror-spills` with `XS_MIRROR_RESERVE_MB=47 XS_TEST_MIRROR_BLOCKS=2
+XS_TEST_MIRROR_LARGE=1` to check two preallocated blocks with no further
+allocations on the overflow path. Repeat with `XS_TEST_MIRROR_FAIL=2`
+and `XS_TEST_MIRROR_BLOCKS=1` to fail the second allocation. Check the
+entirely on-demand path with `XS_TEST_MIRROR_FAIL=1` and
+`XS_TEST_MIRROR_BLOCKS=0`. The latter two runs must grow during binding.
 
 Run `xs-native-srv-parity.exe --stage-layout` and `--read-layout` to
 check all 16 four-page visibility patterns, invalidation of an empty
@@ -695,7 +759,44 @@ count and reads back the first and last views and the two views on either
 side of the former tracking limit. A full tracking table could previously
 leave a view with its initial bytes even when the ring had space.
 
+## Large upload pages
+
+Set `XS_LARGE_UPLOAD_SLABS=1` to place upload pages larger than 1 MiB
+and up to 8 MiB in shared 32 MiB upload heaps. This opt-in path keeps
+the normal allocator leases and 256 MiB idle page budget. It limits
+shared heaps to 512 MiB per device. A page keeps its range while it
+is cached. Unused heaps are released as their last ranges are returned.
+Larger pages, allocation failures and overflow use dedicated resources.
+
+Run `xs-transient-snapshot.exe` with
+`XS_TEST_STAGE_GROWTH=1 XS_TEST_STAGE_SERIAL=1` with the option off
+and on. The second run also checks alignment, overlap and byte retention
+across mixed sizes after cache eviction. Run separately with
+`XS_TEST_STAGE_OWNER=1 XS_TEST_STAGE_READBACK=1` for repeated submission
+and with `XS_TEST_STAGE_OWNER=1 XS_TEST_STAGE_REVERSE=1` for concurrent
+recording. To check dedicated allocation after all 16 heaps fill, use
+`XS_LARGE_UPLOAD_SLABS=1 XS_TEST_STAGE_OWNER=1 XS_TEST_STAGE_SERIAL=1 XS_TEST_STAGE_UPLOAD_LIMIT=1`.
+This test retains 520 MiB of uploads in one recording before resetting
+the allocator.
+
 ## Raw resource sweep under memory pressure
+
+To check texture spill heap ownership in `raw-sweep-parity.exe`, use
+`XS_TEST_POOL_BUDGET=1 XS_TEST_POOL_BUDGET_MIXED=1 XS_TEST_POOL_BUDGET_REUSE=1 XS_VRAM_BUDGET_MB=80 XS_RELEASE_FRAMES=0`.
+Run with `XS_TEST_SPILL_HEAPS=0`, then with
+`XS_TEST_SPILL_HEAPS=2 XS_SPILL_HEAP_RESERVE_MB=128`. Only the fifth
+16 MiB texture should consume a reserved heap. A retired local range
+must remain eligible ahead of any spare. Run again with
+`XS_TEST_SPILL_HEAPS=1 XS_SPILL_HEAP_RESERVE_MB=95` to test rounding and
+ordinary growth after exhaustion. Repeat for buffers by adding
+`XS_TEST_POOL_BUDGET_BUFFER=1` and using `XS_SPILL_BUFFER_RESERVE_MB`
+for the requested size. Set both reserves to check that each pool
+consumes only heaps of its own type. Both reserves are off by default.
+It trades device initialization time and host RAM for fewer driver calls
+during explicit L0 growth. Each request accepts up to 16384 MiB, rounded
+down to whole 64 MiB blocks. The combined reserve uses at most 16384 MiB
+and at most one quarter of available physical memory, with texture heaps
+allocated first. Ordinary growth remains available after exhaustion.
 
 Run `raw-sweep-parity.exe` with `XS_TEST_POOL_BACKING=1 XS_VRAM_BUDGET_MB=256 XS_RELEASE_FRAMES=0`
 and repeat with `XS_TEST_POOL_BUDGET_BUFFER=1`. On a discrete adapter the
@@ -1009,6 +1110,24 @@ compilation exceeds the replay's memory budget. The headless helper enables
 RenderDoc's single-threaded pipeline compilation for the current process.
 Keep RenderDoc's job workers available for the rest of the replay.
 
+### Check pipeline queue ordering
+
+The first draw or dispatch promotes an outstanding preload ahead of other
+preloads in its worker class. If translation moves a requested job into a
+heavy or giant queue, it retains that priority. An active mesh pair can
+still block selection, and a running driver compile runs to completion.
+The host compiler memory limits and wait budgets continue to apply.
+
+Run the portable queue test with assertions enabled to compare promotions,
+duplicate references, ring growth, wraparound and removal past a busy pair
+against two FIFO lists.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -I"$wine_src/dlls/d3d12_xs" \
+    "$wine_src/tools/xs-replay/pso-queue.c" -o "$scene/pso-queue"
+"$scene/pso-queue"
+```
+
 ### Prepare a Wine pipeline cache offline
 
 Use `warm-compute.c` to compile captured guest compute shaders through a built
@@ -1103,14 +1222,22 @@ pointing at the cache this wrote, and leave `XS_CORPUS_DIR` unset while measurin
 | `XS_FUSE_INDIRECT_INITIALIZER=1` | Fuse single-record indirect argument clamping and the exact archived `CS_BatchCullInitArgs_1a720ef8_Wrapped` initializer for paged UAVs. The helper uses the GPU's current storage view. Views above 32 KiB and strides outside 16–1,024 bytes in 16-byte multiples use the original dispatch with normalized arguments. | `Recorded bounded indirect initializer` with `WINEDEBUG=+d3d12_xs` |
 | `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 
-Since 2026-12-07 these are on by default and `=0` turns one off:
-`XS_WIDE_BUFFER_SRV`, `XS_RAW_WINDOW_SRV`, `XS_RAW_WINDOW_VECTOR_META`,
+On capable hosts the default for raw and structured buffers is a mutable
+storage buffer descriptor. `XS_SSBO_BUF_SRV=0` disables that path, including
+its root and UAV variants. `XS_SSBO_ROOT_SRV=0` or `XS_SSBO_BUF_UAV=0` can
+disable the corresponding variant individually. Rebinding unique raw texel
+views at draw frequency can exhaust driver objects. Use the software fixture
+above to test that failure. `XS_RAW_WINDOW_SRV=1` requests shared raw windows
+only on the texel buffer path.
+
+The following options default to enabled and accept `=0` to disable them.
+`XS_WIDE_BUFFER_SRV`, `XS_RAW_WINDOW_VECTOR_META`,
 `XS_BUFFER_EXEC_GUARD`, `XS_STATIC_PRIVATE_WATCH`, `XS_WATCH_SCATTER`,
 `XS_VOLATILE_BUFFER_CLEAR`, `XS_FUSE_INDIRECT_INITIALIZER`,
 `XS_COALESCE_ORDER_POINTS`, and outside this table `XS_BATCH_WATCH`,
 `XS_COMPACT_PLACED_BUFFERS`, `XS_COMPUTE_BATCH`, `XS_EI_BATCH`, `XS_EI_MERGE`
 and `XS_DIRECT_PRESENT`. Any other value keeps a switch on. The remaining rows
-stay opt-in with `=1`; `XS_SPARSE_BUFFERS` removed the device in the title.
+stay opt-in with `=1`. `XS_SPARSE_BUFFERS` removed the device in the title.
 
 Use independent runs with each switch toggled and a shared warmed cache to
 compare upload and present time, frame-time percentiles and captured output.
@@ -1273,9 +1400,11 @@ env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
     "$wine_build/wine" "$scene/xs-watch-layout.exe"
 ```
 
-The readback publication fixture checks a delayed copy across two layout
-regions, including same-address replacement, decommit, reset, protection
-changes, row padding and write watch. Run it against the matching Unix NTDLL.
+The readback publication fixture checks delayed copies across two and three
+layout regions, including same-address replacement, decommit, reset,
+protection changes, row padding and write watch. A 4 MiB unaligned copy must
+survive an unrelated protection change and reject decommit and recommit in
+any of its three regions. Run it against the matching Unix NTDLL.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -Wall -idirafter include \
@@ -1537,6 +1666,9 @@ it like the detile fixture and link with `-ld3d12` and `-ld3dcompiler`.
 shader-visible slot. It alternates seven mip levels of SRVs and UAVs,
 revisits them through prepared and ordinary writes, clears the slot and
 releases the heap. Each distinct view stays alive until image release.
+It also pauses a Vulkan update while the producer overwrites a transient
+constant buffer slot 4,096 times. It checks that the original payload stays
+valid and the replacement reaches the next update on small and grouped heaps.
 Run with the same isolated software Vulkan setup as the checkpoint test.
 Wake the descriptor worker on every write so the fixture can observe each
 publication independently.
@@ -1746,7 +1878,11 @@ compiler flags. Run it on the software runner with two host queues.
 The 67-image case crosses the VA journal, multiple readback blocks and
 transfer batches. It checks row padding, images already in copy-source
 state and a temporary alias that must suppress exactly one publication.
-It repeats with different contents after completion to check slot reuse.
+It alternates small and large footprints with different contents after
+completion, including 2 MiB and 4 MiB copies. Fully released 2 MiB blocks
+can be partitioned for another size. The pool retains at most 64 MiB of
+completely idle mappings. A partial block stays in its original size class
+while any recording or submission holds a slot.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \

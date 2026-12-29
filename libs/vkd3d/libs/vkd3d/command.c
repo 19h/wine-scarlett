@@ -277,12 +277,28 @@ struct vkd3d_queue_intervals
     bool stopped;
 };
 
+/* The CRT can issue separate unbuffered writes for each field of fprintf.
+ * Assemble each record before taking the stream lock so a concurrent Wine
+ * trace doesn't split it, and keep file I/O under the queue lock short. */
+static bool VKD3D_PRINTF_FUNC(1, 2) vkd3d_intervals_log(const char *format, ...)
+{
+    char line[512];
+    va_list args;
+    int len;
+
+    va_start(args, format);
+    len = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+
+    return len > 0 && (size_t)len < sizeof(line) && fwrite(line, 1, len, stderr) == (size_t)len;
+}
+
 static void vkd3d_intervals_stop(struct vkd3d_queue *queue, const char *reason)
 {
     if (!queue->intervals || queue->intervals->stopped)
         return;
 
-    fprintf(stderr, "VKSPAN_SKIP q=%p reason=%s\n", queue, reason);
+    vkd3d_intervals_log("VKSPAN_SKIP q=%p reason=%s\n", queue, reason);
     queue->intervals->stopped = true;
 }
 
@@ -353,12 +369,11 @@ static bool vkd3d_intervals_calibrate(struct vkd3d_queue *queue)
     if (VK_CALL(vkGetCalibratedTimestampsEXT(queue->device->vk_device, 1, &info, &gpu, &deviation)) != VK_SUCCESS)
         return false;
     QueryPerformanceCounter(&after);
-    fprintf(stderr, "VKCAL q=%p clock=%llu cpu=%llu freq=%llu gpu=%llu ns=%.9f err=%llu ticks=%llu\n",
+    return vkd3d_intervals_log("VKCAL q=%p clock=%llu cpu=%llu freq=%llu gpu=%llu ns=%.9f err=%llu ticks=%llu\n",
             queue, (unsigned long long)GetTickCount64(),
             (unsigned long long)(before.QuadPart + (after.QuadPart - before.QuadPart) / 2),
             (unsigned long long)freq.QuadPart, (unsigned long long)gpu, queue->device->vk_info.device_limits.timestampPeriod,
             (unsigned long long)deviation, (unsigned long long)(after.QuadPart - before.QuadPart));
-    return true;
 }
 
 static bool vkd3d_intervals_read(struct vkd3d_queue *queue, unsigned int index)
@@ -374,11 +389,10 @@ static bool vkd3d_intervals_read(struct vkd3d_queue *queue, unsigned int index)
         return false;
     if (s->upload_prefix)
         upload_end = timestamps[count - 1];
-    fprintf(stderr, "VKSPAN q=%p seq=%llu cpu=%llu begin=%llu end=%llu n=%u wait=%u signal=%u"
+    return vkd3d_intervals_log("VKSPAN q=%p seq=%llu cpu=%llu begin=%llu end=%llu n=%u wait=%u signal=%u"
             " up=%llu prefix=%u extra=%u\n", queue, (unsigned long long)s->serial, (unsigned long long)s->sent,
             (unsigned long long)timestamps[0], (unsigned long long)timestamps[1], s->buffers, s->waits, s->signals,
             (unsigned long long)upload_end, s->upload_prefix, s->extra_uploads);
-    return true;
 }
 
 static void vkd3d_intervals_destroy(struct vkd3d_queue *queue)
@@ -501,7 +515,7 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
     object->checkpoint_history = NULL;
     object->intervals = NULL;
     if (intervals && !strcmp(intervals, "1") && !(object->intervals = vkd3d_calloc(1, sizeof(*object->intervals))))
-        fprintf(stderr, "VKSPAN_SKIP q=%p reason=allocation\n", object);
+        vkd3d_intervals_log("VKSPAN_SKIP q=%p reason=allocation\n", object);
     if (device->queue_checkpoints)
     {
         if ((object->checkpoint_history = vkd3d_calloc(1, sizeof(*object->checkpoint_history))))

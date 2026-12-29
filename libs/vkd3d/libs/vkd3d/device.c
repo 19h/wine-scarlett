@@ -3787,24 +3787,26 @@ static void vkd3d_desc_object_cache_init(struct vkd3d_desc_object_cache *cache, 
 {
     static uint64_t s_next_cache_id;
     memset(cache, 0, sizeof(*cache));
-    cache->size = size;
+    vkd3d_mutex_init(&cache->mutex);
+    cache->size = align(size, 16);
     cache->id = __atomic_add_fetch(&s_next_cache_id, 1, __ATOMIC_RELAXED);
 }
 
 static void vkd3d_desc_object_cache_cleanup(struct vkd3d_desc_object_cache *cache)
 {
-    union d3d12_desc_object u;
-    unsigned int i;
-    void *next;
+    struct vkd3d_desc_cache_block *block, *next;
 
-    for (i = 0; i < ARRAY_SIZE(cache->heads); ++i)
+    for (block = cache->available; block; block = next)
     {
-        for (u.object = cache->heads[i].head; u.object; u.object = next)
-        {
-            next = u.header->next;
-            vkd3d_free(u.object);
-        }
+        next = block->next;
+        vkd3d_free(block);
     }
+    for (block = cache->empty; block; block = next)
+    {
+        next = block->next;
+        vkd3d_free(block);
+    }
+    vkd3d_mutex_destroy(&cache->mutex);
 }
 
 /* ID3D12ShaderCacheSession */

@@ -3104,152 +3104,133 @@ ULONG vkd3d_resource_decref(ID3D12Resource *resource)
     return d3d12_resource_decref(impl_from_ID3D12Resource(resource));
 }
 
-#define HEAD_INDEX_MASK (ARRAY_SIZE(cache->heads) - 1)
-
-/* Objects are cached so that vkd3d_view_incref() can safely check the refcount of an
- * object freed by another thread. This could be implemented as a single atomic linked
- * list, but it requires handling the ABA problem, which brings issues with cross-platform
- * support, compiler support, and non-universal x86-64 support for 128-bit CAS. */
+/* A racing weak reference can still read a released object's refcount.
+ * Recycle payloads without moving or freeing their storage before device
+ * teardown. Each allocation contributes as many pointer slots as objects,
+ * so returning a batch can never require an allocation. The stack stores
+ * object addresses, not links through the (usually cold) objects. */
 #define VKD3D_OBJ_TLS_SLOTS 2u
 #define VKD3D_OBJ_TLS_CAP 64u
-#define VKD3D_OBJ_TLS_BATCH 16u
+#define VKD3D_OBJ_TLS_BATCH (VKD3D_OBJ_TLS_CAP / 2)
 
-static __thread struct
+struct vkd3d_desc_cache_local
 {
     uint64_t id;
     unsigned int count;
     void *items[VKD3D_OBJ_TLS_CAP];
-} desc_obj_tls[VKD3D_OBJ_TLS_SLOTS];
+};
+
+static __thread struct vkd3d_desc_cache_local desc_obj_tls[VKD3D_OBJ_TLS_SLOTS];
+
+static inline struct vkd3d_desc_cache_local *vkd3d_desc_cache_local(const struct vkd3d_desc_object_cache *cache)
+{
+    struct vkd3d_desc_cache_local *empty = NULL;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(desc_obj_tls); ++i)
+    {
+        if (desc_obj_tls[i].id == cache->id)
+            return &desc_obj_tls[i];
+        if (!empty && !desc_obj_tls[i].count)
+            empty = &desc_obj_tls[i];
+    }
+    /* A device may have been destroyed on a different thread. Never
+     * dereference or return a pointer under a different device's id. */
+    if (empty)
+        empty->id = cache->id;
+    return empty;
+}
 
 static void *vkd3d_desc_object_cache_get(struct vkd3d_desc_object_cache *cache)
 {
-    union d3d12_desc_object u;
-    unsigned int i, s;
+    struct vkd3d_desc_cache_local *local = vkd3d_desc_cache_local(cache);
+    struct vkd3d_desc_cache_block *block;
+    unsigned int count, i;
+    void *object;
 
-    STATIC_ASSERT(!(ARRAY_SIZE(cache->heads) & HEAD_INDEX_MASK));
+    if (local && local->count)
+        return local->items[--local->count];
 
-    for (s = 0; s < VKD3D_OBJ_TLS_SLOTS; ++s)
+    vkd3d_mutex_lock(&cache->mutex);
+    if (!(block = cache->available))
     {
-        if (desc_obj_tls[s].id == cache->id && desc_obj_tls[s].count)
-            return desc_obj_tls[s].items[--desc_obj_tls[s].count];
-    }
+        uint8_t *storage;
 
-    i = vkd3d_atomic_increment_u32(&cache->next_index) & HEAD_INDEX_MASK;
-    for (;;)
-    {
-        if (vkd3d_atomic_compare_exchange_u32(&cache->heads[i].spinlock, 0, 1))
+        /* Keep the buffer payload, including its backing reference, on
+         * one cache line. Other view types retain their natural stride. */
+        if (!(block = vkd3d_malloc(offsetof(struct vkd3d_desc_cache_block, storage)
+                + 63 + ARRAY_SIZE(block->items) * cache->size)))
         {
-            if ((u.object = cache->heads[i].head))
-            {
-                unsigned int popped = 1;
-                void *first = u.object;
-                void *cur = u.header->next;
-                unsigned int slot = VKD3D_OBJ_TLS_SLOTS;
-
-                for (s = 0; s < VKD3D_OBJ_TLS_SLOTS; ++s)
-                    if (desc_obj_tls[s].id == cache->id || !desc_obj_tls[s].count) { slot = s; break; }
-                if (slot < VKD3D_OBJ_TLS_SLOTS)
-                {
-                    if (desc_obj_tls[slot].id != cache->id)
-                    {
-                        desc_obj_tls[slot].id = cache->id;
-                        desc_obj_tls[slot].count = 0;
-                    }
-                    while (cur && popped < VKD3D_OBJ_TLS_BATCH && desc_obj_tls[slot].count < VKD3D_OBJ_TLS_CAP)
-                    {
-                        union d3d12_desc_object n = {cur};
-                        cur = n.header->next;
-                        desc_obj_tls[slot].items[desc_obj_tls[slot].count++] = n.object;
-                        ++popped;
-                    }
-                }
-                cache->heads[i].head = cur;
-                vkd3d_atomic_exchange_u32(&cache->heads[i].spinlock, 0);
-                __atomic_sub_fetch(&cache->free_count, popped, __ATOMIC_RELAXED);
-                return first;
-            }
-            vkd3d_atomic_exchange_u32(&cache->heads[i].spinlock, 0);
+            vkd3d_mutex_unlock(&cache->mutex);
+            return NULL;
         }
-        /* Keeping a free count avoids uncertainty over when this loop should terminate,
-         * which could result in excess allocations gradually increasing without limit. */
-        if (cache->free_count < ARRAY_SIZE(cache->heads))
-            return vkd3d_malloc(cache->size);
 
-        i = (i + 1) & HEAD_INDEX_MASK;
+        storage = (uint8_t *)align((uintptr_t)block->storage, 64);
+        for (i = 0; i < ARRAY_SIZE(block->items); ++i)
+            block->items[i] = &storage[i * cache->size];
+        block->next = NULL;
+        cache->available = block;
+        cache->count = ARRAY_SIZE(block->items);
     }
+
+    object = block->items[--cache->count];
+    if (local && cache->count)
+    {
+        count = min(cache->count, VKD3D_OBJ_TLS_BATCH - 1u);
+        cache->count -= count;
+        memcpy(local->items, &block->items[cache->count], count * sizeof(void *));
+        local->count = count;
+    }
+    if (!cache->count)
+    {
+        cache->available = block->next;
+        block->next = cache->empty;
+        cache->empty = block;
+        if (cache->available)
+            cache->count = ARRAY_SIZE(block->items);
+    }
+    vkd3d_mutex_unlock(&cache->mutex);
+    return object;
 }
 
 static void vkd3d_desc_object_cache_push(struct vkd3d_desc_object_cache *cache, void *object)
 {
-    union d3d12_desc_object u = {object};
-    unsigned int i, s, slot = VKD3D_OBJ_TLS_SLOTS;
-    void *head;
+    struct vkd3d_desc_cache_local *local = vkd3d_desc_cache_local(cache);
+    struct vkd3d_desc_cache_block *block;
+    unsigned int count = 1, n;
+    void **items = &object;
 
-    for (s = 0; s < VKD3D_OBJ_TLS_SLOTS; ++s)
+    if (local)
     {
-        if (desc_obj_tls[s].id == cache->id) { slot = s; break; }
-        if (slot == VKD3D_OBJ_TLS_SLOTS && !desc_obj_tls[s].count) slot = s;
-    }
-    if (slot < VKD3D_OBJ_TLS_SLOTS)
-    {
-        if (desc_obj_tls[slot].id != cache->id)
-        {
-            desc_obj_tls[slot].id = cache->id;
-            desc_obj_tls[slot].count = 0;
-        }
-        if (desc_obj_tls[slot].count < VKD3D_OBJ_TLS_CAP)
-        {
-            desc_obj_tls[slot].items[desc_obj_tls[slot].count++] = object;
+        local->items[local->count++] = object;
+        if (local->count < ARRAY_SIZE(local->items))
             return;
-        }
-        /* Flush half the TLS magazine to a shard in one spinlock acquisition. */
-        {
-            unsigned int flush_n = VKD3D_OBJ_TLS_CAP / 2u;
-            unsigned int base = desc_obj_tls[slot].count - flush_n;
-            void *chain_head = object, *chain_tail = object;
-            unsigned int k;
-
-            for (k = 0; k < flush_n; ++k)
-            {
-                union d3d12_desc_object item = {desc_obj_tls[slot].items[base + k]};
-                item.header->next = chain_head;
-                chain_head = item.object;
-            }
-            desc_obj_tls[slot].count = base;
-
-            i = vkd3d_atomic_increment_u32(&cache->next_index) & HEAD_INDEX_MASK;
-            for (;;)
-            {
-                if (vkd3d_atomic_compare_exchange_u32(&cache->heads[i].spinlock, 0, 1))
-                    break;
-                i = (i + 1) & HEAD_INDEX_MASK;
-            }
-            ((union d3d12_desc_object){chain_tail}).header->next = cache->heads[i].head;
-            cache->heads[i].head = chain_head;
-            vkd3d_atomic_exchange_u32(&cache->heads[i].spinlock, 0);
-            __atomic_add_fetch(&cache->free_count, flush_n + 1u, __ATOMIC_RELAXED);
-            return;
-        }
+        count = VKD3D_OBJ_TLS_BATCH;
+        local->count -= count;
+        items = &local->items[local->count];
     }
 
-    /* Using the same index as above may result in a somewhat uneven distribution,
-     * but the main objective is to avoid costly spinlock contention. */
-    i = vkd3d_atomic_increment_u32(&cache->next_index) & HEAD_INDEX_MASK;
-    for (;;)
+    vkd3d_mutex_lock(&cache->mutex);
+    while (count)
     {
-        if (vkd3d_atomic_compare_exchange_u32(&cache->heads[i].spinlock, 0, 1))
-            break;
-        i = (i + 1) & HEAD_INDEX_MASK;
-    }
+        if (!(block = cache->available) || cache->count == ARRAY_SIZE(block->items))
+        {
+            block = cache->empty;
+            VKD3D_ASSERT(block);
+            cache->empty = block->next;
+            block->next = cache->available;
+            cache->available = block;
+            cache->count = 0;
+        }
 
-    head = cache->heads[i].head;
-    u.header->next = head;
-    cache->heads[i].head = u.object;
-    vkd3d_atomic_exchange_u32(&cache->heads[i].spinlock, 0);
-    vkd3d_atomic_increment_u32(&cache->free_count);
+        n = min(count, ARRAY_SIZE(block->items) - cache->count);
+        memcpy(&block->items[cache->count], items, n * sizeof(void *));
+        cache->count += n;
+        count -= n;
+        items += n;
+    }
+    vkd3d_mutex_unlock(&cache->mutex);
 }
-
-#undef HEAD_INDEX_MASK
 
 static struct vkd3d_cbuffer_desc *vkd3d_buffer_desc_create(struct d3d12_device *device,
         uint32_t magic, VkDescriptorType vk_descriptor_type)
@@ -4401,6 +4382,33 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
         d3d12_device_notify_descriptor_write(device);
 }
 
+/* Take the reference returned by the exchange. Its payload can be cold even
+ * when the descriptor table itself fits in cache. Defer inspecting the
+ * payload until after the group's replacements have been published. */
+static inline void d3d12_desc_queue_displaced(void **views, unsigned int *count, void *old)
+{
+    __builtin_prefetch(old, 0);
+    views[(*count)++] = old;
+}
+
+static void d3d12_desc_retire_group(struct d3d12_descriptor_heap *heap, void **views,
+        unsigned int count, struct d3d12_device *device)
+{
+    unsigned int i, fenced = 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        void *view = views[i];
+
+        if (d3d12_desc_needs_fenced_retire(view))
+            views[fenced++] = view;
+        else
+            vkd3d_view_decref(view, device);
+    }
+    if (fenced)
+        d3d12_heap_push_displaced_views(heap, views, fenced, device);
+}
+
 static void d3d12_desc_publish_group_batch(void)
 {
     struct d3d12_descriptor_heap *heap = descriptor_group_batch.heap;
@@ -4420,7 +4428,7 @@ static void d3d12_desc_publish_group_batch(void)
         unsigned int count = descriptor_group_batch.displaced_count;
 
         descriptor_group_batch.displaced_count = 0;
-        d3d12_heap_push_displaced_views(heap, descriptor_group_batch.displaced, count, heap->device);
+        d3d12_desc_retire_group(heap, descriptor_group_batch.displaced, count, heap->device);
     }
 }
 
@@ -4496,18 +4504,15 @@ static inline void descriptor_heap_write_atomic(struct d3d12_descriptor_heap *de
     else if (!dst->next)
         d3d12_desc_mark_as_modified(dst, descriptor_heap, device);
 
-    if (d3d12_desc_needs_fenced_retire(old))
+    if (old && descriptor_group_batch.heap == descriptor_heap)
     {
-        if (descriptor_group_batch.heap == descriptor_heap)
-        {
-            descriptor_group_batch.displaced[descriptor_group_batch.displaced_count++] = old;
-            if (descriptor_group_batch.displaced_count == VKD3D_DESCRIPTOR_GROUP_BATCH_DISPLACED)
-                d3d12_desc_publish_group_batch();
-        }
-        else
-        {
-            d3d12_heap_push_displaced_views(descriptor_heap, &old, 1, device);
-        }
+        d3d12_desc_queue_displaced(descriptor_group_batch.displaced, &descriptor_group_batch.displaced_count, old);
+        if (descriptor_group_batch.displaced_count == VKD3D_DESCRIPTOR_GROUP_BATCH_DISPLACED)
+            d3d12_desc_publish_group_batch();
+    }
+    else if (d3d12_desc_needs_fenced_retire(old))
+    {
+        d3d12_heap_push_displaced_views(descriptor_heap, &old, 1, device);
     }
     else
     {
@@ -4573,8 +4578,8 @@ static bool d3d12_desc_copy_shared_group(struct d3d12_descriptor_heap *dst_heap,
         unsigned int bit = vkd3d_log2i(remaining & -remaining);
         void *old = vkd3d_atomic_exchange_ptr(&dst[bit].s.u.object, u.object);
 
-        if (dst_heap->use_vk_heaps && old != u.object && d3d12_desc_needs_fenced_retire(old))
-            displaced[(*displaced_count)++] = old;
+        if (dst_heap->use_vk_heaps && old && old != u.object)
+            d3d12_desc_queue_displaced(displaced, displaced_count, old);
         else
             d3d12_desc_release_old_immediate(old, device);
     }
@@ -4627,8 +4632,8 @@ void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src,
                     continue;
                 new_obj = d3d12_desc_get_object_ref(&src[i], device);
                 old = vkd3d_atomic_exchange_ptr(&dst[i].s.u.object, new_obj);
-                if (dst_heap->use_vk_heaps && old != new_obj && d3d12_desc_needs_fenced_retire(old))
-                    displaced[displaced_count++] = old;
+                if (dst_heap->use_vk_heaps && old && old != new_obj)
+                    d3d12_desc_queue_displaced(displaced, &displaced_count, old);
                 else
                     d3d12_desc_release_old_immediate(old, device);
                 if (old != new_obj)
@@ -4639,7 +4644,7 @@ void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src,
             d3d12_desc_mark_group_mask(dst_heap, dst->index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE,
                     mask << group_offset, device);
         if (displaced_count)
-            d3d12_heap_push_displaced_views(dst_heap, displaced, displaced_count, device);
+            d3d12_desc_retire_group(dst_heap, displaced, displaced_count, device);
         dst += length;
         src += length;
         count -= length;

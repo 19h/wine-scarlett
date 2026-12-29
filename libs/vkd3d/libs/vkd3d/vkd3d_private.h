@@ -885,7 +885,6 @@ struct vkd3d_desc_header
 {
     uint32_t magic;
     unsigned int volatile refcount;
-    void *next;
     VkDescriptorType vk_descriptor_type;
     uint32_t buffer_offset_key;
 };
@@ -2006,17 +2005,18 @@ struct vkd3d_uav_clear_state
 HRESULT vkd3d_uav_clear_state_init(struct vkd3d_uav_clear_state *state, struct d3d12_device *device);
 void vkd3d_uav_clear_state_cleanup(struct vkd3d_uav_clear_state *state, struct d3d12_device *device);
 
-struct desc_object_cache_head
+struct vkd3d_desc_cache_block
 {
-    void *head;
-    unsigned int spinlock;
+    struct vkd3d_desc_cache_block *next;
+    void *items[128];
+    uint8_t storage[];
 };
 
 struct vkd3d_desc_object_cache
 {
-    struct desc_object_cache_head heads[16];
-    unsigned int next_index;
-    unsigned int free_count;
+    struct vkd3d_mutex mutex;
+    struct vkd3d_desc_cache_block *available, *empty;
+    unsigned int count; /* free pointers in the first available block, all others are full */
     size_t size;
     uint64_t id;
 };

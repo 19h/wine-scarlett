@@ -4041,6 +4041,9 @@ struct xs_linear_copy
     bool invalid;
 };
 
+#define XS_LINEAR_BLOCK_SIZE (2u << 20)
+#define XS_LINEAR_SLOT_SIZE (XS_LINEAR_BLOCK_SIZE / 64)
+
 /* Private copy destinations are never returned to the guest. Keep the
  * mapping live across recordings and reserve a disjoint footprint for
  * every copy until its last recording and completion reference is gone. */
@@ -4049,7 +4052,9 @@ struct xs_linear_block
     struct xs_linear_block *next, **prev;
     struct xs_linear_pool *pool;
     ID3D12Resource *buffer;
-    UINT bucket, available, mask;
+    UINT_PTR data;
+    UINT size, bucket;
+    UINT64 available, mask;
     struct xs_linear_copy slots[];
 };
 
@@ -4058,7 +4063,8 @@ struct xs_linear_pool
     SRWLOCK lock;
     LONG refs;
     UINT64 idle;
-    struct xs_linear_block *free_list[7];
+    struct xs_linear_block *partial[8];
+    struct xs_linear_block *spare[2];
     struct xs_linear_copy *active[XS_VA_REGION_COUNT];
 };
 
@@ -4070,7 +4076,7 @@ struct xs_linear_pool
 void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size)
 {
     struct xs_linear_pool *pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
-    const UINT64 reach = (65536ull << (ARRAY_SIZE(pool->free_list) - 1)) - 1;
+    const UINT64 reach = (XS_LINEAR_SLOT_SIZE << (ARRAY_SIZE(pool->partial) - 1)) - 1;
     struct xs_linear_copy *c;
     UINT64 first, last, end, i;
 
@@ -4111,27 +4117,28 @@ void xs_linear_pool_release(struct xs_linear_pool *pool)
     struct xs_linear_block *block;
     UINT i;
     if (!pool || InterlockedDecrement(&pool->refs)) return;
-    for (i = 0; i < ARRAY_SIZE(pool->free_list); ++i)
-        while ((block = pool->free_list[i]))
+    /* A partial block still holds at least one pool reference. */
+    for (i = 0; i < ARRAY_SIZE(pool->spare); ++i)
+        while ((block = pool->spare[i]))
         {
-            pool->free_list[i] = block->next;
+            pool->spare[i] = block->next;
             xs_free_linear_block(block);
         }
     free(pool);
 }
 
 static struct xs_linear_block *xs_create_linear_block(struct xs_device *dev,
-        struct xs_linear_pool *pool, UINT bucket, UINT count)
+        struct xs_linear_pool *pool, UINT size)
 {
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC bd = {0};
     struct xs_linear_block *block;
-    UINT i, size = 65536u << bucket;
+    UINT count = size == XS_LINEAR_BLOCK_SIZE ? 64 : 1;
     void *data;
 
     if (!(block = calloc(1, sizeof(*block) + count * sizeof(*block->slots)))) return NULL;
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = size * count;
+    bd.Width = size;
     bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -4144,21 +4151,17 @@ static struct xs_linear_block *xs_create_linear_block(struct xs_device *dev,
     }
 
     block->pool = pool;
-    block->bucket = bucket;
-    block->mask = block->available = UINT_MAX >> (32 - count);
-    for (i = 0; i < count; ++i)
-    {
-        block->slots[i].block = block;
-        block->slots[i].copy.source = (UINT_PTR)data + i * size;
-    }
+    block->size = size;
+    block->data = (UINT_PTR)data;
     return block;
 }
 
-/* List only blocks with a free slot. pool->lock protects both indexes
- * and the idle byte count, including unused space in partial blocks. */
+/* Fill partial blocks first. Only the last recording or submission
+ * reference can move a block to the spare list and allow repartitioning.
+ * Charge the idle budget only for mappings we can actually release. */
 static void xs_linear_link_block(struct xs_linear_block *block)
 {
-    block->prev = &block->pool->free_list[block->bucket];
+    block->prev = &block->pool->partial[block->bucket];
     if ((block->next = *block->prev)) block->next->prev = &block->next;
     *block->prev = block;
 }
@@ -4174,10 +4177,11 @@ static struct xs_linear_copy *xs_linear_acquire(struct xs_device *dev, UINT64 by
     struct xs_linear_pool *pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
     struct xs_linear_block *block;
     struct xs_linear_copy *c;
-    UINT bucket = 0, count, slot;
+    UINT bucket = 0, bucket_size, slot;
 
-    while ((65536u << bucket) < bytes && bucket + 1 < ARRAY_SIZE(pool->free_list)) ++bucket;
-    if ((65536u << bucket) < bytes) return NULL;
+    while ((XS_LINEAR_SLOT_SIZE << bucket) < bytes && bucket + 1 < ARRAY_SIZE(pool->partial)) ++bucket;
+    bucket_size = XS_LINEAR_SLOT_SIZE << bucket;
+    if (bucket_size < bytes) return NULL;
     if (!pool)
     {
         if (!(pool = calloc(1, sizeof(*pool)))) return NULL;
@@ -4189,26 +4193,36 @@ static struct xs_linear_copy *xs_linear_acquire(struct xs_device *dev, UINT64 by
         }
     }
     AcquireSRWLockExclusive(&pool->lock);
-    if (!(block = pool->free_list[bucket]))
+    if (!(block = pool->partial[bucket]))
     {
-        ReleaseSRWLockExclusive(&pool->lock);
-        count = max(1u, 32u >> bucket);
-        if (!(block = xs_create_linear_block(dev, pool, bucket, count)))
+        UINT size = max(bucket_size, XS_LINEAR_BLOCK_SIZE);
+        UINT index = size > XS_LINEAR_BLOCK_SIZE;
+
+        if ((block = pool->spare[index]))
         {
-            if (count == 1 || !(block = xs_create_linear_block(dev, pool, bucket, 1))) return NULL;
-            count = 1;
+            pool->spare[index] = block->next;
+            pool->idle -= size;
         }
-        AcquireSRWLockExclusive(&pool->lock);
+        else
+        {
+            ReleaseSRWLockExclusive(&pool->lock);
+            if (!(block = xs_create_linear_block(dev, pool, size))
+                    && (size == bucket_size || !(block = xs_create_linear_block(dev, pool, bucket_size))))
+                return NULL;
+            AcquireSRWLockExclusive(&pool->lock);
+        }
+        block->bucket = bucket;
+        block->mask = block->available = ~(UINT64)0 >> (64 - block->size / bucket_size);
         xs_linear_link_block(block);
-        pool->idle += count * (65536u << bucket);
     }
-    slot = __builtin_ctz(block->available);
+    slot = __builtin_ctzll(block->available);
     block->available &= block->available - 1;
     if (!block->available) xs_linear_unlink_block(block);
-    pool->idle -= 65536u << bucket;
     ReleaseSRWLockExclusive(&pool->lock);
     c = &block->slots[slot];
     InterlockedIncrement(&pool->refs);
+    c->block = block;
+    c->copy.source = block->data + slot * bucket_size;
     c->refs = 1;
     return c;
 }
@@ -4247,12 +4261,20 @@ void xs_readbacks_release(const struct xs_readback *records, UINT count)
         *c->prev = c->next;
         if (c->next) c->next->prev = c->prev;
         if (!block->available) xs_linear_link_block(block);
-        block->available |= 1u << (c - block->slots);
-        pool->idle += 65536u << block->bucket;
-        if (block->available == block->mask && pool->idle > (64u << 20))
+        block->available |= (UINT64)1 << (c - block->slots);
+        if (block->available == block->mask)
         {
+            UINT index = block->size > XS_LINEAR_BLOCK_SIZE;
+
             xs_linear_unlink_block(block);
-            pool->idle -= (UINT64)__builtin_popcount(block->mask) << (16 + block->bucket);
+            /* Smaller blocks are single-copy fallbacks on low memory. */
+            if (block->size >= XS_LINEAR_BLOCK_SIZE && pool->idle + block->size <= (64u << 20))
+            {
+                block->next = pool->spare[index];
+                pool->spare[index] = block;
+                pool->idle += block->size;
+                block = NULL;
+            }
         }
         else block = NULL;
         ReleaseSRWLockExclusive(&pool->lock);
@@ -4332,7 +4354,7 @@ static void xs_linear_transition(struct xs_cmd_list *cl, struct xs_resource *r,
     c->copy.pitch = fp.Footprint.RowPitch;
     c->copy.row_bytes = row_size;
     c->footprint = fp;
-    c->footprint.Offset = (UINT64)(c - c->block->slots) << (16 + c->block->bucket);
+    c->footprint.Offset = c->copy.source - c->block->data;
     xs_linear_track(cl->dev, c, generation);
     cl->rb[cl->rb_count++] = (struct xs_readback){.linear = c};
 }

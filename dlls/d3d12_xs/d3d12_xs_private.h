@@ -41,6 +41,7 @@
 #include "wine/debug.h"
 #include "wine/gameos_memory.h"
 #include "screen_light.h"
+#include "pso_queue.h"
 
 /* The environment does not change while the title runs, and getenv() compares every variable of the block on
  * each call, which draws, binds and submissions paid for every debug switch they test. Each call site reads it
@@ -846,6 +847,12 @@ struct xs_mem_pool
     UINT64                live_bytes;
 };
 
+struct xs_spill_reserve
+{
+    ID3D12Heap **heaps;
+    UINT count;
+};
+
 /* VA Registry node for unified Scarlett CPU/GPU memory */
 struct xs_va_node
 {
@@ -951,6 +958,8 @@ struct xs_device
     bool                  shader_subgroup_32;
     bool                  shader_float64;
     bool                  capture_used_compute;
+    bool                  shader_subgroup_vote : 1;
+    bool                  shader_subgroup_ballot : 1;
     D3D12XBOX_GPU_HARDWARE_CONFIGURATION hardware_config;
     CRITICAL_SECTION      lock;
 
@@ -1132,12 +1141,7 @@ struct xs_device
     CONDITION_VARIABLE         precompile_cv;
     CRITICAL_SECTION           pso_ready_lock;
     CONDITION_VARIABLE         pso_ready_cv;
-    struct {
-        struct xs_pso        **items;
-        UINT32                 head;
-        UINT32                 tail;
-        UINT32                 cap;
-    } precompile_rings[6];
+    struct xs_precompile_ring  precompile_rings[6];
     struct xs_precompile_worker precompile_args[16];
     bool                       precompile_pair_wait;
     HANDLE                     precompile_threads[16];
@@ -1324,6 +1328,11 @@ struct xs_device
     volatile LONG fences_poisoned;
     ID3D12Fence *removal_fence; /* never signaled; wakes removal_event on host device removal */
     HANDLE removal_event;
+    struct xs_spill_reserve spill[XS_MEM_POOL_COUNT]; /* unused L0 heaps under the matching pool_growth lock */
+    SRWLOCK large_upload_lock;
+    struct xs_large_upload_heap *large_upload_heaps;
+    UINT large_upload_heap_count;
+    bool large_upload_slabs;
 };
 void xs_linear_pool_release(struct xs_linear_pool *pool);
 void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size);
@@ -1719,6 +1728,10 @@ struct xs_shader_blob
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
 /* Full coverage uses the unmodified pipeline, leaving this encoding for dynamic coverage. */
 #define XS_QUAD_MASK_DYNAMIC 0xfu
+/* The compute compiler may use SPV_KHR_shader_ballot when the device enabled it. */
+#define XS_SHADER_KHR_BALLOT (1u << 12)
+/* SPV_KHR_subgroup_vote requires explicit device extension enablement even on Vulkan 1.1+. */
+#define XS_SHADER_CORE_VOTE (1u << 13)
 #define XS_SHADER_COHERENT_HEAP_SSBO_UAV (1u << 14)
 #define XS_SHADER_SSBO_ROOT_UAV (1u << 15)
 #define XS_SHADER_SSBO_BUF_UAV (1u << 16)
@@ -1790,6 +1803,7 @@ struct xs_pso
     UINT32                           table_acc_count;
     bool                             rect_compile_attempted;
     bool                             has_rect_gs;
+    bool                             compile_requested; /* First actual use, protected by precompile_lock. */
     volatile LONG                    urgent_queued;
     volatile LONG                    rect_urgent_queued;
     volatile LONG                    wait_gave_up;        /* a draw already waited for this pipeline and timed out */
@@ -1870,6 +1884,9 @@ struct xs_indirect_upload
     BYTE *data;
     UINT64 va;
     UINT size;
+    struct xs_large_upload_heap *heap;
+    struct xs_indirect_upload *heap_next;
+    UINT heap_offset;
 };
 
 struct xs_ia_snapshot
@@ -2460,6 +2477,7 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_retire_host_object(struct xs_device *dev, IUnknown *obj);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
+void xs_device_reserve_spill_heaps(struct xs_device *dev);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);

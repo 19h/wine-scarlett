@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x585343a0u /* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering. */
+#define SHADER_CACHE_VERSION 0x585343b4u /* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering, hot helper outlining, PS/VS/CS forward branches, wider deferred lane masks incl. mesh/folded-wave64 integer and float writes, three-round pure-arm/switch if-conversion with large-arm gating, scalar retention and load/image/SDWA/DS/FLAT/VOP3C/readfirstlane/VINTRP deferral of lane-local VGPR merges, expanded lane-local opcode set incl. VOP2 pack/f16/co-issue carry and partial-bool-type switch support, entry-block lane mask for compute mask tests, raw VOP1 float-to-int conversion, shared buffer-coordinate dword shifts, wrap-safe ALU shift distribution. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */
@@ -427,6 +427,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_OUTLINE_HEAP_IDX", "XS_SPV_SSBO_ALIGNED", "XS_SPV_TABLE_PAGE_LAZY",
             "XS_SPV_TABLE_PAGE_OPT", "XS_SPV_TABLE_PAGE_PT", "XS_SPV_TRUST_STRIDE",
             "XS_SPV_W64_UNFOLD", "XS_SPV_WIDE_BYTE_SRV", "XS_SPV_XLATE_BRANCHLESS",
+            "XS_SPV_HELPER_OUTLINE", "XS_SPV_CFG_FORWARD_PS",
+            "XS_SPV_SPECULATE_PURE_ARMS", "XS_SPV_UNCAPPED_ALL",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)

@@ -1250,6 +1250,46 @@ ID3D12Resource *xs_mirror_spill_backing(const struct xs_device *dev, UINT64 va, 
     return NULL;
 }
 
+static struct xs_mirror_block *xs_add_mirror_block(struct xs_device *dev, UINT64 size)
+{
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_mirror_block *block;
+    void *data;
+
+    if (!(block = calloc(1, sizeof(*block)))) return NULL;
+    if (!xs_create_shader_upload(dev, &desc, false, &block->buffer, &data))
+    {
+        free(block);
+        return NULL;
+    }
+    block->data = data;
+    block->va = ID3D12Resource_GetGPUVirtualAddress(block->buffer);
+    block->size = size;
+    block->next = dev->mirror_map->blocks;
+    dev->mirror_map->blocks = block;
+    return block;
+}
+
+/* Creating mapped buffers while holding stage_lock can stall both recording
+ * and submission. Optionally prepare backing with the ring. No guest range
+ * or page is assigned until the usual overflow path needs it. */
+static void xs_reserve_mirror_blocks(struct xs_device *dev)
+{
+    const char *option = XS_GETENV("XS_MIRROR_RESERVE_MB");
+    MEMORYSTATUSEX status = {sizeof(status)};
+    UINT mb, reserved = 0;
+    char *end;
+
+    if (!option || *option < '0' || *option > '9') return;
+    mb = strtoul(option, &end, 10);
+    if (*end || mb < 16 || mb > 1024 || !GlobalMemoryStatusEx(&status)) return;
+    mb = min(mb, status.ullAvailPhys >> 24); /* At most 1/16 of available RAM. */
+    while (reserved + 16 <= mb && xs_add_mirror_block(dev, 16u << 20))
+        reserved += 16;
+    WARN("Reserved %u MiB of shader mirror storage.\n", reserved);
+}
+
 /* Each mirror keeps its own fence, users and byte bounds. Only the backing
  * allocation is shared. The stage lock serializes carving out fresh slices.
  * The blocks and their mappings live as long as the immutable VA index. */
@@ -1257,11 +1297,8 @@ static bool xs_back_mirror_spill(struct xs_device *dev, struct xs_mirror_spill *
 {
     const UINT64 alignment = 3 * XS_STAGE_ALIGNMENT; /* Includes 12-byte typed views. */
     const UINT64 block_size = 2u << 20;
-    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
-            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_mirror_block *block;
-    UINT64 offset = 0;
-    void *data;
+    UINT64 offset;
 
     for (block = dev->mirror_map->blocks; block; block = block->next)
     {
@@ -1270,19 +1307,8 @@ static bool xs_back_mirror_spill(struct xs_device *dev, struct xs_mirror_spill *
     }
     if (!block)
     {
-        if (!(block = calloc(1, sizeof(*block)))) return false;
-        desc.Width = spill->capacity <= block_size / 2 ? block_size : spill->capacity;
-        if (!xs_create_shader_upload(dev, &desc, false, &block->buffer, &data))
-        {
-            if (desc.Width == spill->capacity) goto failed;
-            desc.Width = spill->capacity;
-            if (!xs_create_shader_upload(dev, &desc, false, &block->buffer, &data)) goto failed;
-        }
-        block->data = data;
-        block->va = ID3D12Resource_GetGPUVirtualAddress(block->buffer);
-        block->size = desc.Width;
-        block->next = dev->mirror_map->blocks;
-        dev->mirror_map->blocks = block;
+        if (spill->capacity <= block_size / 2) block = xs_add_mirror_block(dev, block_size);
+        if (!block && !(block = xs_add_mirror_block(dev, spill->capacity))) return false;
         offset = 0;
     }
     block->used = offset + spill->capacity;
@@ -1291,10 +1317,6 @@ static bool xs_back_mirror_spill(struct xs_device *dev, struct xs_mirror_spill *
     spill->data = block->data + offset;
     spill->va = block->va + offset;
     return true;
-
-failed:
-    free(block);
-    return false;
 }
 
 static struct xs_mirror_spill *xs_allocate_mirror_spill(struct xs_device *dev, UINT size)
@@ -1441,6 +1463,7 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     /* A missing source may be bound with the full staging range. Keep
      * those bytes zero and outside every allocation, including wraps. */
     memset(dev->transient_ptr, 0, XS_STAGE_MAX_BYTES);
+    xs_reserve_mirror_blocks(dev);
     TRACE("Allocated %I64uMB Scarlett UMA transient staging ring host_va=%#I64x\n",
             dev->transient_size >> 20, dev->transient_gpu_va);
     return true;
@@ -13005,6 +13028,75 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
         xs_device_retire_host_object(dev, (IUnknown *)heap_to_release);
 }
 
+static void xs_pool_heap_desc(const struct xs_mem_pool *pool, bool upload, bool spill, D3D12_HEAP_DESC *hd)
+{
+    memset(hd, 0, sizeof(*hd));
+    hd->SizeInBytes = XS_POOL_BLOCK_SIZE;
+    hd->Properties.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : spill ? D3D12_HEAP_TYPE_CUSTOM : D3D12_HEAP_TYPE_DEFAULT;
+    if (spill)
+    {
+        hd->Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        hd->Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    }
+    hd->Properties.CreationNodeMask = 1;
+    hd->Properties.VisibleNodeMask = 1;
+    hd->Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    hd->Flags = pool->heap_flags;
+}
+
+/* Creating a non-local heap can serialize even unrelated queue submissions.
+ * Allow moving this cost to device creation. Keep empty heaps out of the
+ * fit index until normal growth actually requires an explicit L0 block. */
+static UINT xs_spill_reserve_count(const char *name)
+{
+    const char *option = getenv(name);
+    char *end;
+    UINT mb;
+
+    if (!option || *option < '0' || *option > '9') return 0;
+    mb = strtoul(option, &end, 10);
+    if (*end || mb > 16384) return 0;
+    return ((UINT64)mb << 20) / XS_POOL_BLOCK_SIZE;
+}
+
+static void xs_reserve_spill_pool(struct xs_device *dev, UINT idx, UINT count)
+{
+    struct xs_spill_reserve *reserve = &dev->spill[idx];
+    D3D12_HEAP_DESC hd;
+    ID3D12Heap *heap;
+
+    if (!count || !(reserve->heaps = HeapAlloc(GetProcessHeap(), 0, count * sizeof(*reserve->heaps))))
+        return;
+
+    xs_pool_heap_desc(&dev->mem_pools[idx], false, true, &hd);
+    while (reserve->count < count)
+    {
+        if (FAILED(xs_dbg_ch(__LINE__, dev, &hd, &IID_ID3D12Heap, (void **)&heap)) || !heap) break;
+        if (!xs_host_in_sysmem(heap, NULL, true))
+        {
+            ID3D12Heap_Release(heap);
+            break;
+        }
+        reserve->heaps[reserve->count++] = heap;
+    }
+    WARN("Reserved %I64u MiB of L0 %s heaps.\n",
+            reserve->count * (XS_POOL_BLOCK_SIZE >> 20), idx ? "buffer" : "texture");
+}
+
+void xs_device_reserve_spill_heaps(struct xs_device *dev)
+{
+    UINT textures = xs_spill_reserve_count("XS_SPILL_HEAP_RESERVE_MB");
+    UINT buffers = xs_spill_reserve_count("XS_SPILL_BUFFER_RESERVE_MB");
+    MEMORYSTATUSEX status = {sizeof(status)};
+    UINT cap;
+
+    if (!(textures || buffers) || !GlobalMemoryStatusEx(&status)) return;
+    /* Different D3D12 heap flags, one physical memory budget. */
+    cap = min(16ull << 30, status.ullAvailPhys / 4) / XS_POOL_BLOCK_SIZE;
+    xs_reserve_spill_pool(dev, 0, min(textures, cap));
+    xs_reserve_spill_pool(dev, 1, min(buffers, cap - dev->spill[0].count));
+}
+
 void xs_device_destroy_mem_pools(struct xs_device *dev)
 {
     UINT32 pi, bi;
@@ -13028,6 +13120,14 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
         pool->live_bytes = 0;
     }
     LeaveCriticalSection(&dev->pool_lock);
+    for (pi = 0; pi < XS_MEM_POOL_COUNT; ++pi)
+    {
+        struct xs_spill_reserve *reserve = &dev->spill[pi];
+        while (reserve->count)
+            ID3D12Heap_Release(reserve->heaps[--reserve->count]);
+        if (reserve->heaps) HeapFree(GetProcessHeap(), 0, reserve->heaps);
+        reserve->heaps = NULL;
+    }
     /* device teardown: the sync pass's list of watched buffers goes with the resources */
     if (dev->wbuf_cache) HeapFree(GetProcessHeap(), 0, dev->wbuf_cache);
     dev->wbuf_cache = NULL;
@@ -13254,7 +13354,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
         D3D12_HEAP_DESC hd;
         ID3D12Heap *new_heap = NULL;
         UINT64 budget;
-        bool spill, local_raw = false;
+        bool spill, reserved, local_raw = false;
 
         if (reuse_local) return E_NOINTERFACE;
         budget = upload ? 0 : xs_vram_budget();
@@ -13277,18 +13377,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             hr = E_NOINTERFACE;
             goto growth_done;
         }
-        memset(&hd, 0, sizeof(hd));
-        hd.SizeInBytes = XS_POOL_BLOCK_SIZE;
-        hd.Properties.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : spill ? D3D12_HEAP_TYPE_CUSTOM : D3D12_HEAP_TYPE_DEFAULT;
-        if (spill)
-        {
-            hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-            hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-        }
-        hd.Properties.CreationNodeMask = 1;
-        hd.Properties.VisibleNodeMask = 1;
-        hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        hd.Flags = pool->heap_flags;
+        xs_pool_heap_desc(pool, upload, spill, &hd);
 
         if (pool_idx == XS_MEM_POOL_RAW_SRV)
         {
@@ -13319,7 +13408,11 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                 }
             }
         }
-        hr = local_raw ? S_OK : xs_dbg_ch(__LINE__, dev, &hd, &IID_ID3D12Heap, (void **)&new_heap);
+        /* Borrow under pool_growth[pool_idx]. Transfer ownership only on publication,
+         * so a newly retired slice or metadata allocation failure costs nothing. */
+        reserved = spill && dev->spill[pool_idx].count;
+        if (reserved) new_heap = dev->spill[pool_idx].heaps[dev->spill[pool_idx].count - 1];
+        hr = local_raw || reserved ? S_OK : xs_dbg_ch(__LINE__, dev, &hd, &IID_ID3D12Heap, (void **)&new_heap);
         if (SUCCEEDED(hr) && new_heap)
             sysmem = upload ? !local_raw : xs_host_in_sysmem(new_heap, NULL, spill);
 
@@ -13330,7 +13423,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
         {
             if (local_raw) dev->local_raw_pool_bytes -= XS_POOL_BLOCK_SIZE;
             LeaveCriticalSection(&dev->pool_lock);
-            if (new_heap) ID3D12Heap_Release(new_heap);
+            if (new_heap && !reserved) ID3D12Heap_Release(new_heap);
             goto growth_done;
         }
         blk_idx = pool->block_count;
@@ -13348,7 +13441,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                 {
                     if (local_raw) dev->local_raw_pool_bytes -= XS_POOL_BLOCK_SIZE;
                     LeaveCriticalSection(&dev->pool_lock);
-                    ID3D12Heap_Release(new_heap);
+                    if (!reserved) ID3D12Heap_Release(new_heap);
                     hr = E_OUTOFMEMORY;
                     goto growth_done;
                 }
@@ -13363,6 +13456,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
         {
             struct xs_pool_block *blk = &pool->blocks[blk_idx];
             UINT32 live_blocks = 0;
+            if (reserved) --dev->spill[pool_idx].count;
             blk->heap = new_heap;
             blk->sysmem = sysmem;
             blk->default_heap = hd.Properties.Type == D3D12_HEAP_TYPE_DEFAULT;

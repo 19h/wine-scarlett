@@ -94,7 +94,8 @@ struct gameos_read_range
 };
 
 /* Optional proof for each readable range in a query. The region counter can
- * cover one region or an adjacent pair. Both process-local counters stay
+ * cover one region, an adjacent pair, or three consecutive regions for a
+ * fully readable range up to 4 MiB. Both process-local counters stay
  * valid for the lifetime of Unix NTDLL. A cached result is current while
  * the maximum of the counters matches sequence. */
 struct gameos_read_epoch

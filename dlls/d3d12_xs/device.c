@@ -441,6 +441,110 @@ static void xs_return_upload_page(struct xs_device *dev, struct xs_indirect_uplo
     if (slab) xs_destroy_upload_slab(slab);
 }
 
+/* Pages above the fixed slab size can have many slightly different widths.
+ * The existing idle cache still holds whole resources. Keep their ranges in
+ * address order until the cache or the last recording releases them. This
+ * lets eviction return a range without a driver memory free for every page. */
+struct xs_large_upload_heap
+{
+    struct xs_large_upload_heap *next;
+    struct xs_indirect_upload *pages;
+    ID3D12Heap *heap;
+};
+
+static void xs_release_large_upload_range(struct xs_device *dev, struct xs_indirect_upload *page)
+{
+    struct xs_large_upload_heap *heap = page->heap, **link;
+    struct xs_indirect_upload **entry;
+
+    AcquireSRWLockExclusive(&dev->large_upload_lock);
+    for (entry = &heap->pages; *entry != page; entry = &(*entry)->heap_next) {}
+    *entry = page->heap_next;
+    page->heap = NULL;
+    page->heap_next = NULL;
+    if (!heap->pages)
+    {
+        for (link = &dev->large_upload_heaps; *link != heap; link = &(*link)->next) {}
+        *link = heap->next;
+        --dev->large_upload_heap_count;
+    }
+    else heap = NULL;
+    ReleaseSRWLockExclusive(&dev->large_upload_lock);
+    if (heap)
+    {
+        ID3D12Heap_Release(heap->heap);
+        HeapFree(GetProcessHeap(), 0, heap);
+    }
+}
+
+static bool xs_place_large_upload(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *props,
+        const D3D12_RESOURCE_DESC *desc, struct xs_indirect_upload *page)
+{
+    struct xs_large_upload_heap *heap;
+    struct xs_indirect_upload **entry;
+    UINT offset;
+
+    /* Each size class is a multiple of 128 KiB. Bound both the search
+     * and the physical cost of heaps pinned by scattered cache entries. */
+    if (!dev->large_upload_slabs || desc->Width <= XS_INDIRECT_UPLOAD_POOL_PAGE
+            || desc->Width > XS_INDIRECT_UPLOAD_SLAB_SIZE / 4) return false;
+    AcquireSRWLockExclusive(&dev->large_upload_lock);
+    for (heap = dev->large_upload_heaps; heap; heap = heap->next)
+    {
+        offset = 0;
+        for (entry = &heap->pages; *entry; entry = &(*entry)->heap_next)
+        {
+            if (offset + desc->Width <= (*entry)->heap_offset) break;
+            offset = (*entry)->heap_offset + (*entry)->size;
+        }
+        if (offset + desc->Width <= XS_INDIRECT_UPLOAD_SLAB_SIZE) break;
+    }
+    if (!heap)
+    {
+        D3D12_HEAP_DESC hd = {0};
+
+        if (dev->large_upload_heap_count >= 2 * XS_INDIRECT_UPLOAD_LARGE_MAX / XS_INDIRECT_UPLOAD_SLAB_SIZE
+                || !(heap = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*heap))))
+            goto fail;
+        hd.SizeInBytes = XS_INDIRECT_UPLOAD_SLAB_SIZE;
+        hd.Properties = *props;
+        hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        if (FAILED(ID3D12Device2_CreateHeap(dev->host_dev, &hd, &IID_ID3D12Heap, (void **)&heap->heap)))
+        {
+            HeapFree(GetProcessHeap(), 0, heap);
+            goto fail;
+        }
+        heap->next = dev->large_upload_heaps;
+        dev->large_upload_heaps = heap;
+        ++dev->large_upload_heap_count;
+        entry = &heap->pages;
+        offset = 0;
+    }
+    page->heap = heap;
+    page->heap_offset = offset;
+    page->size = desc->Width;
+    page->heap_next = *entry;
+    *entry = page;
+    ReleaseSRWLockExclusive(&dev->large_upload_lock);
+
+    /* This page pins its heap while resource creation and mapping run
+     * outside the cache and range locks. */
+    if (SUCCEEDED(ID3D12Device2_CreatePlacedResource(dev->host_dev, heap->heap, offset, desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource)))
+    {
+        if (SUCCEEDED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data))) return true;
+        ID3D12Resource_Release(page->resource);
+    }
+    page->resource = NULL;
+    xs_release_large_upload_range(dev, page);
+    return false;
+
+fail:
+    ReleaseSRWLockExclusive(&dev->large_upload_lock);
+    return false;
+}
+
 static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs_device *dev, UINT alloc_size)
 {
     struct xs_indirect_upload *page = NULL;
@@ -532,16 +636,17 @@ static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs
         }
     }
     else if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page)))) return NULL;
-    else if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE,
+    else if (!xs_place_large_upload(dev, &heap, &desc, page)
+            && (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE,
             &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource))
-            || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
+            || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data))))
     {
         if (page->resource) ID3D12Resource_Release(page->resource);
         HeapFree(GetProcessHeap(), 0, page);
         return NULL;
     }
     page->va = ID3D12Resource_GetGPUVirtualAddress(page->resource);
-    page->size = desc.Width;
+    if (!page->heap) page->size = desc.Width;
     if (page->size > XS_INDIRECT_UPLOAD_POOL_PAGE)
         __atomic_fetch_add(&dev->indirect_upload_large_allocated, page->size, __ATOMIC_RELAXED);
     TRACE("Created %u-byte indirect upload page.\n", page->size);
@@ -555,6 +660,7 @@ static void xs_free_indirect_upload_pages(struct xs_device *dev, struct xs_indir
         struct xs_indirect_upload *next = page->next;
         ID3D12Resource_Unmap(page->resource, 0, NULL);
         ID3D12Resource_Release(page->resource);
+        if (page->heap) xs_release_large_upload_range(dev, page);
         if (page->size > XS_INDIRECT_UPLOAD_POOL_PAGE)
             __atomic_fetch_add(&dev->indirect_upload_large_freed, page->size, __ATOMIC_RELAXED);
         HeapFree(GetProcessHeap(), 0, page);
@@ -2149,6 +2255,8 @@ static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
 /* A counted draw changes the source of root data, not the shader's arithmetic or exports. */
 static UINT32 xs_pso_stage_flags(const struct xs_pso *p, enum xs_hw_stage stage, UINT32 a8_rt_mask)
 {
+    if (!p->dev->shader_subgroup_vote) a8_rt_mask |= XS_SHADER_CORE_VOTE;
+    if (stage == XS_STAGE_CS && p->dev->shader_subgroup_ballot) a8_rt_mask |= XS_SHADER_KHR_BALLOT;
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
             && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
         a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
@@ -2386,6 +2494,8 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     HRESULT hr;
 
     if (p->unsafe || xs_water_light_variant(p->cs.data, p->cs.size) || xs_irradiance_variant(p->cs.data, p->cs.size)) return;
+    if (!p->dev->shader_subgroup_vote) flags |= XS_SHADER_CORE_VOTE;
+    if (p->dev->shader_subgroup_ballot) flags |= XS_SHADER_KHR_BALLOT;
     if (p->dev->packed_b5_uav) flags |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->packed_float16) flags |= XS_SHADER_PACKED_FLOAT16;
     if (p->dev->packed_float16_fma) flags |= XS_SHADER_PACKED_FLOAT16_FMA;
@@ -3350,6 +3460,10 @@ static bool xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
     }
     xs_pso_AddRef(p);
     dev->precompile_rings[ring_idx].items[dev->precompile_rings[ring_idx].tail] = p;
+    /* A recording thread can have requested this job after the previous
+     * worker took it but before it was deferred to a larger worker. */
+    if (p->compile_requested && ring_idx != 2u && ring_idx != 3u)
+        xs_precompile_promote_slot(&dev->precompile_rings[ring_idx], dev->precompile_rings[ring_idx].tail);
     dev->precompile_rings[ring_idx].tail = next_tail;
     InterlockedIncrement(&dev->precompile_enq[ring_idx]);
     if (ring_idx == 0u || ring_idx == 1u || ring_idx == 4u || ring_idx == 5u)
@@ -3908,6 +4022,24 @@ static bool xs_pso_wait_lasting(struct xs_device *dev, struct xs_pso *p, void * 
     return *host_slot || InterlockedCompareExchange(done_flag, 0, 0);
 }
 
+/* urgent_queued also covers preloads. On first use, bring the pending
+ * entry forward even if it is already in a heavy or giant queue. A purely
+ * speculative entry in rings 2/3 has a separate urgent submission. */
+static void xs_pso_request_compile(struct xs_device *dev, struct xs_pso *p)
+{
+    EnterCriticalSection(&dev->precompile_lock);
+    if (!p->compile_requested)
+    {
+        p->compile_requested = true;
+        xs_precompile_promote(&dev->precompile_rings[0], p);
+        xs_precompile_promote(&dev->precompile_rings[1], p);
+        xs_precompile_promote(&dev->precompile_rings[4], p);
+        xs_precompile_promote(&dev->precompile_rings[5], p);
+        WakeAllConditionVariable(&dev->precompile_cv);
+    }
+    LeaveCriticalSection(&dev->precompile_lock);
+}
+
 static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * volatile *host_slot,
         volatile LONG *done_flag, bool in_3d)
 {
@@ -3917,6 +4049,7 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
     bool loading;
 
     (void)in_3d;
+    xs_pso_request_compile(dev, p);
     if (xs_pso_lasting(p))
         return xs_pso_wait_lasting(dev, p, host_slot, done_flag);
     if (InterlockedCompareExchange(&p->is_giant, 0, 0))
@@ -4123,18 +4256,16 @@ static UINT64 xs_precompile_mesh_pair(const struct xs_pso *p)
     return p->is_mesh ? ((UINT64)xs_blob_tag(&p->ms) << 32) | xs_blob_tag(&p->ps) : 0;
 }
 
-static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_idx)
+static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_idx, bool requested_only)
 {
-    struct xs_pso **items = dev->precompile_rings[ring_idx].items;
-    UINT32 head = dev->precompile_rings[ring_idx].head, pos = head;
-    UINT32 mask = dev->precompile_rings[ring_idx].cap - 1;
+    struct xs_precompile_ring *ring = &dev->precompile_rings[ring_idx];
+    UINT32 mask = ring->cap - 1, pos = ring->head;
+    UINT32 limit = requested_only ? min(ring->requested, 128u) : 128u;
     UINT32 i, count;
 
-    /* Bound work under precompile_lock. Leave skipped jobs at the front
-     * in their original order, including across ring wraparound. */
-    for (count = 0; count < 128 && pos != dev->precompile_rings[ring_idx].tail; ++count, pos = (pos + 1) & mask)
+    for (count = 0; count < limit && pos != ring->tail; ++count, pos = (pos + 1) & mask)
     {
-        struct xs_pso *p = items[pos];
+        struct xs_pso *p = ring->items[pos];
         UINT64 pair = xs_precompile_mesh_pair(p);
 
         if (pair)
@@ -4143,13 +4274,28 @@ static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_
                 if (dev->precompile_args[i].mesh_pair == pair) break;
             if (i < ARRAY_SIZE(dev->precompile_args)) continue;
         }
-        for (; pos != head; pos = (pos - 1) & mask)
-            items[pos] = items[(pos - 1) & mask];
-        items[head] = NULL;
-        dev->precompile_rings[ring_idx].head = (head + 1) & mask;
-        return p;
+        return xs_precompile_take(ring, pos);
     }
     if (count) dev->precompile_pair_wait = true;
+    return NULL;
+}
+
+static struct xs_pso *xs_precompile_pop_urgent(struct xs_device *dev, UINT32 role, UINT32 *ring_idx)
+{
+    static const UINT32 order[] = {5, 4, 0, 1};
+    UINT32 first = role == 4 ? 0 : role == 3 ? 1 : 2;
+    struct xs_pso *p;
+    UINT32 pass, i;
+
+    /* Check for actual demand across all eligible queues before taking
+     * preload work. Never raise a worker's shader size or memory budget. */
+    for (pass = 0; pass < 2; ++pass)
+        for (i = first; i < ARRAY_SIZE(order); ++i)
+            if ((p = xs_precompile_pop_ring(dev, order[i], !pass)))
+            {
+                *ring_idx = order[i];
+                return p;
+            }
     return NULL;
 }
 
@@ -4177,22 +4323,15 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
                 break;
             in_3d = (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) != 0);
 
-            /* Giant worker prioritizes ring 5 (>=4M) -> ring 4 (1..4M); heavy workers prioritize ring 4.
-             * Fast workers NEVER pull from rings 4/5 and bounce heavy/giant PSOs there without blocking. */
-            if (role == 4u && (p = xs_precompile_pop_ring(dev, 5u))) { popped_ring = 5u; break; }
-            if (role >= 3u && (p = xs_precompile_pop_ring(dev, 4u))) { popped_ring = 4u; break; }
-
-            /* Urgent rings ALWAYS take top priority over speculative precompile */
-            if ((p = xs_precompile_pop_ring(dev, 0u))) { popped_ring = 0u; break; }
-            if ((p = xs_precompile_pop_ring(dev, 1u))) { popped_ring = 1u; break; }
+            if ((p = xs_precompile_pop_urgent(dev, role, &popped_ring))) break;
 
             /* Speculative precompile runs ONLY during loading (!in_3d) and NEVER on dedicated urgent workers */
             if (!in_3d && role != 0u && role != 4u)
             {
                 UINT32 r_a = (role == 3u) ? 3u : 2u;
                 UINT32 r_b = (role == 3u) ? 2u : 3u;
-                if ((p = xs_precompile_pop_ring(dev, r_a))) { popped_ring = r_a; break; }
-                if ((p = xs_precompile_pop_ring(dev, r_b))) { popped_ring = r_b; break; }
+                if ((p = xs_precompile_pop_ring(dev, r_a, false))) { popped_ring = r_a; break; }
+                if ((p = xs_precompile_pop_ring(dev, r_b, false))) { popped_ring = r_b; break; }
             }
 
             SleepConditionVariableCS(&dev->precompile_cv, &dev->precompile_lock, INFINITE);
@@ -5910,6 +6049,11 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->sched_lock);
     InitializeSRWLock(&dev->epoch_queues_lock);
     InitializeSRWLock(&dev->indirect_upload_lock);
+    InitializeSRWLock(&dev->large_upload_lock);
+    {
+        const char *opt = XS_GETENV("XS_LARGE_UPLOAD_SLABS");
+        dev->large_upload_slabs = opt && opt[0] == '1' && !opt[1];
+    }
     InitializeSRWLock(&dev->desc_global_lock);
     InitializeSRWLock(&dev->raw_va_lock);
     InitializeSRWLock(&dev->raw_mirror_lock);
@@ -6004,7 +6148,10 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         const char *vector_metadata = XS_GETENV("XS_RAW_WINDOW_VECTOR_META");
         HMODULE backend = GetModuleHandleW(L"wined3d.dll");
 
-        if (backend && (!windows || strcmp(windows, "0")))
+        /* The shared raw-window path keeps per-slot metadata decode and range
+         * remapping in the shader. Exact raw views lower to markedly smaller
+         * SASS on the hot shaders, so keep raw windows opt-in. */
+        if (backend && windows && windows[0] && strcmp(windows, "0"))
             dev->create_raw_window_srv = (void *)GetProcAddress(backend, "vkd3d_scarlett_raw_window_srv");
         if (dev->create_raw_window_srv && !dev->create_raw_window_srv(dev->host_dev0, NULL, 0,
                 XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), (D3D12_CPU_DESCRIPTOR_HANDLE){0}))
@@ -6017,6 +6164,9 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         const char *ssbo_env = XS_GETENV("XS_SSBO_BUF_SRV");
         HMODULE backend = GetModuleHandleW(L"wined3d.dll");
 
+        /* Rebinding a raw address should only update the buffer, offset and range.
+         * Exact texel views can exhaust driver objects at streaming draw rates,
+         * even on devices where the texel load itself is cheaper. */
         if (backend && (!ssbo_env || strcmp(ssbo_env, "0")))
             dev->create_ssbo_srv = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_ssbo_srv");
         if (dev->create_ssbo_srv && !dev->create_ssbo_srv(dev->host_dev0, NULL, 0, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0}))
@@ -6075,6 +6225,15 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
+    {
+        BOOL vote = FALSE, ballot = FALSE;
+
+        dev->shader_subgroup_vote = SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev,
+                WINE_D3D12_FEATURE_SHADER_SUBGROUP_VOTE, &vote, sizeof(vote))) && vote;
+        dev->shader_subgroup_ballot = xs_spv_feature_opt_in("XS_SPV_KHR_BALLOT")
+                && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev,
+                WINE_D3D12_FEATURE_SHADER_SUBGROUP_BALLOT, &ballot, sizeof(ballot))) && ballot;
+    }
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_PACKED_B5_UAV,
             &dev->packed_b5_uav, sizeof(dev->packed_b5_uav));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16,
@@ -6159,6 +6318,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         }
     }
 
+    xs_device_reserve_spill_heaps(dev);
     TRACE("Created Scarlett ID3D12Device11 %p (host_dev=%p, Version=%#x, OutOfLine=%u)\n",
             dev, host_dev, params ? params->Version : 0, dev->m_OutOfLineFlags);
 

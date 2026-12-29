@@ -82,9 +82,11 @@ enum
     OP_Load                    = 61,
     OP_Store                   = 62,
     OP_AccessChain             = 65,
+    OP_ArrayLength             = 68,
     OP_Decorate                = 71,
     OP_MemberDecorate          = 72,
     OP_VectorExtractDynamic    = 77,
+    OP_VectorInsertDynamic     = 78,
     OP_VectorShuffle           = 79,
     OP_CompositeConstruct      = 80,
     OP_CompositeExtract        = 81,
@@ -115,6 +117,7 @@ enum
     OP_UConvert                = 113,
     OP_SConvert                = 114,
     OP_FConvert                = 115,
+    OP_QuantizeToF16           = 116,
     OP_Bitcast                 = 124,
     OP_SNegate                 = 126,
     OP_FNegate                 = 127,
@@ -128,14 +131,20 @@ enum
     OP_SDiv                    = 135,
     OP_FDiv                    = 136,
     OP_UMod                    = 137,
+    OP_SRem                    = 138,
+    OP_SMod                    = 139,
     OP_FRem                    = 140,
     OP_FMod                    = 141,
     OP_IAddCarry               = 149,
     OP_ISubBorrow              = 150,
     OP_UMulExtended            = 151,
     OP_SMulExtended            = 152,
+    OP_Any                     = 154,
+    OP_All                     = 155,
     OP_IsNan                   = 156,
     OP_IsInf                   = 157,
+    OP_Ordered                 = 162,
+    OP_Unordered               = 163,
     OP_LogicalEqual            = 164,
     OP_LogicalNotEqual         = 165,
     OP_LogicalOr               = 166,
@@ -3333,6 +3342,85 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
             *mutated_out = true;
             return 0;
         }
+        /* Select(c, Select(d, x, z), z) -> Select(c & d, x, z), and the
+         * three mirror forms that test the same shared arm. Two selects and
+         * a combined predicate lower to one predicate LUT and one select. */
+        {
+            const UINT32 *iw = NULL;
+            UINT32 icond = 0, ilow = 0, ihigh = 0, keep = 0, test = 0;
+            bool invert_c = false, invert_d = false, matched = false;
+
+            if (aw && aop == OP_Select)
+            {
+                if (aw[5] == b && aw[4] != b)
+                {
+                    matched = true; icond = aw[3]; test = aw[4]; keep = b;
+                }
+                else if (aw[4] == b && aw[5] != b)
+                {
+                    matched = true; icond = aw[3]; test = aw[5]; keep = b; invert_d = true;
+                }
+            }
+            if (!matched && bw && bop == OP_Select)
+            {
+                if (bw[5] == a && bw[4] != a)
+                {
+                    matched = true; icond = bw[3]; test = bw[4]; keep = a; invert_c = true;
+                }
+                else if (bw[4] == a && bw[5] != a)
+                {
+                    matched = true; icond = bw[3]; test = bw[5]; keep = a;
+                    invert_c = true; invert_d = true;
+                }
+            }
+            if (matched)
+            {
+                UINT32 cid, did, kid = 0, nid;
+                INT32 fidx = (INT32)(fn - m->fns), ii = (INT32)(in - fn->insts), ni;
+                if (invert_c)
+                {
+                    UINT32 nw[4];
+                    cid = mod_alloc_id(m);
+                    if (!cid) return 0;
+                    nw[0] = (4u << 16) | OP_LogicalNot; nw[1] = m->t_bool; nw[2] = cid; nw[3] = cond;
+                    ni = fn_new_inst(m, fn, nw, 4u, in->bb);
+                    if (ni < 0) return 0;
+                    bb_insert_before(fn, fn->insts[ii].bb, ii, ni);
+                    m->id_type[cid] = m->t_bool; m->id_fdef_fn[cid] = fidx; m->id_fdef_inst[cid] = ni;
+                }
+                else
+                    cid = cond;
+                if (invert_d)
+                {
+                    UINT32 nw[4];
+                    did = mod_alloc_id(m);
+                    if (!did) return 0;
+                    nw[0] = (4u << 16) | OP_LogicalNot; nw[1] = m->t_bool; nw[2] = did; nw[3] = icond;
+                    ni = fn_new_inst(m, fn, nw, 4u, fn->insts[ii].bb);
+                    if (ni < 0) return 0;
+                    bb_insert_before(fn, fn->insts[ii].bb, ii, ni);
+                    m->id_type[did] = m->t_bool; m->id_fdef_fn[did] = fidx; m->id_fdef_inst[did] = ni;
+                }
+                else
+                    did = icond;
+                {
+                    UINT32 nw[5];
+                    kid = mod_alloc_id(m);
+                    if (!kid) return 0;
+                    nw[0] = (5u << 16) | OP_LogicalAnd; nw[1] = m->t_bool; nw[2] = kid; nw[3] = cid; nw[4] = did;
+                    ni = fn_new_inst(m, fn, nw, 5u, fn->insts[ii].bb);
+                    if (ni < 0) return 0;
+                    bb_insert_before(fn, fn->insts[ii].bb, ii, ni);
+                    m->id_type[kid] = m->t_bool; m->id_fdef_fn[kid] = fidx; m->id_fdef_inst[kid] = ni;
+                }
+                w = m->wp.data + fn->insts[ii].w_off;
+                w[3] = kid;
+                w[4] = test;
+                w[5] = keep;
+                *mutated_out = true;
+                return 0;
+            }
+        }
         /* Look through Bitcast(Select(c,x,y)) on an arm when the selected
          * value already exists in the outer result type. */
         if (aw && (aop == OP_Bitcast || aop == OP_CopyObject))
@@ -4002,6 +4090,702 @@ static bool fn_if_convert_phis(struct spv_mod *m, struct opt_fn *fn, bool *chang
             }
             if (converted) break;
         }
+    }
+    if (changed && changed_out) *changed_out = true;
+    return true;
+}
+
+struct speculate_arm_cand
+{
+    UINT32 hb, arm, arm2, merge;
+    bool   arm_true;
+};
+
+/* Pure arithmetic, non-mutating loads, descriptor image reads/fetches,
+ * explicit-LOD samples and pure helper calls can execute ahead of a selection
+ * header branch; arm operands dominate the header and the merge phi selects
+ * the value. Implicit-LOD/gather/group operations stay in the arm because
+ * their result can depend on the active invocation mask. */
+static bool is_speculatable_arm_op(const struct spv_mod *m, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+
+    switch (in->op)
+    {
+    case OP_Select: case OP_Bitcast: case OP_CopyObject:
+    case OP_Load: case OP_AccessChain: case OP_ArrayLength: case OP_FunctionCall:
+    case OP_Image: case OP_ImageFetch: case OP_SampledImage:
+    case OP_ImageSampleExplicitLod: case OP_ImageSampleDrefExplicit:
+    case OP_ImageSampleImplicitLod: case OP_ImageSampleDrefImplicit:
+    case OP_ImageSampleProjImplicit: case OP_ImageSampleProjExplicit:
+    case OP_ImageGather: case OP_ImageDrefGather: case OP_ImageRead:
+    case OP_ImageQuerySizeLod: case OP_ImageQueryLevels: case OP_ImageQuerySamples: case OP_ImageQueryLod:
+    case OP_CompositeExtract: case OP_CompositeConstruct: case OP_CompositeInsert:
+    case OP_VectorShuffle: case OP_VectorExtractDynamic: case OP_VectorInsertDynamic:
+    case OP_IAdd: case OP_ISub: case OP_IMul: case OP_UDiv: case OP_SDiv:
+    case OP_IAddCarry: case OP_ISubBorrow: case OP_UMulExtended: case OP_SMulExtended:
+    case OP_UMod: case OP_SRem: case OP_SMod:
+    case OP_FAdd: case OP_FSub: case OP_FMul: case OP_FDiv: case OP_FRem: case OP_FMod:
+    case OP_SNegate: case OP_FNegate:
+    case OP_ShiftRightLogical: case OP_ShiftRightArithmetic: case OP_ShiftLeftLogical:
+    case OP_BitwiseAnd: case OP_BitwiseOr: case OP_BitwiseXor: case OP_Not:
+    case OP_BitFieldInsert: case OP_BitFieldSExtract: case OP_BitFieldUExtract:
+    case OP_BitReverse: case OP_BitCount:
+    case OP_IEqual: case OP_INotEqual:
+    case OP_UGreaterThan: case OP_UGreaterThanEqual: case OP_ULessThan: case OP_ULessThanEqual:
+    case OP_SGreaterThan: case OP_SGreaterThanEqual: case OP_SLessThan: case OP_SLessThanEqual:
+    case OP_FOrdEqual: case OP_FUnordEqual: case OP_FOrdNotEqual: case OP_FUnordNotEqual:
+    case OP_FOrdLessThan: case OP_FUnordLessThan: case OP_FOrdGreaterThan: case OP_FUnordGreaterThan:
+    case OP_FOrdLessThanEqual: case OP_FUnordLessThanEqual:
+    case OP_FOrdGreaterThanEqual: case OP_FUnordGreaterThanEqual:
+    case OP_FConvert: case OP_SConvert: case OP_UConvert:
+    case OP_ConvertFToU: case OP_ConvertFToS: case OP_ConvertSToF: case OP_ConvertUToF:
+    case OP_QuantizeToF16:
+    case OP_LogicalEqual: case OP_LogicalNotEqual: case OP_LogicalOr: case OP_LogicalAnd: case OP_LogicalNot:
+    case OP_Any: case OP_All: case OP_IsNan: case OP_IsInf: case OP_Ordered: case OP_Unordered:
+    /* Subgroup and quad operations see the same active lanes when every branch
+     * in the shader is wave-uniform. */
+    case 334: case 335: case 338: case 339: case 341: /* All, Any, BroadcastFirst, Ballot, BallotBitExtract */
+    case 345:                                     /* Shuffle */
+    case 4421: case 4428: case 4429:              /* Subgroup Ballot/All/Any KHR */
+        return true;
+    case OP_ExtInst:
+        /* GLSL.std.450 math and packing instructions emitted here are pure. */
+        return w[3] == m->glsl_ext_id;
+    default:
+        return false;
+    }
+}
+
+/* A straight-line selection arm whose instructions are all pure can execute
+ * unconditionally: move the arm before the branch and replace the merge phis
+ * with selects.  This removes the branch and phi moves without duplicating
+ * any instruction. */
+static bool fn_speculate_pure_arms(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 n = fn->bb_cnt, iter, b, count = 0;
+    const UINT32 arm_slope = 8u, arm_base = 32u, min_arm = 1200u, min_cand = 3u;
+    struct speculate_arm_cand *cands = NULL;
+    UINT8 *used = NULL;
+    bool changed = false;
+
+    if (n < 3u) return true;
+    cands = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*cands));
+    used = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*used));
+    if (!cands || !used)
+    {
+        HeapFree(GetProcessHeap(), 0, cands);
+        HeapFree(GetProcessHeap(), 0, used);
+        return false;
+    }
+
+    for (iter = 0; iter <= n; ++iter)
+    {
+        count = 0;
+        memset(used, 0, n * sizeof(*used));
+        for (b = 0; b < n; ++b)
+        {
+            struct opt_bb *hbb = &fn->bbs[b];
+            struct opt_bb *abb, *mbb;
+            struct opt_inst *last, *sel, *arm_last;
+            const UINT32 *hw, *aw;
+            UINT32 merge, arm, tl, fl, mlbl, cond, sc, arm_n = 0, arm_phi_n = 0;
+            INT32 ii;
+            bool arm_true;
+
+            last = (hbb->last >= 0) ? &fn->insts[hbb->last] : NULL;
+            if (!last || last->op != OP_BranchConditional || last->wc < 4u) continue;
+            sel = (last->prev >= 0) ? &fn->insts[last->prev] : NULL;
+            if (!sel || sel->op != OP_SelectionMerge) continue;
+            merge = hbb->merge_bb;
+            if (merge >= n || hbb->succ_cnt != 2u) continue;
+            sc = hbb->succ_off;
+            if (fn->succs[sc] == merge) arm = fn->succs[sc + 1u];
+            else if (fn->succs[sc + 1u] == merge) arm = fn->succs[sc];
+            else continue;
+            if (arm >= n || arm == b) continue;
+            if (used[b] || used[arm] || used[merge]) continue;
+            abb = &fn->bbs[arm];
+            mbb = &fn->bbs[merge];
+            if (abb->is_merge_target || abb->is_cont_target || abb->is_loop_hdr) continue;
+            if (abb->pred_cnt != 1u || fn->preds[abb->pred_off] != b) continue;
+            if (mbb->pred_cnt != 2u) continue;
+            if (!((fn->preds[mbb->pred_off] == b && fn->preds[mbb->pred_off + 1u] == arm)
+                    || (fn->preds[mbb->pred_off] == arm && fn->preds[mbb->pred_off + 1u] == b)))
+                continue;
+            if (abb->succ_cnt != 1u || fn->succs[abb->succ_off] != merge) continue;
+            if (abb->first < 0 || abb->last < 0) continue;
+            arm_last = &fn->insts[abb->last];
+            mlbl = mbb->label_id;
+            if (arm_last->op != OP_Branch) continue;
+            aw = m->wp.data + arm_last->w_off;
+            if (arm_last->wc < 2u || aw[1] != mlbl) continue;
+            hw = m->wp.data + last->w_off;
+            cond = hw[1];
+            tl = hw[2]; fl = hw[3];
+            if (cond >= m->id_cap || (m->t_bool && m->id_type[cond] != m->t_bool)) continue;
+            if ((tl == mlbl) == (fl == mlbl)) continue;
+            arm_true = (tl == mlbl) ? false : true;
+            if ((arm_true ? tl : fl) != abb->label_id) continue;
+            /* All arm instructions except its branch must be pure. */
+            for (ii = abb->first; ii >= 0 && (UINT32)ii != abb->last; ii = fn->insts[ii].next)
+            {
+                if (fn->insts[ii].dead) continue;
+                if (!is_speculatable_arm_op(m, &fn->insts[ii])) break;
+                arm_n++;
+            }
+            if (ii < 0 || (UINT32)ii != abb->last) continue;
+            /* Every phi at the merge must select between the header and arm values. */
+            for (ii = mbb->first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+            {
+                struct opt_inst *phi = &fn->insts[ii];
+                const UINT32 *w = m->wp.data + phi->w_off;
+                UINT32 k;
+                bool have_h = false, have_a = false;
+                if (!select_type_ok(m, w[1])) break;
+                for (k = 3; k + 1u < phi->wc; k += 2u)
+                {
+                    if (w[k + 1u] == hbb->label_id) have_h = true;
+                    else if (w[k + 1u] == abb->label_id) have_a = true;
+                    else { have_h = have_a = false; break; }
+                }
+                if (!have_h || !have_a || phi->wc != 7u) break;
+                arm_phi_n++;
+            }
+            if (ii >= 0 && fn->insts[ii].op == OP_Phi) continue;
+            /* Very large arms with few merge values become long live ranges
+             * when executed unconditionally; keep those in branch form. */
+            if (arm_n >= min_arm && arm_n > arm_slope * arm_phi_n + arm_base) continue;
+            used[b] = used[arm] = used[merge] = 1;
+            cands[count].hb = b;
+            cands[count].arm = arm;
+            cands[count].arm2 = UINT32_MAX;
+            cands[count].merge = merge;
+            cands[count].arm_true = arm_true;
+            ++count;
+        }
+        /* Two-arm diamonds whose true and false arms are both single pure
+         * blocks: execute both arms ahead of the branch and select their merge
+         * phi values. This replaces the branch plus copies on both incoming
+         * edges with one select per merge value. */
+        for (b = 0; b < n; ++b)
+        {
+            struct opt_bb *hbb = &fn->bbs[b];
+            struct opt_bb *tbb, *fbb, *mbb;
+            struct opt_inst *last, *sel;
+            const UINT32 *hw, *aw;
+            UINT32 merge, tl, fl, mlbl, cond, sc, t, f;
+            UINT32 phi_n = 0, arm_n = 0;
+            INT32 ii;
+            bool ok = true;
+
+            last = (hbb->last >= 0) ? &fn->insts[hbb->last] : NULL;
+            if (!last || last->op != OP_BranchConditional || last->wc < 4u) continue;
+            sel = (last->prev >= 0) ? &fn->insts[last->prev] : NULL;
+            if (!sel || sel->op != OP_SelectionMerge) continue;
+            merge = hbb->merge_bb;
+            if (merge >= n || hbb->succ_cnt != 2u) continue;
+            sc = hbb->succ_off;
+            t = fn->succs[sc]; f = fn->succs[sc + 1u];
+            if (t >= n || f >= n || t == f || t == b || f == b || t == merge || f == merge) continue;
+            if (used[b] || used[t] || used[f] || used[merge]) continue;
+            tbb = &fn->bbs[t]; fbb = &fn->bbs[f]; mbb = &fn->bbs[merge];
+            if ((tbb->is_merge_target || tbb->is_cont_target || tbb->is_loop_hdr)
+                    || (fbb->is_merge_target || fbb->is_cont_target || fbb->is_loop_hdr)) continue;
+            if (tbb->pred_cnt != 1u || fn->preds[tbb->pred_off] != b) continue;
+            if (fbb->pred_cnt != 1u || fn->preds[fbb->pred_off] != b) continue;
+            if (mbb->pred_cnt != 2u) continue;
+            if (!((fn->preds[mbb->pred_off] == t && fn->preds[mbb->pred_off + 1u] == f)
+                    || (fn->preds[mbb->pred_off] == f && fn->preds[mbb->pred_off + 1u] == t)))
+                continue;
+            if (tbb->succ_cnt != 1u || fn->succs[tbb->succ_off] != merge) continue;
+            if (fbb->succ_cnt != 1u || fn->succs[fbb->succ_off] != merge) continue;
+            if (tbb->first < 0 || tbb->last < 0 || fbb->first < 0 || fbb->last < 0) continue;
+            mlbl = mbb->label_id;
+            if (fn->insts[tbb->last].op != OP_Branch || fn->insts[fbb->last].op != OP_Branch) continue;
+            aw = m->wp.data + fn->insts[tbb->last].w_off;
+            if (fn->insts[tbb->last].wc < 2u || aw[1] != mlbl) continue;
+            aw = m->wp.data + fn->insts[fbb->last].w_off;
+            if (fn->insts[fbb->last].wc < 2u || aw[1] != mlbl) continue;
+            hw = m->wp.data + last->w_off;
+            cond = hw[1]; tl = hw[2]; fl = hw[3];
+            if (cond >= m->id_cap || (m->t_bool && m->id_type[cond] != m->t_bool)) continue;
+            if (!((tl == tbb->label_id && fl == fbb->label_id)
+                    || (tl == fbb->label_id && fl == tbb->label_id))) continue;
+            for (ii = tbb->first; ii >= 0 && (UINT32)ii != tbb->last; ii = fn->insts[ii].next)
+                if (!fn->insts[ii].dead)
+                {
+                    if (!is_speculatable_arm_op(m, &fn->insts[ii])) { ok = false; break; }
+                    arm_n++;
+                }
+            if (!ok) continue;
+            for (ii = fbb->first; ii >= 0 && (UINT32)ii != fbb->last; ii = fn->insts[ii].next)
+                if (!fn->insts[ii].dead)
+                {
+                    if (!is_speculatable_arm_op(m, &fn->insts[ii])) { ok = false; break; }
+                    arm_n++;
+                }
+            if (!ok) continue;
+            /* Every merge phi selects between the two arm values. */
+            for (ii = mbb->first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+            {
+                struct opt_inst *phi = &fn->insts[ii];
+                const UINT32 *w = m->wp.data + phi->w_off;
+                UINT32 k;
+                bool have_t = false, have_f = false;
+                if (!select_type_ok(m, w[1])) break;
+                for (k = 3; k + 1u < phi->wc; k += 2u)
+                {
+                    if (w[k + 1u] == tbb->label_id) have_t = true;
+                    else if (w[k + 1u] == fbb->label_id) have_f = true;
+                    else { have_t = have_f = false; break; }
+                }
+                if (!have_t || !have_f || phi->wc != 7u) break;
+                phi_n++;
+            }
+            if (ii >= 0 && fn->insts[ii].op == OP_Phi) continue;
+            /* Avoid making large pure arms unconditional for only a few
+             * merge values: it lengthens live ranges and costs more moves. */
+            if (arm_n > arm_slope * phi_n + arm_base) continue;
+            used[b] = used[t] = used[f] = used[merge] = 1;
+            cands[count].hb = b;
+            cands[count].arm = t;
+            cands[count].arm2 = f;
+            cands[count].merge = merge;
+            cands[count].arm_true = (tl == tbb->label_id);
+            ++count;
+        }
+        /* Tiny clusters do not expose enough select/phi reuse and only perturb
+         * register allocation; leave them in branch form. */
+        if (iter == 0 && count < min_cand) break;
+        if (!count) break;
+
+        for (b = 0; b < count; ++b)
+        {
+            UINT32 hb = cands[b].hb, arm = cands[b].arm, arm2 = cands[b].arm2, merge = cands[b].merge;
+            bool arm_true = cands[b].arm_true;
+            INT32 hlast = fn->bbs[hb].last, arm_term = fn->bbs[arm].last;
+            INT32 arm2_term = (arm2 != UINT32_MAX) ? fn->bbs[arm2].last : -1;
+            UINT32 mlbl = fn->bbs[merge].label_id;
+            UINT32 hcond;
+            INT32 ii, next, sm;
+            const UINT32 *hw;
+
+            if (hlast < 0) continue;
+            hw = m->wp.data + fn->insts[hlast].w_off;
+            hcond = hw[1];
+            /* Replace merge phis with selects in place. */
+            ii = fn->bbs[merge].first;
+            while (ii >= 0 && fn->insts[ii].op == OP_Phi)
+            {
+                struct opt_inst *phi = &fn->insts[ii];
+                const UINT32 *w = m->wp.data + phi->w_off;
+                UINT32 nw[6], noff, k, hval = 0, aval = 0, bval = 0;
+                next = phi->next;
+                for (k = 3; k + 1u < phi->wc; k += 2u)
+                {
+                    if (w[k + 1u] == fn->bbs[hb].label_id) hval = w[k];
+                    else if (w[k + 1u] == fn->bbs[arm].label_id) aval = w[k];
+                    else if (arm2 != UINT32_MAX && w[k + 1u] == fn->bbs[arm2].label_id) bval = w[k];
+                }
+                nw[0] = (6u << 16) | OP_Select;
+                nw[1] = w[1];
+                nw[2] = w[2];
+                nw[3] = hcond;
+                if (arm2 != UINT32_MAX)
+                {
+                    nw[4] = arm_true ? aval : bval;
+                    nw[5] = arm_true ? bval : aval;
+                }
+                else
+                {
+                    nw[4] = arm_true ? aval : hval;
+                    nw[5] = arm_true ? hval : aval;
+                }
+                noff = wp_alloc(&m->wp, nw, 6u);
+                if (noff == UINT32_MAX)
+                {
+                    HeapFree(GetProcessHeap(), 0, cands);
+                    HeapFree(GetProcessHeap(), 0, used);
+                    return false;
+                }
+                phi->op = OP_Select;
+                phi->wc = 6;
+                phi->w_off = noff;
+                ii = next;
+            }
+            /* Drop the selection merge before moving the arms, while it is
+             * still immediately before the header terminator. */
+            sm = fn->insts[hlast].prev;
+            if (sm >= 0 && fn->insts[sm].op == OP_SelectionMerge)
+            {
+                fn->insts[sm].dead = 1;
+                bb_unlink_inst(fn, sm);
+            }
+            /* Move pure arm instructions to the header before its terminator. */
+            {
+                UINT32 which, arms[2], k;
+                INT32 arm_terms[2];
+                arms[0] = arm; arm_terms[0] = arm_term;
+                arms[1] = arm2; arm_terms[1] = arm2_term;
+                which = (arm2 != UINT32_MAX) ? 2u : 1u;
+                for (k = 0; k < which; ++k)
+                {
+                    ii = fn->bbs[arms[k]].first;
+                    while (ii >= 0)
+                    {
+                        next = fn->insts[ii].next;
+                        bb_unlink_inst(fn, ii);
+                        if (ii != arm_terms[k])
+                        {
+                            fn->insts[ii].bb = hb;
+                            bb_insert_before(fn, hb, (INT32)hlast, ii);
+                        }
+                        ii = next;
+                    }
+                }
+            }
+            /* Make the header fall through. */
+            {
+                UINT32 bw[2];
+                UINT32 boff;
+                bw[0] = (2u << 16) | OP_Branch;
+                bw[1] = mlbl;
+                boff = wp_alloc(&m->wp, bw, 2u);
+                if (boff == UINT32_MAX)
+                {
+                    HeapFree(GetProcessHeap(), 0, cands);
+                    HeapFree(GetProcessHeap(), 0, used);
+                    return false;
+                }
+                fn->insts[hlast].op = OP_Branch;
+                fn->insts[hlast].wc = 2;
+                fn->insts[hlast].w_off = boff;
+            }
+            changed = true;
+        }
+        if (!fn_build_cfg_dom(m, fn))
+        {
+            HeapFree(GetProcessHeap(), 0, cands);
+            HeapFree(GetProcessHeap(), 0, used);
+            return false;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, cands);
+    HeapFree(GetProcessHeap(), 0, used);
+    if (changed && changed_out) *changed_out = true;
+    return true;
+}
+
+/* Return the module's boolean type, inserting OpTypeBool if absent. */
+static bool mod_ensure_bool_type(struct spv_mod *m)
+{
+    UINT32 w[2];
+    INT32 gi;
+    if (m->t_bool) return true;
+    w[1] = mod_alloc_id(m);
+    if (!w[1]) return false;
+    w[0] = (2u << 16) | OP_TypeBool;
+    gi = mod_add_ginst(m, 2, w, 2u);
+    if (gi < 0) return false;
+    m->t_bool = w[1];
+    m->id_type[w[1]] = w[1];
+    return true;
+}
+
+/* Return (creating if needed) an OpTypeVector of bool with the given width. */
+static UINT32 mod_get_bool_vec_type(struct spv_mod *m, UINT32 width)
+{
+    UINT32 gi, id, w[4];
+    INT32 ngi;
+    if (!mod_ensure_bool_type(m)) return 0;
+    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    {
+        const struct opt_ginst *g = &m->ginsts[gi];
+        const UINT32 *gw;
+        if (g->dead || g->sec != 2 || g->op != OP_TypeVector) continue;
+        gw = m->wp.data + g->w_off;
+        if (gw[2] == m->t_bool && gw[3] == width) return gw[1];
+    }
+    id = mod_alloc_id(m);
+    if (!id) return 0;
+    w[0] = (4u << 16) | OP_TypeVector;
+    w[1] = id;
+    w[2] = m->t_bool;
+    w[3] = width;
+    ngi = mod_add_ginst(m, 2, w, 4u);
+    if (ngi < 0) return 0;
+    return id;
+}
+
+/* Speculate small pure selection switches: execute every switch arm ahead of
+ * the selection and replace merge phis with an equality-select chain. */
+static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 n = fn->bb_cnt, iter, b, fidx = (UINT32)(fn - m->fns);
+    const UINT32 arm_slope = 8u, arm_base = 32u;
+    bool changed = false;
+
+    if (n < 3u) return true;
+    if (!mod_ensure_bool_type(m)) return false;
+
+    for (iter = 0; iter <= n; ++iter)
+    {
+        bool did = false;
+        for (b = 0; b < n && !did; ++b)
+        {
+            struct opt_bb *hbb = &fn->bbs[b], *mbb;
+            struct opt_inst *last, *sel;
+            const UINT32 *sw;
+            UINT32 merge, mlbl, ncase, ntarget, t, k, arm_n = 0, phi_n = 0;
+            UINT32 selector, sel_type;
+            UINT32 target_lbl[10], target_lit[9], arm_bb[10], arm_first[10], arm_last[10];
+            UINT32 phi_id[128], phi_type[128], phi_val[128][10];
+            INT32 phi_inst[128];
+            INT32 ii, anchor;
+            struct opt_bb *tbb;
+
+            last = (hbb->last >= 0) ? &fn->insts[hbb->last] : NULL;
+            if (!last || last->op != OP_Switch || last->wc < 5u) continue;
+            sel = (last->prev >= 0) ? &fn->insts[last->prev] : NULL;
+            if (!sel || sel->op != OP_SelectionMerge) continue;
+            merge = hbb->merge_bb;
+            if (merge >= n) continue;
+            mbb = &fn->bbs[merge];
+            sw = m->wp.data + last->w_off;
+            selector = sw[1];
+            ncase = (last->wc - 3u) / 2u;
+            ntarget = ncase + 1u;
+            if (ncase == 0 || ntarget > 10u) continue;
+            if (selector >= m->id_cap || (m->id_type[selector] != m->t_u32
+                    && m->id_type[selector] != m->t_i32)) continue;
+            sel_type = m->id_type[selector];
+            target_lbl[0] = sw[2];
+            for (k = 0; k < ncase; ++k)
+            {
+                target_lit[k] = sw[3u + 2u * k];
+                target_lbl[k + 1u] = sw[4u + 2u * k];
+            }
+            /* Require distinct non-header, non-merge arm blocks. */
+            for (k = 0; k < ntarget; ++k)
+            {
+                UINT32 j, ab = UINT32_MAX;
+                if (target_lbl[k] == hbb->label_id || target_lbl[k] == mbb->label_id) break;
+                for (j = 0; j < k; ++j) if (target_lbl[j] == target_lbl[k]) break;
+                if (j < k) break;
+                for (j = 0; j < n; ++j)
+                    if (fn->bbs[j].label_id == target_lbl[k]) { ab = j; break; }
+                if (ab >= n || ab == b || ab == merge) break;
+                tbb = &fn->bbs[ab];
+                if (tbb->pred_cnt != 1u || fn->preds[tbb->pred_off] != b) break;
+                if (tbb->succ_cnt != 1u || fn->succs[tbb->succ_off] != merge) break;
+                if (tbb->first < 0 || tbb->last < 0) break;
+                if (tbb->is_merge_target || tbb->is_cont_target || tbb->is_loop_hdr) break;
+                if (fn->insts[tbb->last].op != OP_Branch) break;
+                arm_bb[k] = ab;
+            }
+            if (k < ntarget) continue;
+            if (mbb->pred_cnt != ntarget) continue;
+            for (k = 0; k < ntarget; ++k)
+            {
+                UINT32 j;
+                bool found = false;
+                for (j = 0; j < ntarget; ++j) if (fn->preds[mbb->pred_off + j] == arm_bb[k]) found = true;
+                if (!found) break;
+            }
+            if (k < ntarget) continue;
+            for (k = 0; k < ntarget; ++k)
+            {
+                const UINT32 *aw = m->wp.data + fn->insts[fn->bbs[arm_bb[k]].last].w_off;
+                if (fn->insts[fn->bbs[arm_bb[k]].last].wc < 2u || aw[1] != mbb->label_id) break;
+                arm_first[k] = (UINT32)fn->bbs[arm_bb[k]].first;
+                arm_last[k] = (UINT32)fn->bbs[arm_bb[k]].last;
+                for (ii = fn->bbs[arm_bb[k]].first; ii >= 0 && (UINT32)ii != fn->bbs[arm_bb[k]].last;
+                        ii = fn->insts[ii].next)
+                {
+                    if (fn->insts[ii].dead) continue;
+                    if (!is_speculatable_arm_op(m, &fn->insts[ii])) break;
+                    arm_n++;
+                }
+                if (ii < 0 || (UINT32)ii != fn->bbs[arm_bb[k]].last) break;
+            }
+            if (k < ntarget) continue;
+            /* All merge phis must select exactly among the switch arms. */
+            for (ii = mbb->first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+            {
+                struct opt_inst *phi = &fn->insts[ii];
+                const UINT32 *pw = m->wp.data + phi->w_off;
+                bool seen[10] = {false};
+                if (phi_n >= 128u || !select_type_ok(m, pw[1])) break;
+                if (phi->wc != 3u + 2u * ntarget) break;
+                for (k = 0, t = 0; k < ntarget && t < phi->wc - 3u; ++k)
+                {
+                    UINT32 m_idx = ntarget;
+                    UINT32 lab = pw[4u + 2u * t];
+                    for (m_idx = 0; m_idx < ntarget; ++m_idx)
+                        if (target_lbl[m_idx] == lab) break;
+                    if (m_idx >= ntarget || seen[m_idx]) break;
+                    seen[m_idx] = true;
+                    phi_val[phi_n][m_idx] = pw[3u + 2u * t];
+                    ++t;
+                }
+                if (k < ntarget || t != ntarget) break;
+                phi_id[phi_n] = pw[2];
+                phi_type[phi_n] = pw[1];
+                phi_inst[phi_n] = ii;
+                ++phi_n;
+            }
+            if (ii >= 0 && fn->insts[ii].op == OP_Phi) continue;
+            if (!phi_n) continue;
+            if (arm_n > arm_slope * phi_n + arm_base) continue;
+            anchor = ii;
+
+            /* Replace the switch selection with an unconditional arm
+             * execution followed by an equality-select chain at the merge. */
+            {
+                UINT32 cond_id[9], bw[2], boff;
+                INT32 sm, hi, ni;
+                mlbl = mbb->label_id;
+                sm = fn->insts[hbb->last].prev;
+                if (sm < 0 || fn->insts[sm].op != OP_SelectionMerge) continue;
+                fn->insts[sm].dead = 1;
+                bb_unlink_inst(fn, sm);
+                hi = hbb->last;
+                for (k = 0; k < ntarget; ++k)
+                {
+                    ii = (INT32)arm_first[k];
+                    while (ii >= 0)
+                    {
+                        INT32 next = fn->insts[ii].next;
+                        bb_unlink_inst(fn, ii);
+                        if ((UINT32)ii != arm_last[k])
+                        {
+                            fn->insts[ii].bb = b;
+                            bb_insert_before(fn, b, hi, ii);
+                        }
+                        else
+                            fn->insts[ii].dead = 1;
+                        ii = next;
+                    }
+                }
+                bw[0] = (2u << 16) | OP_Branch;
+                bw[1] = mlbl;
+                boff = wp_alloc(&m->wp, bw, 2u);
+                if (boff == UINT32_MAX) return false;
+                fn->insts[hi].op = OP_Branch;
+                fn->insts[hi].wc = 2;
+                fn->insts[hi].w_off = boff;
+                for (k = 0; k < phi_n; ++k)
+                {
+                    fn->insts[phi_inst[k]].dead = 1;
+                    bb_unlink_inst(fn, phi_inst[k]);
+                }
+                /* Equality tests are shared by every merge value. */
+                for (k = 0; k < ncase; ++k)
+                {
+                    UINT32 cw[5], cid, cconst;
+                    cconst = mod_get_const32(m, sel_type, target_lit[k]);
+                    cid = mod_alloc_id(m);
+                    if (!cconst || !cid) return false;
+                    cw[0] = (5u << 16) | OP_IEqual;
+                    cw[1] = m->t_bool;
+                    cw[2] = cid;
+                    cw[3] = selector;
+                    cw[4] = cconst;
+                    ni = fn_new_inst(m, fn, cw, 5u, merge);
+                    if (ni < 0) return false;
+                    bb_insert_before(fn, merge, anchor, ni);
+                    cond_id[k] = cid;
+                    m->id_type[cid] = m->t_bool;
+                    m->id_fdef_fn[cid] = (INT32)fidx;
+                    m->id_fdef_inst[cid] = ni;
+                }
+                for (k = 0; k < phi_n; ++k)
+                {
+                    UINT32 cur = phi_val[k][0], ev[9], ec[9], ne = 0, j;
+                    UINT32 vec_type = 0, vec_width = 0;
+                    INT32 tgi = (phi_type[k] < m->id_cap) ? m->id_gdef[phi_type[k]] : -1;
+                    if (tgi >= 0 && m->ginsts[tgi].op == OP_TypeVector)
+                    {
+                        const UINT32 *tw = m->wp.data + m->ginsts[tgi].w_off;
+                        vec_width = tw[3];
+                        if (vec_width > 16u) continue;
+                        vec_type = mod_get_bool_vec_type(m, vec_width);
+                        if (!vec_type) return false;
+                    }
+                    for (t = 0; t < ncase; ++t)
+                    {
+                        UINT32 v = phi_val[k][t + 1u];
+                        if (v != cur)
+                        {
+                            ev[ne] = v;
+                            ec[ne] = t;
+                            ++ne;
+                            cur = v;
+                        }
+                    }
+                    if (!ne)
+                    {
+                        UINT32 cw[4];
+                        cw[0] = (4u << 16) | OP_CopyObject;
+                        cw[1] = phi_type[k];
+                        cw[2] = phi_id[k];
+                        cw[3] = phi_val[k][0];
+                        ni = fn_new_inst(m, fn, cw, 4u, merge);
+                        if (ni < 0) return false;
+                        bb_insert_before(fn, merge, anchor, ni);
+                        m->id_type[phi_id[k]] = phi_type[k];
+                        m->id_fdef_fn[phi_id[k]] = (INT32)fidx;
+                        m->id_fdef_inst[phi_id[k]] = ni;
+                        continue;
+                    }
+                    cur = phi_val[k][0];
+                    for (j = 0; j < ne; ++j)
+                    {
+                        UINT32 sw2[6], dst, cond_use = cond_id[ec[j]], u;
+                        if (j + 1u == ne) dst = phi_id[k];
+                        else
+                        {
+                            dst = mod_alloc_id(m);
+                            if (!dst) return false;
+                        }
+                        if (vec_type)
+                        {
+                            UINT32 vw[20], vid = mod_alloc_id(m);
+                            if (!vid) return false;
+                            vw[0] = ((3u + vec_width) << 16) | OP_CompositeConstruct;
+                            vw[1] = vec_type;
+                            vw[2] = vid;
+                            for (u = 0; u < vec_width; ++u) vw[3u + u] = cond_use;
+                            ni = fn_new_inst(m, fn, vw, 3u + vec_width, merge);
+                            if (ni < 0) return false;
+                            bb_insert_before(fn, merge, anchor, ni);
+                            m->id_type[vid] = vec_type;
+                            m->id_fdef_fn[vid] = (INT32)fidx;
+                            m->id_fdef_inst[vid] = ni;
+                            cond_use = vid;
+                        }
+                        sw2[0] = (6u << 16) | OP_Select;
+                        sw2[1] = phi_type[k];
+                        sw2[2] = dst;
+                        sw2[3] = cond_use;
+                        sw2[4] = ev[j];
+                        sw2[5] = cur;
+                        ni = fn_new_inst(m, fn, sw2, 6u, merge);
+                        if (ni < 0) return false;
+                        bb_insert_before(fn, merge, anchor, ni);
+                        m->id_type[dst] = phi_type[k];
+                        m->id_fdef_fn[dst] = (INT32)fidx;
+                        m->id_fdef_inst[dst] = ni;
+                        cur = dst;
+                    }
+                }
+                changed = true;
+                did = true;
+            }
+        }
+        if (!did) break;
+        if (!fn_build_cfg_dom(m, fn)) return false;
     }
     if (changed && changed_out) *changed_out = true;
     return true;
@@ -5563,19 +6347,30 @@ static bool fn_simplify_cfg(struct spv_mod *m, struct opt_fn *fn, bool *changed_
             if (b == 0 || b == a || fn->bbs[b].pred_cnt != 1u) continue;
             if (fn->bbs[b].is_merge_target || fn->bbs[b].is_cont_target || fn->bbs[b].is_loop_hdr) continue;
             if (fn->bbs[b].first >= 0 && fn->insts[fn->bbs[b].first].op == OP_Phi) continue;
-            /* Also check no OpPhi in any successor of b references b's label! */
+            /* Do not create self-loop phi labels when b branches back to a. */
             {
                 UINT32 k;
-                bool phi_ref = false;
+                bool self_edge = false;
+                for (k = 0; k < fn->bbs[b].succ_cnt; ++k)
+                    if (fn->succs[fn->bbs[b].succ_off + k] == a) { self_edge = true; break; }
+                if (self_edge) continue;
+            }
+            /* Merge b into a, rewriting OpPhi incoming labels that name b. */
+            {
+                UINT32 old_lbl = fn->bbs[b].label_id, new_lbl = fn->bbs[a].label_id, k;
                 for (k = 0; k < fn->bbs[b].succ_cnt; ++k)
                 {
                     UINT32 s = fn->succs[fn->bbs[b].succ_off + k];
-                    if (fn->bbs[s].first >= 0 && fn->insts[fn->bbs[s].first].op == OP_Phi)
-                        { phi_ref = true; break; }
+                    INT32 ii = fn->bbs[s].first;
+                    for (; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+                    {
+                        UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                        UINT32 wc = fn->insts[ii].wc, j;
+                        for (j = 4; j < wc; j += 2)
+                            if (w[j] == old_lbl) w[j] = new_lbl;
+                    }
                 }
-                if (phi_ref) continue;
             }
-            /* Merge b into a */
             fn->insts[alast].dead = 1;
             bb_unlink_inst(fn, alast);
             while (fn->bbs[b].first >= 0)
@@ -6530,6 +7325,106 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
     if (cleared_any && changed_out) *changed_out = true;
 }
 
+/* The input can be ordinary guest ALU data. Moving the shift before a
+ * wrapping add or subtract changes the high bits of the quotient, e.g.
+ * (0u - 4u) >> 2 is 0x3fffffff, but (0u >> 2) - 1u is 0xffffffff. */
+static bool shift_offset_in_range(const struct spv_mod *m, const struct opt_fn *fn,
+        UINT32 base, UINT16 op, UINT32 offset)
+{
+    const UINT32 *w;
+    UINT32 wc, c;
+    UINT16 def;
+
+    if (!(w = get_fn_def(m, fn, base, &def, &wc)) || wc != 5u) return false;
+    if (!is_const32(m, w[4], &c)
+            && (!is_commutative_int_op(def) || !is_const32(m, w[3], &c))) return false;
+    if (op == OP_ISub) return def == OP_BitwiseOr && c >= offset;
+
+    switch (def)
+    {
+        case OP_BitwiseAnd:
+            return c <= UINT32_MAX - offset;
+        case OP_ShiftRightLogical:
+            return c < 32u && (UINT32_MAX >> c) <= UINT32_MAX - offset;
+        case OP_ShiftLeftLogical:
+            return c < 32u && offset < (1u << c);
+        case OP_IMul:
+            /* Even a wrapped product is a multiple of the low set bit. */
+            return !c || offset < (c & (0u - c));
+        default:
+            return false;
+    }
+}
+
+/* Share the base shift when the offset is aligned and the original
+ * operation stays within the 32-bit unsigned range. */
+static bool fn_rewrite_shift_add(struct spv_mod *m, struct opt_fn *fn)
+{
+    UINT32 fi = (UINT32)(fn - m->fns);
+    UINT32 b;
+
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        INT32 ii;
+        for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w, *xw;
+            UINT32 tid, res, x, sh, xa, xb, va, vb, k, c, q, cq, s_id, sw[5], aw[5], noff;
+            UINT16 xop = 0;
+            UINT32 xwc = 0;
+            bool ca, cb;
+            INT32 ni;
+
+            if (fn->insts[ii].dead || fn->insts[ii].op != OP_ShiftRightLogical || fn->insts[ii].wc != 5u)
+                continue;
+            w = m->wp.data + fn->insts[ii].w_off;
+            tid = w[1]; res = w[2]; x = w[3]; sh = w[4];
+            if (tid != m->t_u32 && tid != m->t_i32) continue;
+            if (!is_const32(m, sh, &k) || k == 0u || k >= 32u) continue;
+            xw = get_fn_def(m, fn, x, &xop, &xwc);
+            if (!xw || (xop != OP_IAdd && xop != OP_ISub) || xwc != 5u) continue;
+            xa = xw[3]; xb = xw[4];
+            ca = is_const32(m, xa, &va);
+            cb = is_const32(m, xb, &vb);
+            if (xop == OP_ISub)
+            {
+                if (ca || !cb) continue;
+                c = vb;
+            }
+            else
+            {
+                if (ca == cb) continue;
+                c = ca ? va : vb;
+            }
+            if (c & ((1u << k) - 1u)) continue;
+            q = c >> k;
+            if (!q || !shift_offset_in_range(m, fn, ca ? xb : xa, xop, c)) continue;
+            cq = mod_get_const32(m, tid, q);
+            s_id = mod_alloc_id(m);
+            if (!cq || !s_id) return false;
+            sw[0] = (5u << 16) | OP_ShiftRightLogical;
+            sw[1] = tid; sw[2] = s_id; sw[3] = ca ? xb : xa; sw[4] = sh;
+            ni = fn_new_inst(m, fn, sw, 5u, b);
+            if (ni < 0) return false;
+            bb_insert_before(fn, b, (INT32)ii, ni);
+            aw[0] = (5u << 16) | xop;
+            aw[1] = tid; aw[2] = res; aw[3] = s_id; aw[4] = cq;
+            noff = wp_alloc(&m->wp, aw, 5u);
+            if (noff == UINT32_MAX) return false;
+            fn->insts[ii].op = xop;
+            fn->insts[ii].wc = 5u;
+            fn->insts[ii].w_off = noff;
+            if (s_id < m->id_cap)
+            {
+                m->id_type[s_id] = tid;
+                m->id_fdef_fn[s_id] = (INT32)fi;
+                m->id_fdef_inst[s_id] = ni;
+            }
+        }
+    }
+    return true;
+}
+
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags)
 {
     struct spv_mod m;
@@ -6624,6 +7519,55 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
             mod_free(&m);
             return false;
         }
+    }
+
+    /* Step 2c: Speculate pure single-block selection arms and turn their
+     * merge phis into selects, removing the branch and phi moves. */
+    if (xs_spv_feature_on("XS_SPV_SPECULATE_PURE_ARMS"))
+    {
+        UINT32 outer_round;
+        for (outer_round = 0; outer_round < 3u; ++outer_round)
+        {
+            bool round_changed = false;
+            UINT32 cleanup_round;
+            for (fi = 0; fi < m.fn_cnt; ++fi)
+            {
+                if (m.fns[fi].dead) continue;
+                if (!fn_speculate_pure_switches(&m, &m.fns[fi], &round_changed))
+                {
+                    mod_free(&m);
+                    return false;
+                }
+                if (!fn_speculate_pure_arms(&m, &m.fns[fi], &round_changed))
+                {
+                    mod_free(&m);
+                    return false;
+                }
+            }
+            if (!round_changed) break;
+            for (cleanup_round = 0; cleanup_round < 4u; ++cleanup_round)
+            {
+                bool cleanup_changed = false;
+                for (fi = 0; fi < m.fn_cnt; ++fi)
+                {
+                    struct opt_fn *fn = &m.fns[fi];
+                    if (fn->dead) continue;
+                    if (!fn_gvn_facts_simplify(&m, fn, false, &cleanup_changed))
+                    { mod_free(&m); return false; }
+                    if (!fn_simplify_cfg(&m, fn, &cleanup_changed))
+                    { mod_free(&m); return false; }
+                }
+                if (!mod_dce(&m)) { mod_free(&m); return false; }
+                if (!cleanup_changed) break;
+            }
+        }
+    }
+
+    /* Step 2d: Share base shifts across aligned byte-offset additions. */
+    for (fi = 0; fi < m.fn_cnt; ++fi)
+    {
+        if (m.fns[fi].dead) continue;
+        if (!fn_rewrite_shift_add(&m, &m.fns[fi])) { mod_free(&m); return false; }
     }
 
     /* Step 3: Dense ID compaction & emission */

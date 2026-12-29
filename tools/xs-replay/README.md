@@ -628,7 +628,7 @@ Build the fixture against the matching Wine headers and run it with the
 matching wined3d in an isolated software Vulkan prefix.
 
 ```sh
-x86_64-w64-mingw32-gcc -O2 -Wall -o descriptor-publication-parity.exe \
+x86_64-w64-mingw32-gcc -O2 -Wall -iquote ../../include -o descriptor-publication-parity.exe \
     descriptor-publication-parity.c -ld3d12 -ld3dcompiler -luuid
 ```
 
@@ -636,6 +636,9 @@ The default test writes descriptors after command-list close with two CPU
 writers and checks the GPU result after each submission. It alternates
 ordinary updates with grouped updates. For virtual heaps, use
 `--before-recording` to publish the same writes before binding the table.
+With Vulkan descriptor sets, add `--scarlett` as the first argument to
+enable Scarlett table support and exercise worker retirement. The test
+still binds its native D3D12 tables through the ordinary command list.
 
 With Vulkan descriptor sets, `--group 32768` measures grouped, permuted
 image copies. `--cbv-group 32768` creates new constant-buffer views over
@@ -1698,6 +1701,10 @@ valid and the replacement reaches the next update on small and grouped heaps.
 Run with the same isolated software Vulkan setup as the checkpoint test.
 Wake the descriptor worker on every write so the fixture can observe each
 publication independently.
+On a timeline device, `--timeline-failure` forces allocation of the first
+queue timeline to fail. `--counter-failure` injects unsuccessful counter
+reads after a real submission. The placed image and view must survive
+until the queue completion can be verified.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \

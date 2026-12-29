@@ -13,6 +13,10 @@
 enum { LEVELS = 7, VIEWS = LEVELS * 2, SLOT = 7 };
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 static PFN_vkGetDeviceProcAddr get_device_proc;
+static PFN_vkCreateSemaphore create_semaphore_fn;
+static PFN_vkGetSemaphoreCounterValueKHR get_counter_fn;
+static BOOL fail_timeline;
+static volatile LONG fail_counter, timeline_errors, counter_errors;
 static PFN_vkCreateImage create_image_fn;
 static PFN_vkDestroyImage destroy_image_fn;
 static PFN_vkAllocateMemory allocate_memory_fn;
@@ -33,6 +37,31 @@ static HANDLE changed;
 static HANDLE resume_update;
 static volatile LONG cbv_phase;
 static VkDescriptorBufferInfo first_cbv, last_cbv;
+
+static VkResult WINAPI create_semaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkSemaphore *semaphore)
+{
+    const VkSemaphoreTypeCreateInfoKHR *type = info->pNext;
+
+    if (fail_timeline && type && type->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR
+            && type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE_KHR)
+    {
+        InterlockedIncrement(&timeline_errors);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return create_semaphore_fn(device, info, allocator, semaphore);
+}
+
+static VkResult WINAPI get_counter(VkDevice device, VkSemaphore semaphore, uint64_t *value)
+{
+    if (InterlockedCompareExchange(&fail_counter, 0, 0))
+    {
+        *value = UINT64_MAX;
+        InterlockedIncrement(&counter_errors);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return get_counter_fn(device, semaphore, value);
+}
 
 static VkResult WINAPI create_image(VkDevice device, const VkImageCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkImage *out)
@@ -210,6 +239,16 @@ static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
 
+    if (orig && !strcmp(name, "vkCreateSemaphore"))
+    {
+        create_semaphore_fn = (void *)orig;
+        return (PFN_vkVoidFunction)create_semaphore;
+    }
+    if (orig && !strcmp(name, "vkGetSemaphoreCounterValueKHR"))
+    {
+        get_counter_fn = (void *)orig;
+        return (PFN_vkVoidFunction)get_counter;
+    }
     if (!strcmp(name, "vkCreateImage"))
     {
         create_image_fn = (void *)orig;
@@ -319,7 +358,7 @@ static HRESULT signal_event(HANDLE event)
     return SetEvent(event) ? S_OK : E_FAIL;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     const struct vkd3d_application_info app = {.type = VKD3D_STRUCTURE_TYPE_APPLICATION_INFO,
             .api_version = VKD3D_API_VERSION_1_2};
@@ -346,6 +385,7 @@ int main(void)
     ID3D12Resource *image;
     ID3D12Device *device;
     HMODULE backend, vulkan;
+    BOOL test_counter = argc == 2 && !strcmp(argv[1], "--counter-failure");
     unsigned int pass, i, j;
     void *view;
 
@@ -355,6 +395,14 @@ int main(void)
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));
     CHECK((prepare = (void *)GetProcAddress(backend, "vkd3d_prepare_cached_texture_srv")));
     CHECK((publish = (void *)GetProcAddress(backend, "vkd3d_publish_texture_srv")));
+    if ((fail_timeline = argc == 2 && !strcmp(argv[1], "--timeline-failure")))
+    {
+        CHECK(FAILED(create(&info, &IID_ID3D12Device, (void **)&device)));
+        CHECK(timeline_errors);
+        CloseHandle(changed);
+        puts("Missing retirement timeline rejected.");
+        return 0;
+    }
     CHECK(SUCCEEDED(create(&info, &IID_ID3D12Device, (void **)&device)));
     CHECK(SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
             &set_table, sizeof(set_table))) && set_table);
@@ -453,6 +501,9 @@ int main(void)
         ID3D12DescriptorHeap *placed_dh;
         ID3D12Resource *placed_image;
         ID3D12Heap *placed_heap;
+        ID3D12CommandQueue *queue = NULL;
+        ID3D12CommandAllocator *allocator = NULL;
+        ID3D12GraphicsCommandList *list = NULL;
 
         InterlockedExchange(&creating_heap, 1);
         CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap,
@@ -476,11 +527,38 @@ int main(void)
         CHECK(placed_vk_memory && placed_vk_image && placed_vk_view);
         CHECK(current == placed_vk_view && (!sampled_set || sampled_current == placed_vk_view));
 
+        if (test_counter)
+        {
+            const D3D12_COMMAND_QUEUE_DESC desc = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+            ID3D12CommandList *commands[1];
+
+            /* Submit a real buffer to advance the retirement timeline without
+             * giving the command list a reference to the tracked objects. */
+            CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc,
+                    &IID_ID3D12CommandQueue, (void **)&queue)));
+            CHECK(SUCCEEDED(ID3D12Device_CreateCommandAllocator(device, desc.Type,
+                    &IID_ID3D12CommandAllocator, (void **)&allocator)));
+            CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator,
+                    NULL, &IID_ID3D12GraphicsCommandList, (void **)&list)));
+            CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
+            commands[0] = (ID3D12CommandList *)list;
+            InterlockedExchange(&fail_counter, 1);
+            ID3D12CommandQueue_ExecuteCommandLists(queue, 1, commands);
+        }
         CHECK(!ID3D12Resource_Release(placed_image));
         CHECK(!ID3D12Heap_Release(placed_heap));
         CHECK(!placed_view_destroy_seq && !placed_image_destroy_seq && !placed_mem_free_seq);
 
         CHECK(!ID3D12DescriptorHeap_Release(placed_dh));
+        if (test_counter)
+        {
+            CHECK(counter_errors && !placed_view_destroy_seq && !placed_image_destroy_seq && !placed_mem_free_seq);
+            InterlockedExchange(&fail_counter, 0);
+            CHECK(!ID3D12CommandQueue_Release(queue));
+            ID3D12GraphicsCommandList_Release(list);
+            ID3D12CommandAllocator_Release(allocator);
+            printf("%ld failed counter reads kept the allocation live.\n", counter_errors);
+        }
         CHECK(placed_view_destroy_seq == 1 && placed_image_destroy_seq == 2 && placed_mem_free_seq == 3);
         InterlockedExchange(&placed_tracking, 0);
     }

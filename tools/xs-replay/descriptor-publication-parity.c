@@ -6,6 +6,7 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
+#include "wine/d3d12_private.h"
 
 #define CHECK(expr) do { HRESULT hr_ = (expr); if (FAILED(hr_)) { \
     fprintf(stderr, "%s failed with %#lx\n", #expr, (unsigned long)hr_); return 1; } } while (0)
@@ -475,14 +476,25 @@ int main(int argc, char **argv)
     ID3D12Resource *textures[2], *upload;
     struct test_device d = {0};
     float *map;
-    const BOOL before_recording = argc > 1 && !strcmp(argv[1], "--before-recording");
-    const BOOL texel = argc > 1 && !strncmp(argv[1], "--texel-uav", sizeof("--texel-uav") - 1);
-    const BOOL storage = texel || (argc > 1 && !strcmp(argv[1], "--storage"));
+    BOOL before_recording, texel, storage;
     UINT i;
     int status;
 
     EXPECT((d.event = CreateEventW(NULL, FALSE, FALSE, NULL)));
     CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&d.device));
+    if (argc > 1 && !strcmp(argv[1], "--scarlett"))
+    {
+        wine_d3d12_set_scarlett_descriptor_table set_table = NULL;
+
+        CHECK(ID3D12Device_CheckFeatureSupport(d.device, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
+                &set_table, sizeof(set_table)));
+        EXPECT(set_table);
+        --argc;
+        ++argv;
+    }
+    before_recording = argc > 1 && !strcmp(argv[1], "--before-recording");
+    texel = argc > 1 && !strncmp(argv[1], "--texel-uav", sizeof("--texel-uav") - 1);
+    storage = texel || (argc > 1 && !strcmp(argv[1], "--storage"));
     d.begin_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_begin_descriptor_write_batch");
     d.end_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_end_descriptor_write_batch");
     d.set_group_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_set_descriptor_group_batch");

@@ -4846,24 +4846,82 @@ static bool is_trap_free_pure_op(const struct spv_mod *m, const struct opt_inst 
 
 static bool is_side_effect_inst(const struct spv_mod *m, const struct opt_inst *in);
 
+#define XS_GUARD_MAX 8u
+#define XS_GUARD_UNSEEN 0xffu
+
+static void guard_set_merge(UINT8 *cnt, UINT32 *lits, UINT32 cap, UINT32 id,
+        const UINT32 *src, UINT32 sn)
+{
+    UINT32 k, j, n;
+
+    if (!id || id >= cap) return;
+    if (sn > XS_GUARD_MAX) sn = XS_GUARD_MAX;
+    if (cnt[id] == XS_GUARD_UNSEEN)
+    {
+        cnt[id] = (UINT8)sn;
+        for (k = 0; k < sn; ++k)
+            lits[(size_t)id * XS_GUARD_MAX + k] = src[k];
+        return;
+    }
+    if (!cnt[id] || !sn)
+    {
+        cnt[id] = 0;
+        return;
+    }
+    n = 0;
+    for (k = 0; k < cnt[id]; ++k)
+    {
+        UINT32 lit = lits[(size_t)id * XS_GUARD_MAX + k];
+        for (j = 0; j < sn; ++j)
+        {
+            if (src[j] == lit)
+            {
+                lits[(size_t)id * XS_GUARD_MAX + n++] = lit;
+                break;
+            }
+        }
+    }
+    cnt[id] = (UINT8)n;
+}
+
+static UINT32 guard_set_add_lit(UINT32 *dst, UINT32 dn, UINT32 lit)
+{
+    UINT32 j;
+
+    for (j = 0; j < dn; ++j)
+        if (dst[j] == lit) return dn;
+    if (dn < XS_GUARD_MAX) dst[dn++] = lit;
+    return dn;
+}
+
+static bool guard_set_has(const UINT8 *cnt, const UINT32 *lits, UINT32 cap,
+        UINT32 id, UINT32 lit)
+{
+    UINT32 k;
+
+    if (!id || id >= cap || cnt[id] == XS_GUARD_UNSEEN) return false;
+    for (k = 0; k < cnt[id]; ++k)
+        if (lits[(size_t)id * XS_GUARD_MAX + k] == lit) return true;
+    return false;
+}
+
 static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 {
     UINT32 cap = m->id_cap, i;
-    UINT32 *guard = NULL, *rep = NULL;
+    UINT8 *gcnt = NULL;
+    UINT32 *glits = NULL, *rep = NULL;
     bool unwrapped = false;
 
     if (fn->rpo_cnt == 0) return true;
-    guard = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(UINT32));
-    if (!guard) return false;
-    memset(guard, 0xff, cap * sizeof(UINT32)); /* UINT32_MAX = unseen; 0 = unguarded */
-
-#define MERGE_GUARD(ID, G) do { \
-        UINT32 _gid = (ID), _gv = (G); \
-        if (_gid < cap) { \
-            if (guard[_gid] == UINT32_MAX) guard[_gid] = _gv; \
-            else if (guard[_gid] != _gv) guard[_gid] = 0; \
-        } \
-    } while (0)
+    gcnt = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(UINT8));
+    glits = HeapAlloc(GetProcessHeap(), 0, (size_t)cap * XS_GUARD_MAX * sizeof(UINT32));
+    if (!gcnt || !glits)
+    {
+        HeapFree(GetProcessHeap(), 0, gcnt);
+        HeapFree(GetProcessHeap(), 0, glits);
+        return false;
+    }
+    memset(gcnt, XS_GUARD_UNSEEN, cap * sizeof(UINT8));
 
     /* Pre-mark all OpPhi operands as unguarded so loop backedges are 100% sound */
     for (i = 0; i < fn->rpo_cnt; ++i)
@@ -4877,11 +4935,14 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
             if (fn->insts[ii].op != OP_Phi) break;
             w = m->wp.data + fn->insts[ii].w_off;
             wc = fn->insts[ii].wc;
-            for (k = 3; k < wc; k += 2) MERGE_GUARD(w[k], 0);
+            for (k = 3; k < wc; k += 2) guard_set_merge(gcnt, glits, cap, w[k], NULL, 0);
         }
     }
 
-    /* Backward demand propagation in reverse RPO order */
+    /* Backward demand propagation in reverse RPO order.  Each ID carries the
+     * intersection of all boolean literal guards under which its consumers
+     * observe it; a value observed under several guards keeps only the literals
+     * common to every observation. */
     for (i = fn->rpo_cnt; i-- > 0; )
     {
         UINT32 bi = fn->rpo[i];
@@ -4891,44 +4952,50 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
             const struct opt_inst *in = &fn->insts[ii];
             const UINT32 *w = m->wp.data + in->w_off;
             UINT32 wc = in->wc, rid = inst_res_id(w), k;
-            UINT32 g_self = (rid && rid < cap) ? guard[rid] : 0;
+            UINT32 g_self = (rid && rid < cap) ? gcnt[rid] : 0;
 
             if (in->op == OP_Phi) continue; /* already marked */
-            if (rid && g_self == UINT32_MAX && !is_side_effect_inst(m, in))
+            if (rid && g_self == XS_GUARD_UNSEEN && !is_side_effect_inst(m, in))
                 continue; /* dead instruction imposes no demand */
 
             if (in->op == OP_Select && wc == 6 && w[3] < cap && m->id_type[w[3]] == m->t_bool)
             {
+                UINT32 tmp[XS_GUARD_MAX];
                 UINT32 cond = w[3], a = w[4], b = w[5];
-                if (g_self == cond)
+                UINT32 gn = 0, n;
+
+                if (rid && rid < cap && g_self != XS_GUARD_UNSEEN)
                 {
-                    /* Every consumer of this Select only observes it when cond==true!
-                     * Only propagate cond-demand to 'a' (b and cond become dead!). */
-                    MERGE_GUARD(a, cond);
+                    gn = g_self > XS_GUARD_MAX ? XS_GUARD_MAX : g_self;
+                    for (k = 0; k < gn; ++k)
+                        tmp[k] = glits[(size_t)rid * XS_GUARD_MAX + k];
                 }
-                else
-                {
-                    /* a is only observed when cond==true; cond & b are unguarded */
-                    MERGE_GUARD(cond, 0);
-                    MERGE_GUARD(a, cond);
-                    MERGE_GUARD(b, 0);
-                }
+                /* cond is observed whenever the select result is observed;
+                 * true arm only under (cond, true), false arm under (cond, false). */
+                guard_set_merge(gcnt, glits, cap, cond, tmp, gn);
+                n = guard_set_add_lit(tmp, gn, cond | 0x80000000u);
+                guard_set_merge(gcnt, glits, cap, a, tmp, n);
+                n = guard_set_add_lit(tmp, gn, cond);
+                guard_set_merge(gcnt, glits, cap, b, tmp, n);
             }
-            else if (rid && g_self > 0 && g_self != UINT32_MAX && is_trap_free_pure_op(m, in))
+            else if (rid && g_self > 0 && g_self != XS_GUARD_UNSEEN && is_trap_free_pure_op(m, in))
             {
+                UINT32 gn = g_self > XS_GUARD_MAX ? XS_GUARD_MAX : g_self;
+                const UINT32 *src = &glits[(size_t)rid * XS_GUARD_MAX];
                 for (k = 1; k < wc; ++k)
-                    if (is_id_operand(w, wc, k, false)) MERGE_GUARD(w[k], g_self);
+                    if (is_id_operand(w, wc, k, false))
+                        guard_set_merge(gcnt, glits, cap, w[k], src, gn);
             }
             else
             {
                 for (k = 1; k < wc; ++k)
-                    if (is_id_operand(w, wc, k, false)) MERGE_GUARD(w[k], 0);
+                    if (is_id_operand(w, wc, k, false))
+                        guard_set_merge(gcnt, glits, cap, w[k], NULL, 0);
             }
         }
     }
-#undef MERGE_GUARD
 
-    /* Apply replacements for all OpSelect(c, a, b) with guard[rid] == c */
+    /* Apply replacements for all OpSelect(c, a, b) observed only under one arm */
     for (i = 0; i < fn->rpo_cnt; ++i)
     {
         UINT32 bi = fn->rpo[i];
@@ -4937,22 +5004,33 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
         {
             struct opt_inst *in = &fn->insts[ii];
             const UINT32 *w = m->wp.data + in->w_off;
+            UINT32 rep_id = 0;
             nxt = in->next;
             if (in->op == OP_Select && in->wc == 6 && w[3] < cap && m->id_type[w[3]] == m->t_bool)
             {
-                UINT32 rid = w[2], cond = w[3], a = w[4];
-                if (rid < cap && guard[rid] == cond && rid != a)
+                UINT32 rid = w[2], cond = w[3], a = w[4], b = w[5];
+                if (rid && rid < cap)
                 {
-                    if (!rep)
+                    if (guard_set_has(gcnt, glits, cap, rid, cond | 0x80000000u)) rep_id = a;
+                    else if (guard_set_has(gcnt, glits, cap, rid, cond)) rep_id = b;
+                    if (rep_id && rep_id != rid)
                     {
-                        rep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(UINT32));
-                        if (!rep) { HeapFree(GetProcessHeap(), 0, guard); return false; }
+                        if (!rep)
+                        {
+                            rep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(UINT32));
+                            if (!rep)
+                            {
+                                HeapFree(GetProcessHeap(), 0, gcnt);
+                                HeapFree(GetProcessHeap(), 0, glits);
+                                return false;
+                            }
+                        }
+                        rep[rid] = rep_id;
+                        propagate_decor_on_replace(m, rid, rep_id);
+                        in->dead = 1;
+                        bb_unlink_inst(fn, ii);
+                        unwrapped = true;
                     }
-                    rep[rid] = a;
-                    propagate_decor_on_replace(m, rid, a);
-                    in->dead = 1;
-                    bb_unlink_inst(fn, ii);
-                    unwrapped = true;
                 }
             }
         }
@@ -4979,7 +5057,8 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
     }
 
     HeapFree(GetProcessHeap(), 0, rep);
-    HeapFree(GetProcessHeap(), 0, guard);
+    HeapFree(GetProcessHeap(), 0, glits);
+    HeapFree(GetProcessHeap(), 0, gcnt);
     return true;
 }
 

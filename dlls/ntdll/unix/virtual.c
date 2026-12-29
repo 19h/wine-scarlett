@@ -1064,15 +1064,16 @@ static struct
 static UINT64 watch_layout_bucket_start, watch_layout_bucket_global;
 static UINT64 watch_layout_buckets[WATCH_LAYOUT_BUCKET_COUNT];
 
-/* A pair stamp covers its region and the next one. Keep 128 GiB of
+/* A pair stamp covers its region and the next one. An unaligned linear
+ * readback can also touch the start of a third region. Keep 128 GiB of
  * consecutive addresses distinct so that the guest's different address
  * windows need not continually evict each other. Collisions outside this
  * span only invalidate extra proofs. */
 #define READ_LAYOUT_REGION_SHIFT 21u
 #define READ_LAYOUT_REGION_COUNT 65536u
 static UINT64 read_layout_global, read_layout_regions[READ_LAYOUT_REGION_COUNT];
-static UINT64 read_layout_pairs[READ_LAYOUT_REGION_COUNT];
-static BOOL read_layout_pairs_enabled;
+static UINT64 read_layout_pairs[READ_LAYOUT_REGION_COUNT], read_layout_triples[READ_LAYOUT_REGION_COUNT];
+static BOOL read_layout_pairs_enabled, read_layout_triples_enabled;
 
 /* Larger private watches have no single or paired region stamp. Remember
  * a bounded set of their exact ranges. Callers hold counter addresses, so
@@ -1142,6 +1143,10 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
             if (read_layout_pairs_enabled)
                 for (region = first ? first - 1 : first; region <= last; ++region)
                     __atomic_store_n( &read_layout_pairs[region % READ_LAYOUT_REGION_COUNT], watch_layout_gen,
+                            __ATOMIC_RELEASE );
+            if (read_layout_triples_enabled)
+                for (region = first > 1 ? first - 2 : 0; region <= last; ++region)
+                    __atomic_store_n( &read_layout_triples[region % READ_LAYOUT_REGION_COUNT], watch_layout_gen,
                             __ATOMIC_RELEASE );
         }
     }
@@ -9891,20 +9896,27 @@ NTSTATUS gameos_storage_write( struct gameos_storage_write *args, BOOL begin )
     return status;
 }
 
-/* virtual_mutex held. Zero epochs are left for ranges spanning more than
- * two regions, where no single counter covers the full range. */
-static void gameos_read_layout_epoch( struct gameos_read_epoch *epoch, UINT_PTR address, UINT_PTR end )
+/* virtual_mutex held. Keep the two-region limit for partial reads and
+ * watches. A fully readable destination can also use a three-region stamp
+ * up to the same maximum byte length, independent of start alignment. */
+static void gameos_read_layout_epoch( struct gameos_read_epoch *epoch, UINT_PTR address, UINT_PTR end,
+                                     BOOL allow_triple )
 {
     UINT_PTR first = address >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
     UINT64 *region;
 
-    if (last - first > 1) return;
     if (first == last) region = &read_layout_regions[first % READ_LAYOUT_REGION_COUNT];
-    else
+    else if (last - first == 1)
     {
         read_layout_pairs_enabled = TRUE;
         region = &read_layout_pairs[first % READ_LAYOUT_REGION_COUNT];
     }
+    else if (allow_triple && end - address <= (2u << READ_LAYOUT_REGION_SHIFT))
+    {
+        read_layout_triples_enabled = TRUE;
+        region = &read_layout_triples[first % READ_LAYOUT_REGION_COUNT];
+    }
+    else return;
     if (!watch_layout_gen) watch_layout_gen = 1;
     if (!read_layout_global) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
     epoch->region_address = (UINT_PTR)region;
@@ -9950,7 +9962,7 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
                 if (!view && stage && !find_view( (void *)address, 1 ))
                 {
                     ranges[i].readable = 0;
-                    if (epoch) gameos_read_layout_epoch( epoch, address, address + 1 );
+                    if (epoch) gameos_read_layout_epoch( epoch, address, address + 1, FALSE );
                     continue;
                 }
                 if (!view || (view->protect & SEC_RESERVE)) continue;
@@ -9986,7 +9998,7 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
         if (hole) page = prefix_end;
         cache[current].readable_end = page;
         ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
-        if (epoch) gameos_read_layout_epoch( epoch, address, end );
+        if (epoch) gameos_read_layout_epoch( epoch, address, end, !stage && ranges[i].readable == ranges[i].size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;
@@ -10022,12 +10034,12 @@ NTSTATUS gameos_publish_readback( const struct gameos_readback *copy )
     if (!dst || !src || c.address > ~(UINT_PTR)0 - host_page_mask || c.source != (UINT_PTR)src
             || size > ~(UINT_PTR)0 - host_page_mask - c.address || size > ~(UINT_PTR)0 - c.source
             || (c.source < c.address + size && c.address < c.source + size)
-            || ((c.address + size - 1) >> READ_LAYOUT_REGION_SHIFT) - (c.address >> READ_LAYOUT_REGION_SHIFT) > 1)
+            || size > (2u << READ_LAYOUT_REGION_SHIFT))
         return STATUS_INVALID_PARAMETER;
     if (!virtual_check_buffer_for_read( src, size )) return STATUS_INVALID_USER_BUFFER;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    gameos_read_layout_epoch( &epoch, c.address, c.address + size );
+    gameos_read_layout_epoch( &epoch, c.address, c.address + size, TRUE );
     if (epoch.sequence != c.epoch.sequence || epoch.region_address != c.epoch.region_address
             || epoch.global_address != c.epoch.global_address)
         status = STATUS_RETRY;
@@ -10049,7 +10061,7 @@ static void private_watch_layout_epoch( struct gameos_read_epoch *epoch, UINT_PT
     unsigned int i, slot = private_watch_count;
     UINT64 *sequence;
 
-    gameos_read_layout_epoch( epoch, start, end );
+    gameos_read_layout_epoch( epoch, start, end, FALSE );
     if (epoch->sequence) return;
     if (!watch_layout_gen) watch_layout_gen = 1;
     for (i = 0; i < private_watch_count; ++i)
@@ -10248,7 +10260,7 @@ static ULONG classify_memory_slices( struct gameos_watch_sliced_range *ranges, U
         }
         if (cur == end)
         {
-            if (epochs) gameos_read_layout_epoch( &epochs[i], address, address + range->size );
+            if (epochs) gameos_read_layout_epoch( &epochs[i], address, address + range->size, FALSE );
             range->count = used - first;
             continue;
         }

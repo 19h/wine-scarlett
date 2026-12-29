@@ -4990,7 +4990,10 @@ static inline void xs_barrier_merge_access(UINT32 *dst, UINT32 src)
 
 static inline bool xs_barrier_is_read_only_access(UINT32 access)
 {
-    const UINT32 write_bits = 0x8u | 0x10u | 0x20u | 0x400u | 0x1000u | 0x4000u | 0x8000u;
+    const UINT32 write_bits = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_STREAM_OUTPUT
+            | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
     if (access == 0x80000000u) return true; /* NO_ACCESS */
     if (!access) return false; /* ACCESS_COMMON may include writes */
     return (access & write_bits) == 0;

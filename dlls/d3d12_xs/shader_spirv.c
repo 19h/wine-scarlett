@@ -1619,69 +1619,20 @@ static void bb_cache_reset(struct spv_ctx *c)
     c->bb_cache_active = true;
 }
 
-static UINT64 fsdbg_calls[8], fsdbg_regs[8], fsdbg_live[8], fsdbg_float[8], fsdbg_writes, fsdbg_repwrites;
-static UINT32 fsdbg_reason;
-
-static bool fsdbg_on(void)
-{
-    const char *e = getenv("XS_FSDBG");
-    return e && *e;
-}
-
-static bool fsdbg_exec_mod(const struct xs_gfx10_inst *in)
-{
-    if (in->enc == GFX10_ENC_SOP1)
-    {
-        if (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI) return true;
-        if ((in->op >= 0x24u && in->op <= 0x2bu) || (in->op >= 0x37u && in->op <= 0x3au)
-                || (in->op >= 0x3cu && in->op <= 0x47u)) return true;
-    }
-    else if (in->enc == GFX10_ENC_SOP2 || in->enc == GFX10_ENC_SOPK)
-    {
-        if (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI) return true;
-    }
-    else if (in->enc == GFX10_ENC_VOPC)
-    {
-        if ((in->op & 0x10u) || in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI) return true;
-    }
-    else if (in->enc == GFX10_ENC_VOP3)
-    {
-        if (in->op < 0x100u && ((in->op & 0x10u) || in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI))
-            return true;
-        if (in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI) return true;
-    }
-    return false;
-}
-
 static bool fp_masks_active(const struct spv_ctx *c)
 {
     return c->fp_mask_exec[0] || c->fp_mask_exec[1]
             || c->fp_mask_count[0] || c->fp_mask_count[1];
 }
 
-static void flush_fp_masks_half(struct spv_ctx *c, UINT32 h, bool drop_dead)
+static void flush_fp_masks_half(struct spv_ctx *c, UINT32 h)
 {
-    const struct xs_reg_live *live_out = (drop_dead && c->ana && !c->diag_on && c->cur_bb_idx < c->ana->num_bbs)
-            ? &c->ana->bb_live_out[c->cur_bb_idx] : NULL;
     UINT32 i;
 
-    if (fsdbg_on()) fsdbg_calls[fsdbg_reason] += c->fp_mask_count[h] ? 1u : 0u;
     for (i = 0; i < c->fp_mask_count[h]; ++i)
     {
         UINT32 reg = c->fp_mask_regs[h][i];
 
-        if (fsdbg_on())
-        {
-            fsdbg_regs[fsdbg_reason]++;
-            if (!c->bb_v_id[h][reg]) fsdbg_float[fsdbg_reason]++;
-            if (live_out && ((live_out->v[reg >> 6] >> (reg & 63u)) & 1ull)) fsdbg_live[fsdbg_reason]++;
-        }
-        if (live_out && !((live_out->v[reg >> 6] >> (reg & 63u)) & 1ull))
-        {
-            c->fp_mask_old[h][reg] = 0;
-            c->fp_mask_saved[h][reg] = 0;
-            continue;
-        }
         if (c->bb_v_id[h][reg])
         {
             c->bb_v_id[h][reg] = emit_triop(c, SpvOpSelect, c->t_u32, c->fp_mask_exec[h],
@@ -1704,14 +1655,8 @@ static void flush_fp_masks_half(struct spv_ctx *c, UINT32 h, bool drop_dead)
 
 static void flush_fp_masks(struct spv_ctx *c)
 {
-    flush_fp_masks_half(c, 0, false);
-    if (c->w64_folded) flush_fp_masks_half(c, 1, false);
-}
-
-static void flush_fp_masks_end(struct spv_ctx *c)
-{
-    flush_fp_masks_half(c, 0, true);
-    if (c->w64_folded) flush_fp_masks_half(c, 1, true);
+    flush_fp_masks_half(c, 0);
+    if (c->w64_folded) flush_fp_masks_half(c, 1);
 }
 
 static void bb_cache_flush(struct spv_ctx *c)
@@ -1720,8 +1665,7 @@ static void bb_cache_flush(struct spv_ctx *c)
     const struct xs_reg_live *live_out = (c->ana && !c->diag_on && c->cur_bb_idx < c->ana->num_bbs)
             ? &c->ana->bb_live_out[c->cur_bb_idx] : NULL;
     if (!c->bb_cache_active) return;
-    fsdbg_reason = 0;
-    flush_fp_masks_end(c);
+    flush_fp_masks(c);
     for (i = 0; i < MAX_SGPRS; ++i)
     {
         if (c->bb_s_dirty[i])
@@ -1980,7 +1924,6 @@ static void wr_v_u32(struct spv_ctx *c, UINT32 idx, UINT32 val)
     }
     if (c->fp_mask_exec[h])
     {
-        if (fsdbg_on()) { fsdbg_writes++; if (c->fp_mask_saved[h][idx]) fsdbg_repwrites++; }
         if (!c->fp_mask_saved[h][idx])
         {
             c->fp_mask_old[h][idx] = rd_v_u32(c, idx);
@@ -1988,11 +1931,6 @@ static void wr_v_u32(struct spv_ctx *c, UINT32 idx, UINT32 val)
             c->fp_mask_regs[h][c->fp_mask_count[h]++] = idx;
         }
         wr_v_u32_unmasked(c, idx, val);
-        {
-            const char *fm = getenv("XS_FP_MASK_MAX");
-            if (fm && c->fp_mask_count[h] >= (UINT32)atoi(fm))
-                flush_fp_masks_half(c, h, false);
-        }
         return;
     }
     ex = load_exec_bool(c);
@@ -2028,11 +1966,6 @@ static void wr_v_f32(struct spv_ctx *c, UINT32 idx, UINT32 fval)
             c->fp_mask_regs[h][c->fp_mask_count[h]++] = idx;
         }
         wr_v_f32_unmasked(c, idx, fval);
-        {
-            const char *fm = getenv("XS_FP_MASK_MAX");
-            if (fm && c->fp_mask_count[h] >= (UINT32)atoi(fm))
-                flush_fp_masks_half(c, h, false);
-        }
         return;
     }
     ex = load_exec_bool(c);
@@ -17098,7 +17031,6 @@ static bool uses_lane_local_int(const struct xs_gfx10_inst *in)
 
 static bool deferred_fp_mask_candidate(const struct spv_ctx *c, const struct xs_gfx10_inst *in)
 {
-    if (getenv("XS_NO_DEFER")) return false;
     if (!((c->prog->stage == XS_STAGE_CS || c->prog->stage == XS_STAGE_PS || c->prog->stage == XS_STAGE_MS)
             && c->bb_cache_active && !c->diag_on))
         return false;
@@ -17161,20 +17093,17 @@ static void enter_deferred_fp_mask(struct spv_ctx *c, const struct xs_gfx10_inst
 
     if (!deferred_fp_mask_candidate(c, in))
     {
-        fsdbg_reason = 1;
         if (fp_masks_active(c)) flush_fp_masks(c);
         return;
     }
     exec = load_exec_bool(c);
     if (exec == c->c_true)
     {
-        fsdbg_reason = 2;
-        if (c->fp_mask_exec[h]) flush_fp_masks_half(c, h, false);
+        if (c->fp_mask_exec[h]) flush_fp_masks_half(c, h);
     }
     else
     {
-        fsdbg_reason = 3;
-        if (c->fp_mask_exec[h] && c->fp_mask_exec[h] != exec) flush_fp_masks_half(c, h, false);
+        if (c->fp_mask_exec[h] && c->fp_mask_exec[h] != exec) flush_fp_masks_half(c, h);
         c->fp_mask_exec[h] = exec;
     }
 }
@@ -17212,7 +17141,6 @@ static UINT32 emit_exec_buffer_run(struct spv_ctx *c, const struct xs_gfx10_inst
 
     /* Each instruction is lane-local and leaves EXEC unchanged. Only
      * the VGPRs written by the active branch need a merge value. */
-    fsdbg_reason = 4;
     flush_fp_masks(c);
     for (i = 0; i < MAX_VGPRS; ++i)
         if (types[i]) before[i] = types[i] == c->t_u32 ? rd_v_u32(c, i) : rd_v_f32(c, i);
@@ -17421,7 +17349,6 @@ static UINT32 emit_cs_2d_fetch_batch(struct spv_ctx *c, const struct xs_gfx10_in
     }
     if (count < 2) return 0;
 
-    fsdbg_reason = 5;
     flush_fp_masks(c);
     if (!index) index = heap_idx_const(c, prov->static_offset_descs);
     meta = emit_heap_slot_meta(c, in->sbase);
@@ -17459,7 +17386,7 @@ static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT3
     if ((c->a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) && c->prog->stage == XS_STAGE_CS && c->bb_cache_active
             && !c->w64_folded && !c->diag_on && (count = emit_exec_buffer_run(c, in, remaining)))
         return count;
-    if (!defer_fp && !keeps_deferred_fp_mask(in) && fp_masks_active(c)) { fsdbg_reason = 6; flush_fp_masks(c); }
+    if (!defer_fp && !keeps_deferred_fp_mask(in) && fp_masks_active(c)) flush_fp_masks(c);
     if (defer_fp && !c->w64_folded) enter_deferred_fp_mask(c, in);
 
     if (c->diag_on)
@@ -18945,6 +18872,9 @@ struct spv_cfg_ctx
     bool                       *bb_reached;  /* [num_bbs] */
     struct spv_cfg_forward_block *forward;
     struct spv_cfg_forward_block *arm_preds;
+    UINT8                      *image_loads;
+    UINT32                     *image_steps;
+    struct sgpr_prov           *saved_images;
     UINT32                      arm_limit; /* First block that must stay outside a loop arm. */
 };
 
@@ -19244,6 +19174,7 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                 {
                     UINT32 nwords = 1u << in->op;
                     const struct sgpr_prov *bp = (in->sbase < MAX_SGPRS) ? &cur[in->sbase] : NULL;
+                    if (cfg->image_loads) cfg->image_loads[i] = 0;
                     if (bp && bp->kind == PROV_CODE_PC)
                     {
                         UINT32 k;
@@ -19297,6 +19228,9 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                             cur[dst_s].kind = dst_kind;
                             cur[dst_s].root_slot = base_copy.root_slot;
                             cur[dst_s].dyn_idx_var = 1u;
+                            if (cfg->image_loads && nwords == 8u && !dk
+                                    && (dst_kind == PROV_HEAP_SRV || dst_kind == PROV_HEAP_UAV))
+                                cfg->image_loads[i] = dst_kind;
                             cur[dst_s].stride_bytes = (dst_kind == PROV_HEAP_CBV || dst_kind == PROV_ROOT_CBV) ? 16u : 0u;
                         }
                     }
@@ -19443,7 +19377,64 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
             }
         }
     }
+    if (changed && cfg->image_loads)
+        memset(cfg->image_loads, 0, cfg->num_insts * sizeof(*cfg->image_loads));
     free(live_spills);
+}
+
+static bool cfg_has_image_copies(struct spv_ctx *c, const struct spv_cfg_ctx *cfg)
+{
+    UINT32 i, reads = 0;
+    bool image = false;
+
+    if (c->prog->stage != XS_STAGE_CS) return false;
+    for (i = 0; i < cfg->num_insts; ++i)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+        if (in->enc == GFX10_ENC_UNKNOWN || (in->enc == GFX10_ENC_SOP1 && (in->op == 0x20 || in->op == 0x21))
+                || (in->enc == GFX10_ENC_SOPK && in->op == 0x16)) return false;
+        if (in->enc == GFX10_ENC_MIMG && in->op != 0xe6 && in->op != 0xe7) image = true;
+        if ((in->enc == GFX10_ENC_VOP1 && in->op == 2u)
+                || (in->enc == GFX10_ENC_VOP3 && in->op == 0x182u)) ++reads;
+    }
+    return image && reads >= 8;
+}
+
+static UINT32 emit_cfg_instruction(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 i, UINT32 left)
+{
+    const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+    if (cfg->saved_images && cfg->image_steps[i])
+    {
+        UINT32 slot = cfg->image_steps[i] - 1;
+        struct sgpr_prov *saved = &cfg->saved_images[slot];
+
+        if (in->enc != GFX10_ENC_MIMG)
+        {
+            const struct sgpr_prov *src = &c->prov[in->src0];
+            if (src->dyn_idx_var && (src->kind == PROV_HEAP_SRV || src->kind == PROV_HEAP_UAV))
+            {
+                /* The heap index lives outside the raw SGPR bits. Snapshot
+                 * its value now, before another SMEM can reuse that SGPR. */
+                *saved = *src;
+                saved->dyn_idx_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+                emit_store(c, saved->dyn_idx_var, emit_load(c, c->t_u32, src->dyn_idx_var));
+            }
+        }
+        else if (saved->dyn_idx_var)
+        {
+            struct sgpr_prov prev = c->prov[in->sbase];
+            UINT32 used;
+
+            /* Scope the binding to the proven use. This includes metadata
+             * queries and both copies of a folded image instruction. */
+            c->prov[in->sbase] = *saved;
+            used = emit_inst(c, in, left);
+            c->prov[in->sbase] = prev;
+            return used;
+        }
+    }
+    return emit_inst(c, in, left);
 }
 
 static UINT32 emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 b, bool direct_branch)
@@ -19574,7 +19565,7 @@ static UINT32 emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, U
         else
         {
             c->cur_inst_flags = c->ana ? c->ana->inst_flags[i] : 0x0fu;
-            i += emit_inst(c, in, i1 - i) - 1;
+            i += emit_cfg_instruction(c, cfg, i, i1 - i) - 1;
             c->cur_inst_flags = 0x0fu;
         }
     }
@@ -19583,33 +19574,6 @@ static UINT32 emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, U
     if (!terminated)
         emit_store(c, c->pc_var, const_u32(c, (b + 1 < cfg->num_bbs) ? (b + 1) : 0xffffffffu));
 
-    if (getenv("XS_FSBLOCK"))
-    {
-        UINT32 k, em = 0, h, succ[2] = {0, 0}, ns = 0;
-        for (k = i0; k < i1; ++k)
-        {
-            const struct xs_gfx10_inst *fi = &cfg->insts[k];
-            if (fsdbg_exec_mod(fi)) em++;
-            if (fi->enc == GFX10_ENC_SOPP && (fi->op == 0x02u || (fi->op >= 0x04u && fi->op <= 0x09u)))
-            {
-                INT32 tp = branch_target(fi);
-                int tb = tp >= 0 ? find_block_by_pc(cfg->bb_pcs, cfg->num_bbs, (UINT32)tp) : -1;
-                if (tb >= 0) succ[ns++] = (UINT32)tb;
-                if (fi->op != 0x02u && b + 1 < cfg->num_bbs) succ[ns++] = b + 1;
-                break;
-            }
-        }
-        if (!terminated && b + 1 < cfg->num_bbs) succ[ns++] = b + 1;
-        fprintf(stderr, "FSB %u %u %u %u %u %u", xs_cur_shader_tag, b, cfg->num_bbs, em, ns, ns ? succ[0] : 0);
-        if (ns > 1) fprintf(stderr, " %u", succ[1]);
-        for (h = 0; h < (c->w64_folded ? 2u : 1u); ++h)
-        {
-            fprintf(stderr, " | %u", c->fp_mask_count[h]);
-            for (k = 0; k < c->fp_mask_count[h]; ++k)
-                fprintf(stderr, " %u%s", c->fp_mask_regs[h][k], c->bb_v_id[h][c->fp_mask_regs[h][k]] ? "" : "f");
-        }
-        fprintf(stderr, "\n");
-    }
     bb_cache_flush(c);
     return branch_condition;
 }
@@ -20311,6 +20275,296 @@ static bool lane_scalar_write(const struct xs_gfx10_inst *in, UINT32 s)
     UINT32 src, imm;
     if (in->enc == GFX10_ENC_VOP3 && in->op == 0x182) return in->dst == s + GFX10_OP_VGPR0;
     return classify_sgpr_write(in, s, &src, &imm) != SGPR_WR_NONE;
+}
+
+/* The independent-wave path keeps each subgroup's local mask in the low
+ * dword, including the subgroup for lanes 32..63. This represents masks
+ * made by comparisons, but not a scalar pair assembled as data. Track
+ * complete, aligned mask pairs. A write to either dword kills the pair. */
+static bool wave64_local_mask(UINT64 pairs, UINT32 src)
+{
+    if (src < GFX10_OP_VCC_LO)
+        return !(src & 1u) && ((pairs >> (src >> 1)) & 1u);
+    return src == GFX10_OP_EXEC_LO || src == GFX10_OP_VCC_LO || src == GFX10_OP_NULL
+            || src == 128u || src == 193u; /* Inline 0 and -1 have identical halves. */
+}
+
+static bool wave64_mask_needs_pair(const struct xs_gfx10_inst *in, UINT64 *pairs)
+{
+    UINT32 d = in->dst, op = in->op, words = 1u, k;
+    bool local = false, fold = false;
+
+    switch (in->enc)
+    {
+        case GFX10_ENC_SOP1:
+            if ((op >= 0x24u && op <= 0x2bu) || (op >= 0x37u && op <= 0x3au))
+            {
+                if (!wave64_local_mask(*pairs, in->src0)) return true;
+                local = true; /* saved EXEC, or the new mask for wrexec */
+            }
+            else if (op == 0x04u || op == 0x06u || op == 0x08u)
+                local = wave64_local_mask(*pairs, in->src0)
+                        && (op != 0x06u || wave64_local_mask(*pairs, d));
+            else if (op == 0x30u || op == 0x31u || op == 0x49u)
+                *pairs = 0; /* indexed write */
+            else if (op >= 0x3cu && op <= 0x47u)
+                return true; /* only updates the low half of EXEC */
+            break;
+        case GFX10_ENC_SOP2:
+            if (op == 0x0bu || (op >= 0x0fu && op <= 0x1du && (op & 1u)))
+                local = wave64_local_mask(*pairs, in->src0) && wave64_local_mask(*pairs, in->src1);
+            break;
+        case GFX10_ENC_SOPK:
+            if (!lane_scalar_write(in, d)) return false;
+            break;
+        case GFX10_ENC_SMEM:
+            if (op <= 4u) words = 1u << op;
+            else if (op >= 8u && op <= 12u) words = 1u << (op - 8u);
+            else *pairs = 0;
+            break;
+        case GFX10_ENC_VOPC:
+            local = true;
+            break;
+        case GFX10_ENC_VOP1:
+            if (op != 2u) return false;
+            d -= GFX10_OP_VGPR0;
+            break;
+        case GFX10_ENC_VOP3:
+            if (op == 0x101u || (op >= 0x128u && op <= 0x12au))
+                fold = !wave64_local_mask(*pairs, in->src2);
+            if (op < 0x100u) local = true;
+            else if (op == 0x182u) d -= GFX10_OP_VGPR0;
+            else if ((op >= 0x128u && op <= 0x12au) || op == 0x30fu || op == 0x310u
+                    || op == 0x319u || op == 0x16du || op == 0x16eu || op == 0x176u || op == 0x177u)
+            {
+                d = in->sdst;
+                local = true;
+            }
+            else if (op != 0x360u) return fold;
+            break;
+        default:
+            return false;
+    }
+    if (d == GFX10_OP_EXEC_LO || d == GFX10_OP_VCC_LO) return fold || !local;
+    if (d == GFX10_OP_EXEC_HI || d == GFX10_OP_VCC_HI) return true;
+    if (d >= GFX10_OP_VCC_LO) return fold;
+    if (local && !(d & 1u)) *pairs |= 1ull << (d >> 1);
+    else
+    {
+        if (words == 1u && (d & 1u) && lane_scalar_write(in, d + 1u)) words = 2;
+        for (k = 0; k < (local ? 2u : words); ++k) *pairs &= ~(1ull << ((d + k) >> 1));
+    }
+    return fold;
+}
+
+/* A scalar image descriptor can be kept in eight VGPRs and later restored
+ * by a readfirstlane sequence. Prove that all participating lanes still
+ * hold the same copy. Track masks that are subsets of the EXEC at the
+ * copy, including the saved masks of a loop over distinct descriptors. */
+struct image_copy_state
+{
+    UINT64 subset;
+    UINT8 loaded; /* Kind of the last complete, unmodified descriptor load. */
+    bool reached, valid;
+};
+
+static bool image_copy_mov(const struct xs_gfx10_inst *in, UINT32 op)
+{
+    return ((in->enc == GFX10_ENC_VOP1 && in->op == op)
+            || (in->enc == GFX10_ENC_VOP3 && in->op == 0x180u + op))
+            && !in->sdwa_valid && !in->dpp_mode && !in->abs_mask && !in->neg_mask
+            && !in->omod && !in->clamp && !in->op_sel;
+}
+
+/* Return the instruction copying dword 0. Require a whole register tuple
+ * with no intervening instructions or writes under a different EXEC. */
+static bool image_copy_source(const struct xs_gfx10_inst *insts, UINT32 *first)
+{
+    UINT32 i, s = MAX_SGPRS, seen = 0, v;
+
+    for (i = 0; i < 8; ++i)
+    {
+        if (!image_copy_mov(&insts[i], 1) || insts[i].src0 >= MAX_SGPRS)
+            return false;
+        if (insts[i].src0 < s) s = insts[i].src0;
+    }
+    v = insts[0].dst - (insts[0].src0 - s);
+    if (v < GFX10_OP_VGPR0 || v > GFX10_OP_VGPR0 + MAX_VGPRS - 8) return false;
+    for (i = 0; i < 8; ++i)
+    {
+        UINT32 w = insts[i].src0 - s;
+        if (w >= 8 || insts[i].dst != v + w) return false;
+        seen |= 1u << w;
+        if (!w) *first = i;
+    }
+    return seen == 0xffu;
+}
+
+static bool image_copy_join(struct image_copy_state *dst, const struct image_copy_state *src)
+{
+    struct image_copy_state old = *dst;
+
+    if (!dst->reached)
+    {
+        *dst = *src;
+        return true;
+    }
+    if (dst->loaded != src->loaded) dst->loaded = 0;
+    dst->valid &= src->valid;
+    dst->subset &= src->subset;
+    return old.loaded != dst->loaded || old.valid != dst->valid
+            || old.subset != dst->subset;
+}
+
+/* Track complete EXEC saves by aligned pair. Any scalar clobber kills the
+ * save, including a write to just the high half. Restoring EXEC can widen
+ * the set of readers, so the scalarization must restart after a restore. */
+static bool image_copy_exec(struct image_copy_state *st, const struct xs_gfx10_inst *in, bool wave32)
+{
+    UINT32 op = in->op, d = in->dst, a = in->src0, b = in->src1;
+    UINT64 known = st->subset, saved = 0;
+    bool restore = false;
+
+    if (in->enc == GFX10_ENC_SOP1 && (op == 4u || (wave32 && op == 3u)))
+    {
+        if (d == GFX10_OP_EXEC_LO)
+        {
+            restore = true;
+            st->valid = !!(known & lane_pair(a));
+        }
+        else if (a == GFX10_OP_EXEC_LO) saved = lane_pair(d);
+    }
+    else if (in->enc == GFX10_ENC_SOP1 && (op == 0x24u || (wave32 && op == 0x3cu)))
+    {
+        if (d < MAX_SGPRS) saved = lane_pair(d);
+        else st->valid = false;
+    }
+    else if (in->enc == GFX10_ENC_SOP2 && (op == 0x13u || (wave32 && op == 0x12u))
+            && d == GFX10_OP_EXEC_LO && (a == GFX10_OP_EXEC_LO || b == GFX10_OP_EXEC_LO))
+    {
+        restore = true;
+        st->valid = !!(known & lane_pair(a == GFX10_OP_EXEC_LO ? b : a));
+    }
+    else if (d == GFX10_OP_EXEC_LO || d == GFX10_OP_EXEC_HI
+            || in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI
+            || (in->enc == GFX10_ENC_SOP1 && ((op >= 0x24u && op <= 0x2bu)
+                    || (op >= 0x37u && op <= 0x47u))))
+        st->valid = false;
+
+    while (known)
+    {
+        UINT32 s = __builtin_ctzll(known) * 2;
+        if (lane_scalar_write(in, s) || (!wave32 && lane_scalar_write(in, s + 1)))
+            st->subset &= ~lane_pair(s);
+        known &= known - 1;
+    }
+    st->subset |= saved;
+    return restore;
+}
+
+/* Every component consumed by this MIMG must come from the same VGPR
+ * tuple. Allow unrelated comparisons between READFIRSTLANEs. */
+static bool image_copy_read(const struct xs_gfx10_inst *insts, UINT32 begin, UINT32 i, UINT32 v)
+{
+    UINT32 s = insts[i].sbase, needed = 0xffu, j;
+
+    if (insts[i].r128 || s + 8u > MAX_SGPRS || insts[i].op == 0xe6u || insts[i].op == 0xe7u)
+        return false;
+    if (i - begin > 64) begin = i - 64;
+    while (i > begin && needed)
+    {
+        const struct xs_gfx10_inst *in = &insts[--i];
+        for (j = 0; j < 8; ++j)
+        {
+            if (!(needed & (1u << j)) || !lane_scalar_write(in, s + j)) continue;
+            if (!image_copy_mov(in, 2) || in->src0 != v + j || in->dst != GFX10_OP_VGPR0 + s + j)
+                return false;
+            needed &= ~(1u << j);
+        }
+    }
+    return !needed;
+}
+
+static void image_copy_flow(struct spv_cfg_ctx *cfg, bool wave32, UINT32 start, UINT32 low,
+        struct image_copy_state *states, UINT32 *count, UINT32 *budget)
+{
+    const struct xs_gfx10_inst *insts = cfg->insts;
+    UINT32 s = insts[low].src0, v = insts[low].dst, b, i, j;
+    bool changed = true;
+
+    memset(states, 0, cfg->num_bbs * sizeof(*states));
+    states[0].reached = true;
+    for (;;)
+    {
+        bool verify = !changed;
+        changed = false;
+        for (b = 0; b < cfg->num_bbs; ++b)
+        {
+            struct image_copy_state st = states[b];
+            UINT32 succ[2], n, last, begin = cfg->bb_first_inst[b];
+
+            if (!st.reached) continue;
+            last = cfg_block_succs(cfg, b, succ, &n);
+            for (i = begin; i < last; ++i)
+            {
+                const struct xs_gfx10_inst *in = &insts[i];
+
+                if (!*budget) return;
+                --*budget;
+                if (i == start)
+                {
+                    st.valid = !!st.loaded;
+                    st.subset = 0;
+                    begin = i + 8;
+                    i += 7;
+                    continue;
+                }
+                if (st.loaded)
+                    for (j = 0; j < 8; ++j)
+                        if (lane_scalar_write(in, s + j)) st.loaded = 0;
+                if (in->enc == GFX10_ENC_SMEM && in->op == 3u && in->dst == s)
+                    st.loaded = cfg->image_loads ? cfg->image_loads[i] : 1;
+                if (!st.valid) continue;
+                if (verify && in->enc == GFX10_ENC_MIMG && image_copy_read(insts, begin, i, v))
+                {
+                    if (!cfg->image_steps[low]) cfg->image_steps[low] = ++*count;
+                    cfg->image_steps[i] = cfg->image_steps[low];
+                }
+                if (lane_writes(in, v) || lane_writes(in, v + 4))
+                    st.valid = false;
+                else if (image_copy_exec(&st, in, wave32))
+                    begin = i + 1;
+            }
+            if (!verify)
+                for (j = 0; j < n; ++j)
+                    if (image_copy_join(&states[succ[j]], &st)) changed = true;
+        }
+        if (verify) break;
+    }
+}
+
+static void cfg_prepare_image_copies(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
+{
+    struct image_copy_state *states = NULL;
+    UINT32 b, i, first = 0, count = 0, budget = 1u << 20;
+
+    /* Bound work across candidates. Only the final pass after convergence
+     * publishes copies, so hitting the limit leaves an unproven use alone. */
+    for (b = 0; budget && b < cfg->num_bbs; ++b)
+    {
+        for (i = cfg->bb_first_inst[b]; budget && i + 8 <= cfg->bb_end_inst[b]; ++i)
+        {
+            if (!image_copy_source(&cfg->insts[i], &first)) continue;
+            if (!states)
+            {
+                if (!(cfg->image_steps = calloc(cfg->num_insts, sizeof(*cfg->image_steps)))) return;
+                if (!(states = calloc(cfg->num_bbs, sizeof(*states)))) return;
+            }
+            image_copy_flow(cfg, c->prog->wave32, i, i + first, states, &count, &budget);
+        }
+    }
+    free(states);
+    if (count) cfg->saved_images = calloc(count, sizeof(*cfg->saved_images));
 }
 
 /* A buffer address can be split into 256-byte units, passed through
@@ -21795,7 +22049,7 @@ static void outline_hot_helper_functions(UINT32 *words, UINT32 wc, bool enabled)
     HeapFree(GetProcessHeap(), 0, fns);
 }
 
-/* Our compute emitter only generates subgroup-scope ballots. Keep them in
+/* Our emitter only generates subgroup-scope ballots. Keep them in
  * the core form through optimization, including the own-lane and empty-mask
  * folds. The KHR instruction has the same result and predicate, with an
  * implicit scope. Select it in place without moving a collective across a
@@ -21951,7 +22205,10 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         if (cf && cf[0] && !strcmp(cf, "0")) c->opt_cfg_forward = false;
     }
     c->opt_direct_latch       = xs_spv_feature_on("XS_SPV_DIRECT_LATCH");
-    c->opt_dl_w64             = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_W64");
+    /* The direct-latch path for folded wave64 compute loops adds live values
+     * and moves at the latch; the generic loop form is smaller in SASS for the
+     * hot wave64 kernels, so keep it opt-in. */
+    c->opt_dl_w64             = c->opt_direct_latch && xs_spv_feature_opt_in("XS_SPV_DL_W64");
     c->opt_dl_noncs           = c->opt_direct_latch && xs_spv_feature_opt_in("XS_SPV_DL_NONCS");
     c->opt_dl_step            = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_STEP");
     c->opt_dl_uncapped        = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_UNCAPPED");
@@ -22042,6 +22299,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         {
             UINT32 *bf = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(UINT32));
             UINT32 *be = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(UINT32));
+            UINT64 *bb_masks = calloc(num_bbs, sizeof(*bb_masks));
+            if (!bb_masks) c->w64_folded = true;
             bb_vvar = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
             bb_vnarrow = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
             bb_sn = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 2u * sizeof(UINT64));
@@ -22068,6 +22327,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     for (bi = 0; bi < num_bbs; ++bi)
                     {
                         UINT64 vv[4], vn[4], sn[2], st[2];
+                        UINT64 pairs = bb_masks ? bb_masks[bi] : 0;
                         bool en, db;
                         UINT32 cur_div_end, br_div_end = 0;
                         UINT32 succ[2], nsucc = 0, s_idx;
@@ -22088,6 +22348,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                             bool widens_exec = !narrows_exec && (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI
                                     || in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI
                                     || (in->enc == GFX10_ENC_SOP1 && in->op >= 0x25u && in->op <= 0x47u));
+                            if (!c->w64_folded && wave64_mask_needs_pair(in, &pairs)) c->w64_folded = true;
                             if (narrows_exec) en = true;
                             else if (widens_exec)
                             {
@@ -22261,6 +22522,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                             if (!bb_vis[sb])
                             {
                                 bb_vis[sb] = true;
+                                if (bb_masks) bb_masks[sb] = pairs;
                                 memcpy(&bb_vvar[sb * 4u], vv, sizeof(vv));
                                 memcpy(&bb_vnarrow[sb * 4u], vn, sizeof(vn));
                                 memcpy(&bb_sn[sb * 2u], esn, sizeof(esn));
@@ -22272,6 +22534,11 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                             else
                             {
                                 UINT32 w;
+                                if (bb_masks && (bb_masks[sb] & ~pairs))
+                                {
+                                    bb_masks[sb] &= pairs;
+                                    chg = true;
+                                }
                                 for (w = 0; w < 4u; ++w)
                                 {
                                     UINT64 nv = bb_vvar[sb * 4u + w] | vv[w];
@@ -22303,11 +22570,14 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 if (chg)
                 {
                     memset(bb_vvar, 0xff, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
+                    c->w64_folded = true;
                     memset(bb_st, 0xff, (SIZE_T)num_bbs * 2u * sizeof(UINT64));
                 }
             }
+            else c->w64_folded = true;
             HeapFree(GetProcessHeap(), 0, bf);
             HeapFree(GetProcessHeap(), 0, be);
+            free(bb_masks);
         }
         {
         UINT32 bb_cur = 0;
@@ -22552,18 +22822,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     if (in->enc == GFX10_ENC_SOPC && (in->op == 0x0eu || in->op == 0x0fu || in->op == 0x12u || in->op == 0x13u))
                         w64_reasons |= 1u << 11;
                     if (w64_reasons)
-                    {
                         c->w64_folded = true;
-                        if (getenv("XS_W64_DBG"))
-                        {
-                            static UINT32 last_tag, last_r;
-                            if (last_tag != xs_cur_shader_tag || last_r != w64_reasons)
-                            {
-                                fprintf(stderr, "W64 %u %x\n", xs_cur_shader_tag, w64_reasons);
-                                last_tag = xs_cur_shader_tag; last_r = w64_reasons;
-                            }
-                        }
-                    }
                 }
                 else if ((!c->opt_w64_smart && c->is_multi_block)
                         || prog->lds_bytes > 0 /* 8x8 Wave64 relies on lockstep wave-sync LDS without s_barrier */
@@ -22845,6 +23104,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         bool use_ana = xs_spv_feature_on("XS_SPV_ANA") && !c->diag_on;
         bool allow_u = !(batch && prog->stage == XS_STAGE_PS);
         find_structure_loads(c, &single);
+        if (cfg_has_image_copies(c, &single)) cfg_prepare_image_copies(c, &single);
         memset(&ana, 0, sizeof(ana));
         if (use_ana && xs_analyze_program(prog, insts, num_insts, &bb_pc0, &bb_first0, &bb_end0, 1u,
                 c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
@@ -22863,11 +23123,12 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         for (i = 0; i < num_insts; )
         {
             c->cur_inst_flags = c->ana ? c->ana->inst_flags[i] : 0x0fu;
-            i += emit_inst(c, &insts[i], num_insts - i);
+            i += emit_cfg_instruction(c, &single, i, num_insts - i);
         }
+        free(single.image_steps);
+        free(single.saved_images);
         c->cur_inst_flags = 0x0fu;
         flush_w64_ds_barrier(c);
-        fsdbg_reason = 7;
         flush_fp_masks(c);
         c->bb_cache_active = false;
         c->ana = NULL;
@@ -22884,7 +23145,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         UINT32 *be_src   = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(*be_src));
         UINT32 *be_dst   = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(*be_dst));
         UINT32 num_bes = 0, b, idx = 0;
-        struct spv_cfg_ctx cfg;
+        struct spv_cfg_ctx cfg = {0};
 
         if (!bb_first || !bb_end || !be_src || !be_dst)
         {
@@ -22971,7 +23232,12 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                             ? CFG_DIRECT_BRANCHES : CFG_FORWARD_REGIONS) : NULL;
         }
         if (cfg.bb_in_prov && cfg.bb_reached)
+        {
+            if (cfg_has_image_copies(c, &cfg))
+                cfg.image_loads = calloc(num_insts, sizeof(*cfg.image_loads));
             compute_cfg_provenance(c, &cfg);
+            if (cfg.image_loads) cfg_prepare_image_copies(c, &cfg);
+        }
 
         {
             struct xs_analysis ana;
@@ -23002,6 +23268,9 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         if (c->ms_dynamic_outputs) emit_ms_dynamic_epilogue(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);
 
+        free(cfg.image_loads);
+        free(cfg.image_steps);
+        free(cfg.saved_images);
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_prov);
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_vcode);
         HeapFree(GetProcessHeap(), 0, cfg.bb_reached);
@@ -23069,7 +23338,9 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     }
     if (c->used_khr_vote)
         add_cap(c, SpvCapabilitySubgroupVoteKHR);
-    khr_ballot = prog->stage == XS_STAGE_CS && c->used_subgroup_ops && (a8_rt_mask & XS_SHADER_KHR_BALLOT);
+    khr_ballot = c->used_subgroup_ops
+            && ((a8_rt_mask & XS_SHADER_KHR_BALLOT)
+            || (!(a8_rt_mask & XS_SHADER_CORE_VOTE) && xs_spv_feature_on("XS_SPV_KHR_BALLOT")));
     if (khr_ballot)
         add_cap(c, SpvCapabilitySubgroupBallotKHR);
     if (c->used_quad_ops)
@@ -23410,21 +23681,6 @@ done:
     HeapFree(GetProcessHeap(), 0, insts);
     HeapFree(GetProcessHeap(), 0, c->ssa_finite_bits);
     HeapFree(GetProcessHeap(), 0, c);
-    if (fsdbg_on())
-    {
-        UINT32 r;
-        fprintf(stderr, "FSDBG %u", xs_cur_shader_tag);
-        for (r = 0; r < 8; ++r)
-            fprintf(stderr, " r%u:%llu/%llu/%llu/%llu", r,
-                    (unsigned long long)fsdbg_regs[r], (unsigned long long)fsdbg_calls[r],
-                    (unsigned long long)fsdbg_live[r], (unsigned long long)fsdbg_float[r]);
-        fprintf(stderr, " w:%llu/%llu\n", (unsigned long long)fsdbg_writes, (unsigned long long)fsdbg_repwrites);
-        memset(fsdbg_calls, 0, sizeof(fsdbg_calls));
-        memset(fsdbg_regs, 0, sizeof(fsdbg_regs));
-        memset(fsdbg_live, 0, sizeof(fsdbg_live));
-        memset(fsdbg_float, 0, sizeof(fsdbg_float));
-        fsdbg_writes = fsdbg_repwrites = 0;
-    }
     return out->words != NULL;
 }
 

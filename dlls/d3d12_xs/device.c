@@ -2255,8 +2255,8 @@ static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
 /* A counted draw changes the source of root data, not the shader's arithmetic or exports. */
 static UINT32 xs_pso_stage_flags(const struct xs_pso *p, enum xs_hw_stage stage, UINT32 a8_rt_mask)
 {
-    if (!p->dev->shader_subgroup_vote) a8_rt_mask |= XS_SHADER_CORE_VOTE;
-    if (stage == XS_STAGE_CS && p->dev->shader_subgroup_ballot) a8_rt_mask |= XS_SHADER_KHR_BALLOT;
+    if (!p->dev->shader_subgroup_vote || !p->dev->shader_subgroup_ballot) a8_rt_mask |= XS_SHADER_CORE_VOTE;
+    if (p->dev->shader_subgroup_ballot) a8_rt_mask |= XS_SHADER_KHR_BALLOT;
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
             && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
         a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
@@ -2494,7 +2494,7 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     HRESULT hr;
 
     if (p->unsafe || xs_water_light_variant(p->cs.data, p->cs.size) || xs_irradiance_variant(p->cs.data, p->cs.size)) return;
-    if (!p->dev->shader_subgroup_vote) flags |= XS_SHADER_CORE_VOTE;
+    if (!p->dev->shader_subgroup_vote || !p->dev->shader_subgroup_ballot) flags |= XS_SHADER_CORE_VOTE;
     if (p->dev->shader_subgroup_ballot) flags |= XS_SHADER_KHR_BALLOT;
     if (p->dev->packed_b5_uav) flags |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->packed_float16) flags |= XS_SHADER_PACKED_FLOAT16;
@@ -6230,7 +6230,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
 
         dev->shader_subgroup_vote = SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev,
                 WINE_D3D12_FEATURE_SHADER_SUBGROUP_VOTE, &vote, sizeof(vote))) && vote;
-        dev->shader_subgroup_ballot = xs_spv_feature_opt_in("XS_SPV_KHR_BALLOT")
+        dev->shader_subgroup_ballot = xs_spv_feature_on("XS_SPV_KHR_BALLOT")
                 && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev,
                 WINE_D3D12_FEATURE_SHADER_SUBGROUP_BALLOT, &ballot, sizeof(ballot))) && ballot;
     }

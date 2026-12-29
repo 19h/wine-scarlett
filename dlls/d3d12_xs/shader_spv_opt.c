@@ -33,6 +33,7 @@
  */
 
 #include "shader_private.h"
+#include "spirv.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -676,6 +677,12 @@ struct spv_mod
         UINT32 tid, id;
     } undef_cache[16];
     UINT32 undef_cnt;
+
+    /* A module's optimization policy is constant across all rounds and
+     * functions. In particular, never query the CRT environment per load
+     * or per candidate instruction in nested loop walks. */
+    bool dom_loads, ballot_self;
+    bool licm, licm_no_loads, licm_force_hdr, licm_auto;
 };
 
 static bool mod_ensure_id_cap(struct spv_mod *m, UINT32 need)
@@ -1048,8 +1055,16 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
         UINT16 op = (UINT16)(head & 0xffffu);
         UINT32 wc = head >> 16;
         const UINT32 *w = words + pos;
-        if (wc == 0 || pos + wc > wc_total) return false;
+        if (!wc || wc > wc_total - pos) return false;
         pos += wc;
+
+        /* These use separate emitters and bypass the SSA passes. Their
+         * side effects and result layouts (e.g. the one-word OpEmitVertex)
+         * are not part of this IR. Reject them before decoding operands
+         * if a caller supplies a finished module directly. */
+        if ((op == OP_EntryPoint && (wc < 4 || w[1] == SpvExecutionModelGeometry))
+                || (op == OP_Capability && (wc < 2 || w[1] == SpvCapabilityRayQueryKHR)))
+            return false;
 
         if (op == OP_Function)
         {
@@ -2771,7 +2786,7 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
             return true;
         /* DOM_LOADS: in functions without barriers, read-only SRV OpImageFetch (Sampled=1)
          * dominated by an identical fetch returns the same value. (LICM stays meta-only.) */
-        if (!fn->has_barrier && xs_spv_feature_on("XS_SPV_OPT_DOM_LOADS"))
+        if (!fn->has_barrier && m->dom_loads)
             return true;
         return false;
     }
@@ -3342,85 +3357,6 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
             *mutated_out = true;
             return 0;
         }
-        /* Select(c, Select(d, x, z), z) -> Select(c & d, x, z), and the
-         * three mirror forms that test the same shared arm. Two selects and
-         * a combined predicate lower to one predicate LUT and one select. */
-        {
-            const UINT32 *iw = NULL;
-            UINT32 icond = 0, ilow = 0, ihigh = 0, keep = 0, test = 0;
-            bool invert_c = false, invert_d = false, matched = false;
-
-            if (aw && aop == OP_Select)
-            {
-                if (aw[5] == b && aw[4] != b)
-                {
-                    matched = true; icond = aw[3]; test = aw[4]; keep = b;
-                }
-                else if (aw[4] == b && aw[5] != b)
-                {
-                    matched = true; icond = aw[3]; test = aw[5]; keep = b; invert_d = true;
-                }
-            }
-            if (!matched && bw && bop == OP_Select)
-            {
-                if (bw[5] == a && bw[4] != a)
-                {
-                    matched = true; icond = bw[3]; test = bw[4]; keep = a; invert_c = true;
-                }
-                else if (bw[4] == a && bw[5] != a)
-                {
-                    matched = true; icond = bw[3]; test = bw[5]; keep = a;
-                    invert_c = true; invert_d = true;
-                }
-            }
-            if (matched)
-            {
-                UINT32 cid, did, kid = 0, nid;
-                INT32 fidx = (INT32)(fn - m->fns), ii = (INT32)(in - fn->insts), ni;
-                if (invert_c)
-                {
-                    UINT32 nw[4];
-                    cid = mod_alloc_id(m);
-                    if (!cid) return 0;
-                    nw[0] = (4u << 16) | OP_LogicalNot; nw[1] = m->t_bool; nw[2] = cid; nw[3] = cond;
-                    ni = fn_new_inst(m, fn, nw, 4u, in->bb);
-                    if (ni < 0) return 0;
-                    bb_insert_before(fn, fn->insts[ii].bb, ii, ni);
-                    m->id_type[cid] = m->t_bool; m->id_fdef_fn[cid] = fidx; m->id_fdef_inst[cid] = ni;
-                }
-                else
-                    cid = cond;
-                if (invert_d)
-                {
-                    UINT32 nw[4];
-                    did = mod_alloc_id(m);
-                    if (!did) return 0;
-                    nw[0] = (4u << 16) | OP_LogicalNot; nw[1] = m->t_bool; nw[2] = did; nw[3] = icond;
-                    ni = fn_new_inst(m, fn, nw, 4u, fn->insts[ii].bb);
-                    if (ni < 0) return 0;
-                    bb_insert_before(fn, fn->insts[ii].bb, ii, ni);
-                    m->id_type[did] = m->t_bool; m->id_fdef_fn[did] = fidx; m->id_fdef_inst[did] = ni;
-                }
-                else
-                    did = icond;
-                {
-                    UINT32 nw[5];
-                    kid = mod_alloc_id(m);
-                    if (!kid) return 0;
-                    nw[0] = (5u << 16) | OP_LogicalAnd; nw[1] = m->t_bool; nw[2] = kid; nw[3] = cid; nw[4] = did;
-                    ni = fn_new_inst(m, fn, nw, 5u, fn->insts[ii].bb);
-                    if (ni < 0) return 0;
-                    bb_insert_before(fn, fn->insts[ii].bb, ii, ni);
-                    m->id_type[kid] = m->t_bool; m->id_fdef_fn[kid] = fidx; m->id_fdef_inst[kid] = ni;
-                }
-                w = m->wp.data + fn->insts[ii].w_off;
-                w[3] = kid;
-                w[4] = test;
-                w[5] = keep;
-                *mutated_out = true;
-                return 0;
-            }
-        }
         /* Look through Bitcast(Select(c,x,y)) on an arm when the selected
          * value already exists in the outer result type. */
         if (aw && (aop == OP_Bitcast || aop == OP_CopyObject))
@@ -3491,7 +3427,7 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
          * Also handles OpNot(Ballot.x) and OpIEqual(..., 0) ==> OpLogicalNot(pred). */
         if ((op == OP_IEqual || op == OP_INotEqual) && (ca ^ cb)
                 && (ca ? va : vb) == 0u && m->var_subgroup_local_id
-                && xs_spv_feature_on("XS_SPV_OPT_BALLOT_SELF"))
+                && m->ballot_self)
         {
             UINT32 lhs = ca ? b : a;
             UINT16 lop = 0, mop = 0;
@@ -4791,6 +4727,799 @@ static bool fn_speculate_pure_switches(struct spv_mod *m, struct opt_fn *fn, boo
     return true;
 }
 
+/* Insert a boolean instruction before `before` in `bb`. New function-local
+ * definitions are registered exactly like the other passes that synthesize
+ * IDs, so later GVN sees and CSEs them. */
+static UINT32 fn_insert_bool_unop(struct spv_mod *m, struct opt_fn *fn, UINT32 bb, INT32 before,
+        UINT16 op, UINT32 src)
+{
+    UINT32 w[4], id;
+    INT32 fi = (INT32)(fn - m->fns), ni;
+
+    id = mod_alloc_id(m);
+    if (!id) return 0;
+    w[0] = (4u << 16) | op;
+    w[1] = m->t_bool;
+    w[2] = id;
+    w[3] = src;
+    ni = fn_new_inst(m, fn, w, 4u, bb);
+    if (ni < 0) return 0;
+    bb_insert_before(fn, bb, before, ni);
+    m->id_type[id] = m->t_bool;
+    m->id_fdef_fn[id] = fi;
+    m->id_fdef_inst[id] = ni;
+    return id;
+}
+
+static UINT32 fn_insert_bool_binop(struct spv_mod *m, struct opt_fn *fn, UINT32 bb, INT32 before,
+        UINT16 op, UINT32 a, UINT32 b)
+{
+    UINT32 w[5], id;
+    INT32 fi = (INT32)(fn - m->fns), ni;
+
+    id = mod_alloc_id(m);
+    if (!id) return 0;
+    w[0] = (5u << 16) | op;
+    w[1] = m->t_bool;
+    w[2] = id;
+    w[3] = a;
+    w[4] = b;
+    ni = fn_new_inst(m, fn, w, 5u, bb);
+    if (ni < 0) return 0;
+    bb_insert_before(fn, bb, before, ni);
+    m->id_type[id] = m->t_bool;
+    m->id_fdef_fn[id] = fi;
+    m->id_fdef_inst[id] = ni;
+    return id;
+}
+
+static UINT32 fn_cond_not(struct spv_mod *m, struct opt_fn *fn, UINT32 bb, INT32 before, UINT32 x)
+{
+    UINT16 op = 0;
+    const UINT32 *w;
+    bool cv = false;
+
+    if (is_const_bool(m, x, &cv)) return mod_get_const_bool(m, !cv);
+    w = get_fn_def(m, fn, x, &op, NULL);
+    if (w && op == OP_LogicalNot) return w[3];
+    return fn_insert_bool_unop(m, fn, bb, before, OP_LogicalNot, x);
+}
+
+static UINT32 fn_cond_and(struct spv_mod *m, struct opt_fn *fn, UINT32 bb, INT32 before, UINT32 a, UINT32 b)
+{
+    UINT16 aop = 0, bop = 0;
+    const UINT32 *aw, *bw;
+    bool av = false, bv = false;
+
+    if (a == b) return a;
+    if (is_const_bool(m, a, &av)) return av ? b : mod_get_const_bool(m, false);
+    if (is_const_bool(m, b, &bv)) return bv ? a : mod_get_const_bool(m, false);
+    aw = get_fn_def(m, fn, a, &aop, NULL);
+    bw = get_fn_def(m, fn, b, &bop, NULL);
+    if (aw && aop == OP_LogicalNot && aw[3] == b) return mod_get_const_bool(m, false);
+    if (bw && bop == OP_LogicalNot && bw[3] == a) return mod_get_const_bool(m, false);
+    return fn_insert_bool_binop(m, fn, bb, before, OP_LogicalAnd, a, b);
+}
+
+static UINT32 fn_cond_or(struct spv_mod *m, struct opt_fn *fn, UINT32 bb, INT32 before, UINT32 a, UINT32 b)
+{
+    UINT16 aop = 0, bop = 0;
+    const UINT32 *aw, *bw;
+    bool av = false, bv = false;
+
+    if (a == b) return a;
+    if (is_const_bool(m, a, &av)) return av ? mod_get_const_bool(m, true) : b;
+    if (is_const_bool(m, b, &bv)) return bv ? mod_get_const_bool(m, true) : a;
+    aw = get_fn_def(m, fn, a, &aop, NULL);
+    bw = get_fn_def(m, fn, b, &bop, NULL);
+    if (aw && aop == OP_LogicalNot && aw[3] == b) return mod_get_const_bool(m, true);
+    if (bw && bop == OP_LogicalNot && bw[3] == a) return mod_get_const_bool(m, true);
+    return fn_insert_bool_binop(m, fn, bb, before, OP_LogicalOr, a, b);
+}
+
+static UINT32 fn_bitcast_base(const struct spv_mod *m, const struct opt_fn *fn, UINT32 id)
+{
+    UINT32 depth;
+    UINT16 op = 0;
+    const UINT32 *w;
+
+    for (depth = 0; depth < 4u; ++depth)
+    {
+        w = get_fn_def(m, fn, id, &op, NULL);
+        if (!w || (op != OP_Bitcast && op != OP_CopyObject)) break;
+        if (w[3] == id) break;
+        id = w[3];
+    }
+    return id;
+}
+
+static bool fn_arm_matches(const struct spv_mod *m, const struct opt_fn *fn, UINT32 a, UINT32 b)
+{
+    if (a == b) return true;
+    return fn_bitcast_base(m, fn, a) == fn_bitcast_base(m, fn, b);
+}
+
+static UINT32 fn_bitcast_to(struct spv_mod *m, struct opt_fn *fn, UINT32 bb, INT32 before,
+        UINT32 id, UINT32 dst_type)
+{
+    UINT32 w[4], nid;
+    INT32 fi = (INT32)(fn - m->fns), ni;
+    UINT32 depth, cur = id;
+    UINT16 op = 0;
+    const UINT32 *def;
+
+    if (id < m->id_cap && m->id_type[id] == dst_type) return id;
+    for (depth = 0; depth < 4u; ++depth)
+    {
+        def = get_fn_def(m, fn, cur, &op, NULL);
+        if (!def || (op != OP_Bitcast && op != OP_CopyObject)) break;
+        cur = def[3];
+        if (cur < m->id_cap && m->id_type[cur] == dst_type) return cur;
+    }
+    nid = mod_alloc_id(m);
+    if (!nid) return 0;
+    w[0] = (4u << 16) | OP_Bitcast;
+    w[1] = dst_type;
+    w[2] = nid;
+    w[3] = id;
+    ni = fn_new_inst(m, fn, w, 4u, bb);
+    if (ni < 0) return 0;
+    bb_insert_before(fn, bb, before, ni);
+    m->id_type[nid] = dst_type;
+    m->id_fdef_fn[nid] = fi;
+    m->id_fdef_inst[nid] = ni;
+    return nid;
+}
+
+struct nested_sel_match
+{
+    UINT32 c2, c1, x, y, other;
+    UINT32 mode; /* bit0: inner in false arm, bit1: inner true arm matches outer arm */
+};
+
+struct nsel_count
+{
+    UINT32 bb, c2, c1, mode, count;
+};
+
+static bool fn_nested_select_match(const struct spv_mod *m, const struct opt_fn *fn, INT32 ii,
+        const UINT32 *uses, struct nested_sel_match *out)
+{
+    const struct opt_inst *in = &fn->insts[ii];
+    const UINT32 *w, *iw;
+    UINT16 iop = 0;
+    UINT32 iwc = 0, c2, ta, fa, inner, other, c1, x, y, k;
+    bool try_true;
+
+    if (in->op != OP_Select || in->wc != 6u) return false;
+    w = m->wp.data + in->w_off;
+    c2 = w[3];
+    ta = w[4];
+    fa = w[5];
+    for (k = 0; k < 2u; ++k)
+    {
+        try_true = (k == 0);
+        inner = try_true ? ta : fa;
+        other = try_true ? fa : ta;
+        if (inner >= m->id_cap || uses[inner] != 1u) continue;
+        iw = get_fn_def(m, fn, inner, &iop, &iwc);
+        if (!iw) continue;
+        if ((iop == OP_Bitcast || iop == OP_CopyObject) && iwc == 4u && iw[1] == w[1])
+        {
+            UINT32 src = iw[3];
+            if (src >= m->id_cap || uses[src] != 1u) continue;
+            iw = get_fn_def(m, fn, src, &iop, &iwc);
+            if (!iw || iop != OP_Select || iwc != 6u) continue;
+        }
+        else if (iop != OP_Select || iwc != 6u || iw[1] != w[1])
+            continue;
+        c1 = iw[3];
+        x = iw[4];
+        y = iw[5];
+        out->c2 = c2;
+        out->c1 = c1;
+        out->x = x;
+        out->y = y;
+        out->other = other;
+        if (try_true)
+        {
+            if (fn_arm_matches(m, fn, y, other)) { out->mode = 0; return true; }
+            if (fn_arm_matches(m, fn, x, other)) { out->mode = 1; return true; }
+        }
+        else
+        {
+            if (fn_arm_matches(m, fn, y, other)) { out->mode = 2; return true; }
+            if (fn_arm_matches(m, fn, x, other)) { out->mode = 3; return true; }
+        }
+    }
+    return false;
+}
+
+static UINT32 nsel_count_slot(struct nsel_count *tab, UINT32 mask, UINT32 bb,
+        UINT32 c2, UINT32 c1, UINT32 mode)
+{
+    UINT32 h = (c2 * 0x9e3779b1u) ^ (c1 * 0x85ebca6bu) ^ (bb * 0xc2b2ae35u) ^ mode;
+    UINT32 slot = h & mask;
+
+    while (tab[slot].count && (tab[slot].bb != bb || tab[slot].c2 != c2
+            || tab[slot].c1 != c1 || tab[slot].mode != mode))
+        slot = (slot + 1u) & mask;
+    return slot;
+}
+
+/* Collapse nested selects that share an outer arm:
+ *   Select(c2, Select(c1, x, y), y) -> Select(c2 && c1, x, y)
+ *   Select(c2, Select(c1, x, y), x) -> Select(c2 && !c1, y, x)
+ * and the mirror cases for an inner select in the false arm. All forms are
+ * exact for every boolean combination. Groups whose combined condition is
+ * reused within the same block are always rewritten. A lone AND/OR pair (mode
+ * 0 or 3) is also rewritten because the combined predicate avoids the NOT
+ * needed by modes 1 and 2 and remains fusible with comparison chains. Lone
+ * modes 1 and 2 are profitable outside mesh shaders, where the extra NOT can
+ * increase register pressure in the large mesh bodies. */
+static bool fn_combine_nested_selects(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 *uses;
+    struct nsel_count *tab;
+    UINT32 tab_size = 64u, tab_mask, b;
+    bool changed = false;
+
+    if (!m->t_bool || !fn->inst_cnt) return true;
+    uses = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap * sizeof(*uses));
+    if (!uses) return false;
+    while (tab_size < fn->inst_cnt * 2u + 16u && tab_size < (1u << 20)) tab_size *= 2u;
+    tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, tab_size * sizeof(*tab));
+    if (!tab)
+    {
+        HeapFree(GetProcessHeap(), 0, uses);
+        return false;
+    }
+    tab_mask = tab_size - 1u;
+    {
+        UINT32 k;
+        for (k = 0; k < fn->inst_cnt; ++k)
+        {
+            struct opt_inst *in = &fn->insts[k];
+            const UINT32 *w;
+            UINT32 p;
+            if (in->dead) continue;
+            w = m->wp.data + in->w_off;
+            for (p = 1; p < in->wc; ++p)
+                if (is_id_operand(w, in->wc, p, false) && w[p] < m->id_cap)
+                    uses[w[p]]++;
+        }
+    }
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        INT32 ii;
+        for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            struct nested_sel_match ms;
+            UINT32 slot;
+            if (!fn_nested_select_match(m, fn, ii, uses, &ms)) continue;
+            slot = nsel_count_slot(tab, tab_mask, b, ms.c2, ms.c1, ms.mode);
+            if (!tab[slot].count)
+            {
+                tab[slot].bb = b;
+                tab[slot].c2 = ms.c2;
+                tab[slot].c1 = ms.c1;
+                tab[slot].mode = ms.mode;
+            }
+            tab[slot].count++;
+        }
+    }
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        INT32 ii;
+        for (ii = fn->bbs[b].last; ii >= 0; )
+        {
+            struct nested_sel_match ms;
+            INT32 prev = fn->insts[ii].prev;
+
+            if (fn_nested_select_match(m, fn, ii, uses, &ms))
+            {
+                UINT32 slot = nsel_count_slot(tab, tab_mask, b, ms.c2, ms.c1, ms.mode);
+                if (tab[slot].count >= 2u || ms.mode == 0u || ms.mode == 3u
+                        || m->entry_exec_model != 5365u /* MeshEXT */)
+                {
+                    UINT32 cond = 0, nt = 0, nf = 0, n1 = 0, type, ow[6];
+                    struct opt_inst *in = &fn->insts[ii];
+                    memcpy(ow, m->wp.data + in->w_off, 6u * sizeof(UINT32));
+                    type = ow[1];
+                    if (ms.mode == 0u)
+                    {
+                        nt = fn_bitcast_to(m, fn, b, ii, ms.x, type);
+                        cond = nt ? fn_cond_and(m, fn, b, ii, ms.c2, ms.c1) : 0;
+                        nf = ms.other;
+                    }
+                    else if (ms.mode == 1u)
+                    {
+                        nt = fn_bitcast_to(m, fn, b, ii, ms.y, type);
+                        n1 = fn_cond_not(m, fn, b, ii, ms.c1);
+                        if (nt && n1) cond = fn_cond_and(m, fn, b, ii, ms.c2, n1);
+                        nf = ms.other;
+                    }
+                    else if (ms.mode == 2u)
+                    {
+                        nt = fn_bitcast_to(m, fn, b, ii, ms.x, type);
+                        n1 = fn_cond_not(m, fn, b, ii, ms.c2);
+                        if (nt && n1) cond = fn_cond_and(m, fn, b, ii, n1, ms.c1);
+                        nf = ms.other;
+                    }
+                    else
+                    {
+                        nf = fn_bitcast_to(m, fn, b, ii, ms.y, type);
+                        if (nf) cond = fn_cond_or(m, fn, b, ii, ms.c2, ms.c1);
+                        nt = ms.other;
+                    }
+                    if (cond)
+                    {
+                        UINT32 *dst = m->wp.data + fn->insts[ii].w_off;
+                        dst[3] = cond;
+                        dst[4] = nt;
+                        dst[5] = nf;
+                        changed = true;
+                    }
+                }
+            }
+            ii = prev;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, tab);
+    HeapFree(GetProcessHeap(), 0, uses);
+    if (changed && changed_out) *changed_out = true;
+    return true;
+}
+
+/* Fold a select over two selects with the same inner condition and a shared arm:
+ *   Select(c2, Select(c1, x1, y), Select(c1, x2, y)) -> Select(c1, Select(c2, x1, x2), y)
+ *   Select(c2, Select(c1, x, y1), Select(c1, x, y2)) -> Select(c1, x, Select(c2, y1, y2))
+ * At least one inner select must be private to this outer select so a rewrite
+ * never adds a live select. */
+static bool fn_combine_shared_cond_selects(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 *uses;
+    UINT32 b, k;
+    bool changed = false;
+
+    if (!m->t_bool || !fn->inst_cnt) return true;
+    uses = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap * sizeof(*uses));
+    if (!uses) return false;
+    for (k = 0; k < fn->inst_cnt; ++k)
+    {
+        struct opt_inst *in = &fn->insts[k];
+        const UINT32 *w;
+        UINT32 p;
+        if (in->dead) continue;
+        w = m->wp.data + in->w_off;
+        for (p = 1; p < in->wc; ++p)
+            if (is_id_operand(w, in->wc, p, false) && w[p] < m->id_cap)
+                uses[w[p]]++;
+    }
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        INT32 ii;
+        for (ii = fn->bbs[b].last; ii >= 0; )
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            INT32 prev = in->prev;
+            const UINT32 *owp, *aw, *bw;
+            UINT32 ow[6], wa[6], wb[6], awc = 0, bwc = 0;
+            UINT16 aop = 0, bop = 0;
+            UINT32 c1, x1, y1, x2, y2, new_id, nw[6], *dst, side;
+            INT32 ni;
+            bool sc_changed = false;
+
+            if (in->op != OP_Select || in->wc != 6u) goto next;
+            owp = m->wp.data + in->w_off;
+            memcpy(ow, owp, 6u * sizeof(UINT32));
+            if (ow[4] >= m->id_cap || ow[5] >= m->id_cap || ow[4] == ow[5]) goto next;
+            /* Select(c, inner, other) or Select(c, other, inner), where
+             * inner is selected by the same c (possibly behind a Bitcast or
+             * CopyObject wrapper), always takes inner's c-side arm. */
+            for (side = 0; side < 2u; ++side)
+            {
+                UINT32 arm = ow[4u + side], arm2 = arm, chosen;
+                const UINT32 *dw;
+                UINT32 dwc = 0;
+                UINT16 dop = 0;
+
+                if (uses[arm] != 1u) continue;
+                dw = get_fn_def(m, fn, arm, &dop, &dwc);
+                if (!dw) continue;
+                if ((dop == OP_Bitcast || dop == OP_CopyObject) && dwc == 4u && dw[1] == ow[1])
+                {
+                    UINT32 src = dw[3];
+                    const UINT32 *sw;
+                    UINT32 swc = 0;
+                    UINT16 sop = 0;
+                    if (src >= m->id_cap || uses[src] != 1u) continue;
+                    sw = get_fn_def(m, fn, src, &sop, &swc);
+                    if (!sw || sop != OP_Select || swc != 6u || sw[3] != ow[3]) continue;
+                    chosen = side == 0u ? sw[4] : sw[5];
+                    if (chosen >= m->id_cap || !m->id_type[chosen]) continue;
+                    arm2 = fn_bitcast_to(m, fn, b, ii, chosen, ow[1]);
+                    if (!arm2) continue;
+                }
+                else if (dop == OP_Select && dwc == 6u)
+                {
+                    if (dw[1] != ow[1] || dw[3] != ow[3]) continue;
+                    arm2 = side == 0u ? dw[4] : dw[5];
+                }
+                else continue;
+                if (arm2 != arm)
+                {
+                    dst = m->wp.data + fn->insts[ii].w_off;
+                    dst[4u + side] = arm2;
+                    ow[4u + side] = arm2;
+                    sc_changed = true;
+                }
+            }
+            if (sc_changed)
+            {
+                changed = true;
+                goto next;
+            }
+            aw = get_fn_def(m, fn, ow[4], &aop, &awc);
+            bw = get_fn_def(m, fn, ow[5], &bop, &bwc);
+            if (!aw || !bw || aop != OP_Select || bop != OP_Select
+                    || awc != 6u || bwc != 6u)
+                goto next;
+            if (uses[ow[4]] != 1u && uses[ow[5]] != 1u) goto next;
+            memcpy(wa, aw, 6u * sizeof(UINT32));
+            memcpy(wb, bw, 6u * sizeof(UINT32));
+            if (wa[1] != ow[1] || wb[1] != ow[1] || wa[3] != wb[3])
+                goto next;
+            c1 = wa[3];
+            x1 = wa[4]; y1 = wa[5];
+            x2 = wb[4]; y2 = wb[5];
+            if (y1 == y2 && x1 != x2)
+            {
+                new_id = mod_alloc_id(m);
+                if (!new_id) goto next;
+                nw[0] = (6u << 16) | OP_Select;
+                nw[1] = ow[1];
+                nw[2] = new_id;
+                nw[3] = ow[3];
+                nw[4] = x1;
+                nw[5] = x2;
+                ni = fn_new_inst(m, fn, nw, 6u, b);
+                if (ni < 0) goto next;
+                bb_insert_before(fn, b, ii, ni);
+                m->id_type[new_id] = ow[1];
+                m->id_fdef_fn[new_id] = (INT32)(fn - m->fns);
+                m->id_fdef_inst[new_id] = ni;
+                dst = m->wp.data + fn->insts[ii].w_off;
+                dst[3] = c1;
+                dst[4] = new_id;
+                dst[5] = y1;
+                changed = true;
+            }
+            else if (x1 == x2 && y1 != y2)
+            {
+                new_id = mod_alloc_id(m);
+                if (!new_id) goto next;
+                nw[0] = (6u << 16) | OP_Select;
+                nw[1] = ow[1];
+                nw[2] = new_id;
+                nw[3] = ow[3];
+                nw[4] = y1;
+                nw[5] = y2;
+                ni = fn_new_inst(m, fn, nw, 6u, b);
+                if (ni < 0) goto next;
+                bb_insert_before(fn, b, ii, ni);
+                m->id_type[new_id] = ow[1];
+                m->id_fdef_fn[new_id] = (INT32)(fn - m->fns);
+                m->id_fdef_inst[new_id] = ni;
+                dst = m->wp.data + fn->insts[ii].w_off;
+                dst[3] = c1;
+                dst[4] = x1;
+                dst[5] = new_id;
+                changed = true;
+            }
+next:
+            ii = prev;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, uses);
+    if (changed && changed_out) *changed_out = true;
+    return true;
+}
+
+/* Simplify a private nested select arm whose condition shares a
+ * LogicalAnd/LogicalOr operand with the outer condition. Under the outer arm
+ * the inner value is either an existing arm (removing the inner select) or the
+ * inner select with one condition operand removed (deleting a private
+ * LogicalAnd/LogicalOr without materializing a duplicate predicate). */
+static bool fn_simplify_guarded_nested_selects(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 *uses;
+    UINT32 b, k;
+    bool changed = false;
+
+    if (!m->t_bool || !fn->inst_cnt) return true;
+    uses = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap * sizeof(*uses));
+    if (!uses) return false;
+    for (k = 0; k < fn->inst_cnt; ++k)
+    {
+        struct opt_inst *in = &fn->insts[k];
+        const UINT32 *w;
+        UINT32 p;
+        if (in->dead) continue;
+        w = m->wp.data + in->w_off;
+        for (p = 1; p < in->wc; ++p)
+            if (is_id_operand(w, in->wc, p, false) && w[p] < m->id_cap)
+                uses[w[p]]++;
+    }
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        INT32 ii;
+        for (ii = fn->bbs[b].last; ii >= 0; )
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            INT32 prev = in->prev;
+            UINT32 ow[6], iw[6], c2, side;
+
+            if (in->op != OP_Select || in->wc != 6u) goto next;
+            memcpy(ow, m->wp.data + in->w_off, 6u * sizeof(UINT32));
+            c2 = ow[3];
+            if (c2 >= m->id_cap) goto next;
+            for (side = 0; side < 2u; ++side)
+            {
+                UINT32 arm = ow[4u + side], c1, q = 0, rel = 0;
+                UINT32 x, y, chosen = 0, newcond = 0;
+                const UINT32 *dw, *cw;
+                UINT32 dwc = 0, cwc = 0;
+                UINT16 dop = 0, cop = 0;
+                INT32 di;
+
+                if (arm >= m->id_cap || uses[arm] != 1u) continue;
+                dw = get_fn_def(m, fn, arm, &dop, &dwc);
+                if (!dw || dop != OP_Select || dwc != 6u || dw[1] != ow[1]) continue;
+                memcpy(iw, dw, 6u * sizeof(UINT32));
+                c1 = iw[3];
+                if (c1 == c2 || c1 >= m->id_cap) continue;
+                cw = get_fn_def(m, fn, c1, &cop, &cwc);
+                if (cw && cwc == 5u && (cop == OP_LogicalAnd || cop == OP_LogicalOr)
+                        && (cw[3] == c2 || cw[4] == c2))
+                {
+                    q = cw[3] == c2 ? cw[4] : cw[3];
+                    rel = cop == OP_LogicalAnd ? 1u : 2u;
+                }
+                else
+                {
+                    cw = get_fn_def(m, fn, c2, &cop, &cwc);
+                    if (cw && cwc == 5u && (cop == OP_LogicalAnd || cop == OP_LogicalOr)
+                            && (cw[3] == c1 || cw[4] == c1))
+                    {
+                        q = cw[3] == c1 ? cw[4] : cw[3];
+                        rel = cop == OP_LogicalAnd ? 3u : 4u;
+                    }
+                }
+                if (!rel || !q || q >= m->id_cap) continue;
+                x = iw[4];
+                y = iw[5];
+                if (side == 0u)
+                {
+                    if (rel == 1u) newcond = q;
+                    else if (rel == 2u || rel == 3u) chosen = x;
+                }
+                else
+                {
+                    if (rel == 1u || rel == 4u) chosen = y;
+                    else if (rel == 2u) newcond = q;
+                }
+                if (newcond)
+                {
+                    if (uses[c1] != 1u) continue;
+                    if (m->id_fdef_fn[arm] != (INT32)(fn - m->fns)) continue;
+                    di = m->id_fdef_inst[arm];
+                    if (di < 0 || fn->insts[di].dead) continue;
+                    m->wp.data[fn->insts[di].w_off + 3] = newcond;
+                    uses[c1]--;
+                    uses[newcond]++;
+                    changed = true;
+                }
+                else if (chosen)
+                {
+                    UINT32 *dst;
+                    if (chosen == arm) continue;
+                    dst = m->wp.data + fn->insts[ii].w_off;
+                    dst[4u + side] = chosen;
+                    ow[4u + side] = chosen;
+                    if (uses[arm]) uses[arm]--;
+                    if (chosen < m->id_cap) uses[chosen]++;
+                    changed = true;
+                }
+            }
+next:
+            ii = prev;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, uses);
+    if (changed && changed_out) *changed_out = true;
+    return true;
+}
+
+static UINT32 select_type_components(const struct spv_mod *m, UINT32 tid)
+{
+    INT32 gi;
+    UINT16 op;
+
+    if (tid >= m->id_cap) return 0;
+    gi = m->id_gdef[tid];
+    if (gi < 0) return 0;
+    op = m->ginsts[gi].op;
+    if (op == OP_TypeBool || op == OP_TypeInt || op == OP_TypeFloat) return 1;
+    if (op == OP_TypeVector)
+    {
+        UINT32 comp = m->wp.data[m->ginsts[gi].w_off + 2];
+        INT32 cgi;
+        if (comp >= m->id_cap) return 0;
+        cgi = m->id_gdef[comp];
+        if (cgi < 0) return 0;
+        op = m->ginsts[cgi].op;
+        if (op != OP_TypeBool && op != OP_TypeInt && op != OP_TypeFloat) return 0;
+        return m->wp.data[m->ginsts[gi].w_off + 3];
+    }
+    return 0;
+}
+
+static bool fn_factor_select_op(UINT16 op, UINT32 wc)
+{
+    switch (op)
+    {
+    case OP_Bitcast: case OP_ConvertFToU: case OP_ConvertFToS: case OP_ConvertSToF:
+    case OP_ConvertUToF: case OP_UConvert: case OP_SConvert: case OP_FConvert:
+    case OP_QuantizeToF16: case OP_SNegate: case OP_FNegate: case OP_LogicalNot:
+    case OP_Not: case OP_BitReverse: case OP_BitCount:
+        return wc == 4u;
+    case OP_IAdd: case OP_FAdd: case OP_ISub: case OP_FSub: case OP_IMul: case OP_FMul:
+    case OP_UDiv: case OP_SDiv: case OP_FDiv: case OP_UMod: case OP_SRem: case OP_SMod:
+    case OP_FRem: case OP_FMod: case OP_ShiftRightLogical: case OP_ShiftRightArithmetic:
+    case OP_ShiftLeftLogical: case OP_BitwiseOr: case OP_BitwiseXor: case OP_BitwiseAnd:
+    case OP_IEqual: case OP_INotEqual: case OP_UGreaterThan: case OP_SGreaterThan:
+    case OP_UGreaterThanEqual: case OP_SGreaterThanEqual: case OP_ULessThan:
+    case OP_SLessThan: case OP_ULessThanEqual: case OP_SLessThanEqual:
+    case OP_FOrdEqual: case OP_FUnordEqual: case OP_FOrdNotEqual: case OP_FUnordNotEqual:
+    case OP_FOrdLessThan: case OP_FUnordLessThan: case OP_FOrdGreaterThan:
+    case OP_FUnordGreaterThan: case OP_FOrdLessThanEqual: case OP_FUnordLessThanEqual:
+    case OP_FOrdGreaterThanEqual: case OP_FUnordGreaterThanEqual:
+    case OP_LogicalEqual: case OP_LogicalNotEqual: case OP_LogicalOr: case OP_LogicalAnd:
+    case OP_VectorExtractDynamic:
+        return wc == 5u;
+    case OP_CompositeExtract:
+        return wc == 5u;
+    case OP_BitFieldInsert: case OP_BitFieldSExtract: case OP_BitFieldUExtract:
+        return wc == 6u;
+    case OP_CompositeConstruct:
+        return wc >= 4u;
+    case OP_ExtInst:
+        return wc >= 5u;
+    default:
+        return false;
+    }
+}
+
+/* Select(c, F(x, k), F(y, k)) -> F(Select(c, x, y), k) when both arms are
+ * the same pure elementwise op and only one operand position differs. The
+ * arm definitions must be private to this select, so the transform removes
+ * one instruction from the function. */
+static bool fn_factor_select_ops(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 *uses;
+    UINT32 b, k;
+    bool changed = false;
+
+    if (!m->t_bool || !fn->inst_cnt) return true;
+    uses = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap * sizeof(*uses));
+    if (!uses) return false;
+    for (k = 0; k < fn->inst_cnt; ++k)
+    {
+        struct opt_inst *in = &fn->insts[k];
+        const UINT32 *w;
+        UINT32 p;
+        if (in->dead) continue;
+        w = m->wp.data + in->w_off;
+        for (p = 1; p < in->wc; ++p)
+            if (is_id_operand(w, in->wc, p, false) && w[p] < m->id_cap)
+                uses[w[p]]++;
+    }
+    for (b = 0; b < fn->bb_cnt; ++b)
+    {
+        INT32 ii;
+        for (ii = fn->bbs[b].first; ii >= 0; )
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            INT32 next = in->next;
+            UINT32 ow[6], wa[16], wb[16], wc, a, bb_id, diff, nw[16], selw[6], noff;
+            UINT16 aop = 0, bop = 0;
+            UINT32 awc = 0, bwc = 0, sel_id, sel_type, type;
+            const UINT32 *aw, *bw;
+            INT32 ni;
+
+            if (in->op != OP_Select || in->wc != 6u) { ii = next; continue; }
+            memcpy(ow, m->wp.data + in->w_off, 6u * sizeof(UINT32));
+            a = ow[4];
+            bb_id = ow[5];
+            if (a == bb_id || a >= m->id_cap || bb_id >= m->id_cap
+                    || uses[a] != 1u || uses[bb_id] != 1u)
+            {
+                ii = next;
+                continue;
+            }
+            aw = get_fn_def(m, fn, a, &aop, &awc);
+            bw = get_fn_def(m, fn, bb_id, &bop, &bwc);
+            if (!aw || !bw || aop != bop || awc != bwc || awc > 16u || awc < 4u
+                    || !fn_factor_select_op(aop, awc))
+            {
+                ii = next;
+                continue;
+            }
+            memcpy(wa, aw, awc * sizeof(UINT32));
+            memcpy(wb, bw, awc * sizeof(UINT32));
+            if (wa[1] != wb[1] || wa[1] != ow[1]) { ii = next; continue; }
+            if (aop == OP_ExtInst && (wa[3] != wb[3] || wa[4] != wb[4]))
+            {
+                ii = next;
+                continue;
+            }
+            diff = UINT32_MAX;
+            for (wc = 3; wc < awc; ++wc)
+            {
+                if (aop == OP_ExtInst && wc < 5u) continue;
+                if (wa[wc] == wb[wc]) continue;
+                if (diff != UINT32_MAX) break;
+                diff = wc;
+            }
+            if (diff == UINT32_MAX || wc != awc) { ii = next; continue; }
+            if (aop == OP_CompositeExtract && diff != 3u) { ii = next; continue; }
+            if (wa[diff] >= m->id_cap || wb[diff] >= m->id_cap) { ii = next; continue; }
+            sel_type = m->id_type[wa[diff]];
+            if (!select_type_ok(m, sel_type) || sel_type != m->id_type[wb[diff]]
+                    || select_type_components(m, sel_type) == 0u
+                    || select_type_components(m, sel_type)
+                        != select_type_components(m, m->id_type[ow[3]]))
+            {
+                ii = next;
+                continue;
+            }
+            sel_id = mod_alloc_id(m);
+            if (!sel_id) { ii = next; continue; }
+            selw[0] = (6u << 16) | OP_Select;
+            selw[1] = sel_type;
+            selw[2] = sel_id;
+            selw[3] = ow[3];
+            selw[4] = wa[diff];
+            selw[5] = wb[diff];
+            ni = fn_new_inst(m, fn, selw, 6u, b);
+            if (ni < 0) { ii = next; continue; }
+            bb_insert_before(fn, b, ii, ni);
+            m->id_type[sel_id] = sel_type;
+            m->id_fdef_fn[sel_id] = (INT32)(fn - m->fns);
+            m->id_fdef_inst[sel_id] = ni;
+
+            nw[0] = (awc << 16) | aop;
+            nw[1] = wa[1];
+            nw[2] = ow[2];
+            for (k = 3; k < awc; ++k) nw[k] = (k == diff) ? sel_id : wa[k];
+            noff = wp_alloc(&m->wp, nw, awc);
+            if (noff == UINT32_MAX) { ii = next; continue; }
+            type = ow[2];
+            in = &fn->insts[ii];
+            in->op = aop;
+            in->wc = (UINT16)awc;
+            in->w_off = noff;
+            m->id_type[type] = wa[1];
+            changed = true;
+            ii = next;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, uses);
+    if (changed && changed_out) *changed_out = true;
+    return true;
+}
+
 static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool local_only, bool *changed_out)
 {
     UINT32 n = fn->bb_cnt, ht_size = 2048u, ht_mask;
@@ -5127,7 +5856,7 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
     const UINT32 *w = m->wp.data + in->w_off;
     UINT16 op = in->op;
 
-    if (xs_spv_feature_opt_in("XS_SPV_LICM_NO_LOADS")
+    if (m->licm_no_loads
             && (op == OP_Load || op == OP_ImageFetch || op == OP_FunctionCall))
         return false;
 
@@ -5394,16 +6123,13 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 {
     UINT32 i, loop_cnt = 0;
     INT32 fi = (INT32)(fn - m->fns);
-    const char *hdr_env;
-    bool force_hdr, auto_hdr = false, auto_skip_loads = false;
+    bool auto_hdr = false, auto_skip_loads = false;
 
-    if (!xs_spv_feature_on("XS_SPV_OPT_LICM")) return true;
+    if (!m->licm) return true;
 
-    hdr_env = getenv("XS_SPV_LICM_LOADS_HDR");
-    force_hdr = hdr_env && hdr_env[0] && strcmp(hdr_env, "0") != 0;
     for (i = 0; i < fn->bb_cnt; ++i)
         if (fn->bbs[i].is_loop_hdr) loop_cnt++;
-    if (!hdr_env && xs_spv_feature_on("XS_SPV_LICM_AUTO"))
+    if (m->licm_auto)
     {
         if (!fn->licm_policy)
         {
@@ -5492,7 +6218,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                     if (auto_skip_loads && mem_inst) continue;
                     rid = inst_res_id(w);
                     if (!rid || !is_licm_safe_inst(m, fn, in, uncond)) continue;
-                    if ((force_hdr || auto_hdr) && load_inst)
+                    if ((m->licm_force_hdr || auto_hdr) && load_inst)
                         target = hdr;
                     else
                         target = pre;
@@ -7428,6 +8154,7 @@ static bool fn_rewrite_shift_add(struct spv_mod *m, struct opt_fn *fn)
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags)
 {
     struct spv_mod m;
+    const char *hdr_env;
     UINT32 fi, round;
     UINT32 *new_words = NULL, new_wc = 0;
 
@@ -7440,6 +8167,14 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
         mod_free(&m);
         return false;
     }
+
+    m.dom_loads = xs_spv_feature_on("XS_SPV_OPT_DOM_LOADS");
+    m.ballot_self = xs_spv_feature_on("XS_SPV_OPT_BALLOT_SELF");
+    m.licm = xs_spv_feature_on("XS_SPV_OPT_LICM");
+    m.licm_no_loads = xs_spv_feature_opt_in("XS_SPV_LICM_NO_LOADS");
+    hdr_env = getenv("XS_SPV_LICM_LOADS_HDR");
+    m.licm_force_hdr = hdr_env && hdr_env[0] && strcmp(hdr_env, "0") != 0;
+    m.licm_auto = !hdr_env && xs_spv_feature_on("XS_SPV_LICM_AUTO");
 
     /* Step 1: Build CFG + Dominators and run pruned mem2reg on every function.
      * On massive CFGs (>4096 reachable BBs, e.g. 20k-32k-BB megakernels), skip
@@ -7485,6 +8220,10 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 {
                     if (!fn_local_mem2reg(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 }
+                if (!fn_simplify_guarded_nested_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                if (!fn_combine_nested_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                if (!fn_combine_shared_cond_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                if (!fn_factor_select_ops(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_gvn_facts_simplify(&m, fn, giant_fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (round < 2u) fn_opt_mul_legacy(&m, fn, opt_flags, &any_changed);
@@ -7552,6 +8291,14 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 {
                     struct opt_fn *fn = &m.fns[fi];
                     if (fn->dead) continue;
+                    if (!fn_simplify_guarded_nested_selects(&m, fn, &cleanup_changed))
+                    { mod_free(&m); return false; }
+                    if (!fn_combine_nested_selects(&m, fn, &cleanup_changed))
+                    { mod_free(&m); return false; }
+                    if (!fn_combine_shared_cond_selects(&m, fn, &cleanup_changed))
+                    { mod_free(&m); return false; }
+                    if (!fn_factor_select_ops(&m, fn, &cleanup_changed))
+                    { mod_free(&m); return false; }
                     if (!fn_gvn_facts_simplify(&m, fn, false, &cleanup_changed))
                     { mod_free(&m); return false; }
                     if (!fn_simplify_cfg(&m, fn, &cleanup_changed))

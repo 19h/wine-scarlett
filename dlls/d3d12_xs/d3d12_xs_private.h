@@ -1728,9 +1728,9 @@ struct xs_shader_blob
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
 /* Full coverage uses the unmodified pipeline, leaving this encoding for dynamic coverage. */
 #define XS_QUAD_MASK_DYNAMIC 0xfu
-/* The compute compiler may use SPV_KHR_shader_ballot when the device enabled it. */
+/* The shader compiler uses SPV_KHR_shader_ballot when the device enabled it. */
 #define XS_SHADER_KHR_BALLOT (1u << 12)
-/* SPV_KHR_subgroup_vote requires explicit device extension enablement even on Vulkan 1.1+. */
+/* Use core subgroup vote/ballot forms when the device lacks the KHR extensions. */
 #define XS_SHADER_CORE_VOTE (1u << 13)
 #define XS_SHADER_COHERENT_HEAP_SSBO_UAV (1u << 14)
 #define XS_SHADER_SSBO_ROOT_UAV (1u << 15)

@@ -192,17 +192,35 @@ static bool inst_modifies_exec(const struct xs_gfx10_inst *in)
     return false;
 }
 
-static bool inst_is_cross_lane_or_mem(const struct xs_gfx10_inst *in)
+/* True when an EXEC update can activate lanes that were inactive before. A
+ * v_cmpx compare computes EXEC = EXEC & compare and can only remove lanes. */
+static bool inst_exec_may_widen(const struct xs_gfx10_inst *in)
+{
+    if ((in->enc == GFX10_ENC_VOPC || (in->enc == GFX10_ENC_VOP3 && in->op < 0x100u))
+            && (in->op & 0x10u))
+        return false;
+    if (in->enc == GFX10_ENC_SOP1
+            && (in->op == 0x24u || in->op == 0x3cu       /* s_and_saveexec */
+                || in->op == 0x37u || in->op == 0x44u   /* s_andn1_saveexec */
+                || in->op == 0x39u || in->op == 0x46u)) /* s_andn1_wrexec */
+        return false;
+    if (in->enc == GFX10_ENC_SOP2 && (in->op == 0x0eu || in->op == 0x0fu)
+            && (in->src0 == GFX10_OP_EXEC_LO || in->src1 == GFX10_OP_EXEC_LO))
+        return false;
+    return inst_modifies_exec(in);
+}
+
+/* Per-lane memory operations only read their own lane's VGPR values, so an
+ * EXEC-changing instruction already covers inactive-lane observation of them
+ * through live-out. Only explicit cross-lane transfers (DPP, DS permute/
+ * swizzle, lane moves/reads/writes, readfirstlane) can observe an inactive
+ * lane's retained value without an intervening EXEC change. */
+static bool inst_is_cross_lane(const struct xs_gfx10_inst *in)
 {
     if (in->dpp_mode) return true;
     switch (in->enc)
     {
-    case GFX10_ENC_MUBUF:
-    case GFX10_ENC_MTBUF:
-    case GFX10_ENC_MIMG:
     case GFX10_ENC_DS:
-    case GFX10_ENC_FLAT:
-    case GFX10_ENC_EXP:
         return true;
     case GFX10_ENC_VOP1:
         /* v_readfirstlane, v_movrel* */
@@ -215,6 +233,136 @@ static bool inst_is_cross_lane_or_mem(const struct xs_gfx10_inst *in)
     default:
         return false;
     }
+}
+
+static void vmask_set_ana(UINT64 v[4], UINT32 reg)
+{
+    if (reg < ANA_MAX_VGPRS) v[reg >> 6] |= 1ull << (reg & 63u);
+}
+
+/* Exact VGPR destination mask for memory/interpolation instructions. Returns false
+ * when the opcode can write VGPRs in a shape not modeled here; callers then stay
+ * conservative. Unmodeled store/invalidate forms that write no VGPR are also left
+ * unknown because the conservative flag has no emitted VGPR write to affect. */
+static bool inst_vgpr_dest_mask(const struct xs_gfx10_inst *in, UINT64 v[4])
+{
+    UINT32 base = 0, count = 0, k, n;
+
+    memset(v, 0, 4 * sizeof(*v));
+    switch (in->enc)
+    {
+    case GFX10_ENC_MUBUF:
+        if (in->op <= 3u)
+            count = in->op + 1u;
+        else if (in->op >= 0x80u && in->op <= 0x83u)
+        {
+            n = (in->op - 0x80u) + 1u;
+            count = (n + 1u) / 2u;
+        }
+        else if (in->op >= 0x08u && in->op <= 0x0bu)
+            count = 1u;
+        else if (in->op == 0x0cu)
+            count = 1u;
+        else if (in->op == 0x0du)
+            count = 2u;
+        else if (in->op == 0x0eu)
+            count = 4u;
+        else if (in->op == 0x0fu)
+            count = 3u;
+        else
+            return false;
+        base = in->vdata;
+        break;
+
+    case GFX10_ENC_MTBUF:
+        if (in->op <= 3u)
+            count = in->op + 1u;
+        else if (in->op >= 8u && in->op <= 11u)
+        {
+            n = (in->op - 8u) + 1u;
+            count = (n + 1u) / 2u;
+        }
+        else
+            return false;
+        base = in->vdata;
+        break;
+
+    case GFX10_ENC_MIMG:
+        if (in->op <= 5u || in->op == 0x80u
+                || (in->op >= 0x20u && in->op <= 0x3fu)
+                || (in->op >= 0x68u && in->op <= 0x6fu)
+                || (in->op >= 0xa2u && in->op <= 0xbbu)
+                || in->op == 0x0eu)
+        {
+            n = (UINT32)__builtin_popcount((unsigned)in->dmask);
+            count = (in->op != 0x0eu && in->d16) ? (n + 1u) / 2u : n;
+        }
+        else if (in->op == 0x60u)
+        {
+            n = (UINT32)__builtin_popcount((unsigned)in->dmask);
+            count = in->d16 ? (n + 1u) / 2u : n;
+        }
+        else if (in->op >= 0x40u && in->op <= 0x5fu)
+            count = in->d16 ? 2u : 4u;
+        else
+            return false;
+        base = in->vdata;
+        break;
+
+    case GFX10_ENC_DS:
+        base = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : 0u;
+        switch (in->op)
+        {
+        case 0x35u: case 0x36u: case 0x39u: case 0x3au: case 0x3bu: case 0x3cu:
+        case 0xa4u: case 0xa5u: case 0xa6u: case 0xa7u: case 0xb3u:
+            count = 1u;
+            break;
+        case 0x37u: case 0x38u: case 0x76u:
+            count = 2u;
+            break;
+        case 0x77u: case 0x78u: case 0xffu:
+            count = 4u;
+            break;
+        case 0xfeu:
+            count = 3u;
+            break;
+        default:
+            return false;
+        }
+        break;
+
+    case GFX10_ENC_FLAT:
+        base = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : 0u;
+        switch (in->op)
+        {
+        case 8: case 9: case 10: case 11: case 12: count = 1u; break;
+        case 13: count = 2u; break;
+        case 14: count = 4u; break;
+        case 15: count = 3u; break;
+        case 24: case 26: case 28: case 29: case 30: case 31: count = 0u; break;
+        default:
+            if (in->op >= 48 && in->op <= 64) count = in->glc ? 1u : 0u;
+            else if (in->op >= 80 && in->op <= 96) count = in->glc ? 2u : 0u;
+            else return false;
+            break;
+        }
+        break;
+
+    case GFX10_ENC_VINTRP:
+        if (in->dst < GFX10_OP_VGPR0) return false;
+        base = (UINT32)(in->dst - GFX10_OP_VGPR0);
+        if (in->op == 1u || in->op == 2u) count = 1u;
+        else if (in->op == 0u) count = 0u;
+        else return false;
+        break;
+
+    default:
+        return false;
+    }
+
+    for (k = 0; k < count; ++k)
+        vmask_set_ana(v, base + k);
+    return true;
 }
 
 /* Classify exact register uses and unconditional kills (defs) for one instruction.
@@ -667,6 +815,13 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool cs_ma
         mask_set_all(use);
         break;
     }
+
+    if (exec_all_active)
+    {
+        UINT64 dm[4];
+        if (inst_vgpr_dest_mask(in, dm))
+            for (k = 0; k < 4u; ++k) def->v[k] |= dm[k];
+    }
 }
 
 struct ana_exec_state
@@ -1080,6 +1235,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         bool allow_uniform_desc, struct xs_analysis *out)
 {
     struct xs_reg_live *bb_in = NULL, *bb_out = NULL, *bb_use = NULL, *bb_def = NULL;
+    struct xs_reg_live *obs_in = NULL, *obs_out = NULL, *obs_kill = NULL, *obs_trig = NULL;
     UINT64 (*u_s_var)[2] = NULL;
     bool *u_scc_var = NULL, *u_cf_div = NULL, *u_reached = NULL;
     struct ana_exec_state *ex_in = NULL, *ex_out = NULL;
@@ -1095,6 +1251,13 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     bb_in = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(struct xs_reg_live));
     bb_use = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(struct xs_reg_live));
     bb_def = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(struct xs_reg_live));
+    obs_in = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4u * num_bbs * sizeof(struct xs_reg_live));
+    if (obs_in)
+    {
+        obs_out = obs_in + num_bbs;
+        obs_kill = obs_out + num_bbs;
+        obs_trig = obs_kill + num_bbs;
+    }
     u_s_var = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(*u_s_var));
     u_scc_var = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
     u_cf_div = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
@@ -1103,13 +1266,14 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     ex_out = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(*ex_out));
     ex_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, num_bbs * sizeof(bool));
 
-    if (!out->inst_flags || !out->bb_live_out || !bb_in || !bb_use || !bb_def
+    if (!out->inst_flags || !out->bb_live_out || !bb_in || !bb_use || !bb_def || !obs_in
             || !u_s_var || !u_scc_var || !u_cf_div || !u_reached || !ex_in || !ex_out || !ex_reached)
     {
         xs_analysis_free(out);
         HeapFree(GetProcessHeap(), 0, bb_in);
         HeapFree(GetProcessHeap(), 0, bb_use);
         HeapFree(GetProcessHeap(), 0, bb_def);
+        HeapFree(GetProcessHeap(), 0, obs_in);
         HeapFree(GetProcessHeap(), 0, u_s_var);
         HeapFree(GetProcessHeap(), 0, u_scc_var);
         HeapFree(GetProcessHeap(), 0, u_cf_div);
@@ -1280,16 +1444,104 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         }
     }
 
+    /* Backward CFG dataflow for the VGPRs whose pre-write inactive-lane values can
+     * actually be observed later. Per block, obs_before = (obs_after & ~K) | T,
+     * where a bit is triggered only by a later EXEC modification (register live
+     * after it) or a cross-lane read, and killed by an all-lanes-active overwrite.
+     * Mere liveness or a same-lane read under unchanged EXEC does not observe
+     * inactive-lane values. */
+    for (b = 0; b < num_bbs; ++b)
+    {
+        struct xs_reg_live live = bb_out[b];
+        UINT64 k[4], t[4], live_after_v[4], trig[4];
+        UINT32 succ[2], nsucc, term_idx, end_i, j;
+
+        term_idx = ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
+        end_i = (term_idx < bb_end[b]) ? (term_idx + 1u) : bb_end[b];
+        memset(k, 0, sizeof(k));
+        memset(t, 0, sizeof(t));
+        for (i = end_i; i-- > bb_first[b];)
+        {
+            const struct xs_gfx10_inst *in = &insts[i];
+            struct xs_reg_live iu, id;
+            bool wscc, wvcc, wvgpr;
+            UINT16 csdst;
+            UINT32 vdst;
+            UINT8 fl = out->inst_flags[i];
+
+            inst_use_def(in, prog->wave32, cs_mask_mode, !!(fl & XS_INST_EXEC_ALL),
+                    &iu, &id, &wscc, &wvcc, &csdst, &wvgpr, &vdst);
+            for (j = 0; j < 4u; ++j)
+            {
+                live_after_v[j] = live.v[j];
+                trig[j] = 0;
+            }
+            if (inst_exec_may_widen(in))
+                for (j = 0; j < 4u; ++j) trig[j] |= live_after_v[j];
+            if (inst_is_cross_lane(in))
+                for (j = 0; j < 4u; ++j) trig[j] |= iu.v[j];
+            for (j = 0; j < 4u; ++j)
+            {
+                UINT64 kill = (fl & XS_INST_EXEC_ALL) ? id.v[j] : 0;
+                k[j] |= kill;
+                t[j] = (t[j] & ~kill) | trig[j];
+            }
+            live.s[0] = (live.s[0] & ~id.s[0]) | iu.s[0];
+            live.s[1] = (live.s[1] & ~id.s[1]) | iu.s[1];
+            live.v[0] = (live.v[0] & ~id.v[0]) | iu.v[0];
+            live.v[1] = (live.v[1] & ~id.v[1]) | iu.v[1];
+            live.v[2] = (live.v[2] & ~id.v[2]) | iu.v[2];
+            live.v[3] = (live.v[3] & ~id.v[3]) | iu.v[3];
+            live.spec = (live.spec & ~id.spec) | iu.spec;
+        }
+        for (j = 0; j < 4u; ++j)
+        {
+            obs_kill[b].v[j] = k[j];
+            obs_trig[b].v[j] = t[j];
+        }
+    }
+    for (iter = 0; iter < 512u; ++iter)
+    {
+        changed = false;
+        for (b = num_bbs; b-- > 0;)
+        {
+            UINT32 succ[2], nsucc, j;
+            UINT64 new_out[4], new_in[4];
+            memset(new_out, 0, sizeof(new_out));
+            ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
+            for (i = 0; i < nsucc; ++i)
+                for (j = 0; j < 4u; ++j) new_out[j] |= obs_in[succ[i]].v[j];
+            for (j = 0; j < 4u; ++j)
+                new_in[j] = (new_out[j] & ~obs_kill[b].v[j]) | obs_trig[b].v[j];
+            for (j = 0; j < 4u; ++j)
+            {
+                if (obs_out[b].v[j] != new_out[j] || obs_in[b].v[j] != new_in[j])
+                {
+                    obs_out[b].v[j] = new_out[j];
+                    obs_in[b].v[j] = new_in[j];
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    if (changed)
+    {
+        for (b = 0; b < num_bbs; ++b)
+        {
+            mask_set_all(&obs_out[b]);
+            mask_set_all(&obs_in[b]);
+        }
+    }
+
     /* Per-instruction backward walk within each block to compute XS_LIVE_SCC, XS_LIVE_VCC,
      * XS_LIVE_DST, and exact XS_LIVE_OLD_DST (whether inactive lanes can observe old VGPR). */
     for (b = 0; b < num_bbs; ++b)
     {
         UINT32 succ[2], nsucc, term_idx, end_i;
         struct xs_reg_live live = bb_out[b];
-        /* obs_v[0..3]: VGPRs whose pre-write inactive-lane value may be observed later
-         * (because live-out of BB, or live across an EXEC change, or read by cross-lane/mem op). */
         UINT64 obs_v[4];
-        memcpy(obs_v, bb_out[b].v, sizeof(obs_v));
+        memcpy(obs_v, obs_out[b].v, sizeof(obs_v));
         term_idx = ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
         end_i = (term_idx < bb_end[b]) ? (term_idx + 1u) : bb_end[b];
 
@@ -1300,6 +1552,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             bool wscc, wvcc, wvgpr;
             UINT16 csdst;
             UINT32 vdst;
+            UINT64 live_after_v[4];
             UINT8 fl = out->inst_flags[i];
 
             inst_use_def(in, prog->wave32, cs_mask_mode, !!(fl & XS_INST_EXEC_ALL),
@@ -1315,10 +1568,29 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             }
             else
             {
-                fl |= XS_LIVE_DST | XS_LIVE_OLD_DST;
+                UINT64 dm[4];
+                UINT32 k;
+                bool known = inst_vgpr_dest_mask(in, dm);
+
+                fl |= XS_LIVE_DST;
+                if (!known)
+                    fl |= XS_LIVE_OLD_DST;
+                else if (!(fl & XS_INST_EXEC_ALL))
+                {
+                    for (k = 0; k < 4u; ++k)
+                        if (dm[k] & obs_v[k])
+                        {
+                            fl |= XS_LIVE_OLD_DST;
+                            break;
+                        }
+                }
             }
             out->inst_flags[i] = fl;
 
+            live_after_v[0] = live.v[0];
+            live_after_v[1] = live.v[1];
+            live_after_v[2] = live.v[2];
+            live_after_v[3] = live.v[3];
             /* Update live = (live & ~id) | iu */
             live.s[0] = (live.s[0] & ~id.s[0]) | iu.s[0];
             live.s[1] = (live.s[1] & ~id.s[1]) | iu.s[1];
@@ -1330,7 +1602,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
 
             /* Update obs_v for inactive-lane observation safety:
              * - If EXEC changes here, any currently live VGPR may be observed by newly-active lanes.
-             * - If this instruction is cross-lane or memory/export, any VGPR it reads is observable.
+             * - If this instruction is cross-lane, any VGPR it reads is observable.
              * - If all lanes are active and unconditionally overwrite vdst, clear obs_v[vdst]. */
             if (fl & XS_INST_EXEC_ALL)
             {
@@ -1339,14 +1611,14 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                 obs_v[2] &= ~id.v[2];
                 obs_v[3] &= ~id.v[3];
             }
-            if (inst_modifies_exec(in))
+            if (inst_exec_may_widen(in))
             {
-                obs_v[0] |= live.v[0];
-                obs_v[1] |= live.v[1];
-                obs_v[2] |= live.v[2];
-                obs_v[3] |= live.v[3];
+                obs_v[0] |= live_after_v[0];
+                obs_v[1] |= live_after_v[1];
+                obs_v[2] |= live_after_v[2];
+                obs_v[3] |= live_after_v[3];
             }
-            else if (inst_is_cross_lane_or_mem(in))
+            if (inst_is_cross_lane(in))
             {
                 obs_v[0] |= iu.v[0];
                 obs_v[1] |= iu.v[1];
@@ -1847,6 +2119,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     HeapFree(GetProcessHeap(), 0, bb_in);
     HeapFree(GetProcessHeap(), 0, bb_use);
     HeapFree(GetProcessHeap(), 0, bb_def);
+    HeapFree(GetProcessHeap(), 0, obs_in);
     HeapFree(GetProcessHeap(), 0, u_s_var);
     HeapFree(GetProcessHeap(), 0, u_scc_var);
     HeapFree(GetProcessHeap(), 0, u_cf_div);

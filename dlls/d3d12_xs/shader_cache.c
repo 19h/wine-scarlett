@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x585343b4u /* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering, hot helper outlining, PS/VS/CS forward branches, wider deferred lane masks incl. mesh/folded-wave64 integer and float writes, three-round pure-arm/switch if-conversion with large-arm gating, scalar retention and load/image/SDWA/DS/FLAT/VOP3C/readfirstlane/VINTRP deferral of lane-local VGPR merges, expanded lane-local opcode set incl. VOP2 pack/f16/co-issue carry and partial-bool-type switch support, entry-block lane mask for compute mask tests, raw VOP1 float-to-int conversion, shared buffer-coordinate dword shifts, wrap-safe ALU shift distribution. */
+#define SHADER_CACHE_VERSION 0x585343bau /* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering, hot helper outlining, PS/VS/CS forward branches, wider deferred lane masks incl. mesh/folded-wave64 integer and float writes, three-round pure-arm/switch if-conversion with large-arm gating, scalar retention and load/image/SDWA/DS/FLAT/VOP3C/readfirstlane/VINTRP deferral of lane-local VGPR merges, expanded lane-local opcode set incl. VOP2 pack/f16/co-issue carry and partial-bool-type switch support, entry-block lane mask for compute mask tests, raw VOP1 float-to-int conversion, shared buffer-coordinate dword shifts, wrap-safe ALU shift distribution, default all-stage KHR ballot lowering, observed old-destination liveness with cmpx/saveexec narrowing, bitcast-aware nested-select arm combining gated on block-local condition reuse, select-operand factoring across private same-op select arms, shared-condition select folding and same-condition wrapped-arm collapse, single-use AND/OR nested-select folding, guarded nested-select condition implication, dynamic image copies and scalar mask provenance, single-use non-mesh nested-select arm combining, generic folded-wave64 compute loop form. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */
@@ -338,6 +338,76 @@ volatile LONG   xs_shader_stat_failed;
 volatile LONG   xs_shader_stat_unhandled;
 volatile LONG64 xs_shader_stat_spv_bytes;
 
+/* Cache keys are canonical lowercase hex. A DOS miss or CREATE_NEW in a
+ * large cache otherwise walks the directory looking for case variants and
+ * short names. Use Wine's exact Unix namespace only for the same directory
+ * and only if all existing entries can still be found that way. */
+static void cache_exact_dir(void)
+{
+    static const WCHAR prefix[] = L"\\\\?\\unix";
+    BY_HANDLE_FILE_INFORMATION original, exact;
+    WCHAR path[MAX_PATH], candidate[CACHE_DIR_CHARS], *p;
+    WIN32_FIND_DATAW data;
+    HANDLE dir, search;
+    char *name;
+    int len;
+
+    if (!(name = wine_get_unix_file_name(g_cache_dir))) return;
+    wcscpy(candidate, prefix);
+    len = MultiByteToWideChar(CP_UNIXCP, 0, name, -1, candidate + ARRAY_SIZE(prefix) - 1,
+            ARRAY_SIZE(candidate) - ARRAY_SIZE(prefix) + 1);
+    HeapFree(GetProcessHeap(), 0, name);
+    p = candidate + ARRAY_SIZE(prefix) - 1;
+    if (!len || *p != '/' || wcschr(p, '\\')) return;
+    for (; *p; ++p) if (*p == '/') *p = '\\';
+    if (p[-1] == '\\') *--p = 0;
+
+    dir = CreateFileW(g_cache_dir, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return;
+    if (!GetFileInformationByHandle(dir, &original))
+    {
+        CloseHandle(dir);
+        return;
+    }
+    CloseHandle(dir);
+    dir = CreateFileW(candidate, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return;
+    if (!GetFileInformationByHandle(dir, &exact))
+    {
+        CloseHandle(dir);
+        return;
+    }
+    CloseHandle(dir);
+    if (original.dwVolumeSerialNumber != exact.dwVolumeSerialNumber
+            || original.nFileIndexLow != exact.nFileIndexLow || original.nFileIndexHigh != exact.nFileIndexHigh)
+        return;
+
+    swprintf(path, ARRAY_SIZE(path), L"%ls\\*.spv", g_cache_dir);
+    search = FindFirstFileW(path, &data);
+    if (search == INVALID_HANDLE_VALUE)
+    {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return;
+    }
+    else
+    {
+        DWORD error;
+        do
+        {
+            if (wcspbrk(data.cFileName, L"ABCDEFSPV"))
+            {
+                FindClose(search);
+                return;
+            }
+        } while (FindNextFileW(search, &data));
+        error = GetLastError();
+        FindClose(search);
+        if (error != ERROR_NO_MORE_FILES) return;
+    }
+    wcscpy(g_cache_dir, candidate);
+}
+
 static void ensure_cache_init(void)
 {
     if (InterlockedCompareExchange(&g_cache_init, 1, 0) == 0)
@@ -368,6 +438,7 @@ static void ensure_cache_init(void)
         if (!g_cache_dir_ready && getenv("XS_SHADER_CACHE_DIR"))
             WARN("Cannot use XS_SHADER_CACHE_DIR, caching shaders in memory only.\n");
         init_preload_indices();
+        if (g_cache_dir_ready) cache_exact_dir();
         InterlockedExchange(&g_cache_init, 2);
     }
     else

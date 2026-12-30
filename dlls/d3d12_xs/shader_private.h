@@ -401,6 +401,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         UINT32 num_bbs, bool cs_mask_mode, bool exec_init_partial, bool ever_modifies_exec,
         bool allow_uniform_desc, struct xs_analysis *out);
 void xs_analysis_free(struct xs_analysis *a);
+bool inst_modifies_exec(const struct xs_gfx10_inst *in);
 
 /* True when the waves of a mesh group share nothing but the allocation request at insts[alloc], and only the
  * group's thread 0 makes that request (or withdraws it, up to insts[last_dummy]). */

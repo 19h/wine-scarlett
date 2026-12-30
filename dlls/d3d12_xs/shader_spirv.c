@@ -662,6 +662,8 @@ struct spv_ctx
     bool opt_all_stage_fp16;
     bool opt_all_stage_wide_srv;
     bool opt_cfg_forward;
+    bool opt_structured;
+    bool opt_soft_cap;
     bool opt_direct_latch;
     bool opt_dl_w64;
     bool opt_dl_noncs;
@@ -21470,7 +21472,7 @@ static UINT32 cfg_loop_const_trips(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
 {
     UINT32 succ[2], nsucc, t, pre = 0, step = 0, v = 0, n, trips = 0, *pending;
     const struct xs_gfx10_inst *br;
-    struct loop_counter lc;
+    struct loop_counter lc = {0};
     struct loop_bb_val *st;
 
     t = cfg_block_succs(cfg, R, succ, &nsucc);
@@ -21504,6 +21506,115 @@ static UINT32 cfg_loop_const_trips(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
     }
     HeapFree(GetProcessHeap(), 0, st);
     return trips;
+}
+
+/* What scalar registers have to do with the first active lane of a pass. */
+struct first_lane
+{
+    UINT32 value[MAX_SGPRS];           /* VGPR whose value in that lane the register holds, 0 for none */
+    bool   mask[GFX10_OP_VCC_HI + 1u]; /* the lane mask that starts at the register has the lane */
+};
+
+static bool first_lane_in_mask(const struct first_lane *fl, UINT32 op)
+{
+    return op == GFX10_OP_EXEC_LO || (op <= GFX10_OP_VCC_LO && fl->mask[op]);
+}
+
+/* Whether an instruction compares each lane with the value of the first one. */
+static bool first_lane_compare(const struct first_lane *fl, const struct xs_gfx10_inst *in)
+{
+    UINT32 op = in->op & ~0x10u, s, v, k;
+
+    if ((in->enc != GFX10_ENC_VOPC && (in->enc != GFX10_ENC_VOP3 || in->op >= 0x100u)) || in->dpp_mode || in->sdwa_valid
+            || (op != 0x82u && op != 0xc2u && op != 0xa2u && op != 0xe2u)) /* v_cmp_eq_i32, u32, i64, u64 */
+        return false;
+    s = min(in->src0, in->src1);
+    v = max(in->src0, in->src1);
+    for (k = 0; k <= !!(op & 0x20u); ++k)
+        if (v < GFX10_OP_VGPR0 || s + k >= MAX_SGPRS || fl->value[s + k] != v + k) return false;
+    return true;
+}
+
+static void first_lane_forget(struct first_lane *fl, const struct xs_gfx10_inst *in, bool wave32)
+{
+    /* These leave a carry in VCC without naming it. */
+    bool carry = in->enc == GFX10_ENC_VOP2 && in->op >= 0x28u && in->op <= 0x2au;
+    UINT32 r;
+
+    for (r = 0; r < ARRAY_SIZE(fl->value); ++r)
+        if (fl->value[r] && (lane_scalar_write(in, r) || (lane_writes(in, fl->value[r]) & 1u))) fl->value[r] = 0;
+    for (r = 0; r < ARRAY_SIZE(fl->mask); ++r)
+        if (fl->mask[r] && (lane_scalar_write(in, r) || (!wave32 && lane_scalar_write(in, r + 1u)) || in->sdwa_valid
+                || (carry && r + !wave32 >= GFX10_OP_VCC_LO))) fl->mask[r] = false;
+}
+
+/* Whether block b, a loop of its own, is done with at least one lane for good in each pass, and so ends. These are the
+ * loops in which lanes take turns by value:
+ *   v_readfirstlane_b32 s, v                  v_readfirstlane_b32 s, v
+ *   v_cmpx_eq_u32 exec, s, v                  v_cmp_eq_u32 mask, s, v
+ *   ...                                       s_and_saveexec_b32 left, mask
+ *   s_andn2_wrexec_b32 left, left             ...
+ *   s_cbranch_execnz b                        s_xor_b32 exec, exec, left
+ *                                             s_cbranch_execnz b
+ * EXEC is what is left at the start of every pass but the first, and has some lane. The first of them finds its own
+ * value in s, so it is in every mask that comes from such comparisons and always among the lanes that go. */
+static bool cfg_loop_retires_lanes(const struct spv_cfg_ctx *cfg, UINT32 b, bool wave32)
+{
+    const struct xs_gfx10_inst *insts = cfg->insts, *in;
+    UINT32 first = cfg->bb_first_inst[b], end = cfg->bb_end_inst[b], i, left;
+    struct first_lane fl = {{0}};
+    bool saved;
+
+    if (end < first + 2u) return false;
+    in = &insts[--end];
+    if (in->enc != GFX10_ENC_SOPP || in->op != 0x09u) return false; /* s_cbranch_execnz */
+    do in = &insts[--end];
+    while (end > first && in->enc == GFX10_ENC_SOPP && (in->op == 0x00u || in->op == 0x0cu)); /* s_nop, s_waitcnt */
+
+    if (in->enc == GFX10_ENC_SOP1 && in->op == (wave32 ? 0x47u : 0x3au) && in->dst == in->src0) /* s_andn2_wrexec */
+    {
+        left = in->dst;
+        saved = true;
+    }
+    else if (in->enc == GFX10_ENC_SOP2 && in->dst == GFX10_OP_EXEC_LO && in->op == (wave32 ? 0x12u : 0x13u) /* s_xor */
+            && (in->src0 == GFX10_OP_EXEC_LO || in->src1 == GFX10_OP_EXEC_LO))
+    {
+        left = in->src0 == GFX10_OP_EXEC_LO ? in->src1 : in->src0;
+        saved = false;
+    }
+    else return false;
+    if (left + !wave32 >= MAX_SGPRS) return false;
+
+    for (i = first; i < end; ++i)
+    {
+        bool has, save;
+
+        in = &insts[i];
+        if (in->enc == GFX10_ENC_UNKNOWN) return false;
+        save = in->enc == GFX10_ENC_SOP1 && in->op == (wave32 ? 0x3cu : 0x24u); /* s_and_saveexec */
+        if (save) has = first_lane_in_mask(&fl, in->src0);
+        else if (in->enc == GFX10_ENC_SOP2 && in->op == (wave32 ? 0x0eu : 0x0fu)) /* s_and */
+            has = first_lane_in_mask(&fl, in->src0) && first_lane_in_mask(&fl, in->src1);
+        else has = first_lane_compare(&fl, in);
+
+        if (lane_scalar_write(in, left) || (!wave32 && lane_scalar_write(in, left + 1u)))
+        {
+            /* For what is left it has to be the EXEC that the narrowing starts from. */
+            if (saved || !save || in->dst != left) return false;
+            saved = true;
+        }
+        if (inst_modifies_exec(in) && !(has && (save || in->enc == GFX10_ENC_VOPC || in->enc == GFX10_ENC_VOP3))) return false;
+
+        first_lane_forget(&fl, in, wave32);
+        if ((in->enc == GFX10_ENC_VOP1 && in->op == 0x02u) || (in->enc == GFX10_ENC_VOP3 && in->op == 0x182u))
+        {
+            /* v_readfirstlane_b32 */
+            if (!in->dpp_mode && !in->sdwa_valid && in->src0 >= GFX10_OP_VGPR0 && in->dst - GFX10_OP_VGPR0 < MAX_SGPRS)
+                fl.value[in->dst - GFX10_OP_VGPR0] = in->src0;
+        }
+        else if (has && in->dst <= GFX10_OP_VCC_LO) fl.mask[in->dst] = true;
+    }
+    return saved;
 }
 
 /* Pass cap of the loop over span [L, R] at nesting depth 'depth': the stage cap, or the loop's own constant trip
@@ -22353,6 +22464,1123 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         HeapFree(GetProcessHeap(), 0, spans);
 }
 
+/* ---- Structured control flow ----
+ * Compiled programs have reducible control flow in which almost every join closes the branch that opened it. This
+ * emits it along the dominator tree: a block, what only that block leads to, then the joins below it in order. An
+ * edge that does not simply run into the code that follows leaves the construct around it as "break" and "continue"
+ * do. A join that needs such an edge is the merge block of a switch without cases around the code before it. An
+ * edge that has to leave two constructs at once sets a flag, which the merge block of the inner one tests. No block
+ * has to ask where the program is, unlike in emit_cfg_region, which remains for what this does not cover.
+ *
+ * All lanes of a wave take a branch together, so none of these constructs diverges. */
+#define FLOW_NONE        ~0u
+#define FLOW_MAX_BLOCKS  4096u
+#define FLOW_MAX_PENDING 8u
+#define FLOW_MAX_DEPTH   256u
+
+struct flow_edges
+{
+    UINT32 targets[FLOW_MAX_PENDING];
+    UINT32 count;
+};
+
+struct flow_block
+{
+    UINT32 order;    /* position in reverse postorder, FLOW_NONE if never reached */
+    UINT32 idom;
+    UINT32 child;    /* first block this one immediately dominates; the others follow through sibling, in order */
+    UINT32 sibling;
+    UINT32 loop;     /* header of the innermost loop around the block, the block itself for a header */
+    UINT32 outer;    /* header only: the loop around this loop */
+    UINT32 latch;    /* header only: last block that branches back */
+    UINT32 cap;      /* header only: passes before the loop is ended, 0 for no limit */
+    UINT32 cap_exit; /* header only: the block that does so by its own branch, see flow_soft_cap, or FLOW_NONE */
+    UINT32 iter_var; /* header only: counts the passes */
+    bool   nested;   /* header only: there is a loop around it or in it */
+    UINT32 entries;  /* edges from blocks earlier in the order */
+    UINT32 flag_var;
+    bool   header;
+    bool   wanted;   /* some edge has to leave a construct in front of this block to get here */
+    bool   wrapped;  /* and since this round of the plan there is one */
+    bool   falls;    /* the code of the blocks this one dominates can run into what follows */
+    struct flow_edges join_edges; /* edges that leave the construct before this join for something further on */
+    struct flow_edges loop_edges; /* the same for the loop this block is the header of */
+};
+
+struct flow_scope
+{
+    struct flow_scope *outer;
+    UINT32 target;   /* the block behind the construct */
+    UINT32 header;   /* FLOW_NONE unless the construct is a loop */
+    UINT32 merge, cont;
+    bool   left;     /* some edge goes to the merge block */
+};
+
+struct flow
+{
+    struct spv_ctx *c;
+    const struct spv_cfg_ctx *cfg;
+    struct flow_block *blocks;
+    UINT32 *list;    /* joins of the blocks being emitted */
+    UINT32 list_count;
+    UINT32 exit;     /* index of the block that stands for the end of the program */
+    UINT32 sized_var; /* set once a mesh wave has sized its outputs, 0 if none can end before that */
+    UINT32 spent_var; /* set once a nested loop got to its soft cap, 0 if there is none */
+    UINT32 depth;
+    UINT32 loop_depth;
+    bool   plan;     /* find the constructs and flags, emit nothing */
+    bool   again;    /* the plan needs another construct */
+    bool   failed;
+};
+
+static void flow_label(struct flow *f, UINT32 label)
+{
+    if (f->plan) return;
+    spv_op(&f->c->sec_body, SpvOpLabel, 2); spv_put(&f->c->sec_body, label);
+}
+
+static void flow_goto(struct flow *f, UINT32 label)
+{
+    if (f->plan) return;
+    spv_op(&f->c->sec_body, SpvOpBranch, 2); spv_put(&f->c->sec_body, label);
+}
+
+static void flow_select(struct flow *f, UINT32 cond, UINT32 yes, UINT32 no, UINT32 merge)
+{
+    struct spv_buf *body = &f->c->sec_body;
+
+    if (f->plan) return;
+    spv_op(body, SpvOpSelectionMerge, 3);
+    spv_put(body, merge); spv_put(body, SpvSelectionControlMaskNone);
+    spv_op(body, SpvOpBranchConditional, 4);
+    spv_put(body, cond); spv_put(body, yes); spv_put(body, no);
+}
+
+static UINT32 flow_new_label(struct flow *f)
+{
+    return f->plan ? 0 : alloc_id(f->c);
+}
+
+/* Successors of block b as emit_cfg_block follows them, the branch target first. */
+static UINT32 flow_succs(const struct flow *f, UINT32 b, UINT32 succ[2])
+{
+    const struct spv_cfg_ctx *cfg = f->cfg;
+    UINT32 i;
+
+    if (b == f->exit) return 0;
+    for (i = cfg->bb_first_inst[b]; i < cfg->bb_end_inst[b]; ++i)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+        if (in->enc != GFX10_ENC_SOPP) continue;
+        if (in->op == 0x01u || in->op == 0x1fu || in->op == 0x1bu || in->op == 0x1eu)
+        {
+            succ[0] = f->exit;
+            return 1;
+        }
+        if (in->op == 0x02u || (in->op >= 0x04u && in->op <= 0x09u))
+        {
+            INT32 pc = branch_target(in);
+            int target = pc >= 0 ? find_block_by_pc(cfg->bb_pcs, cfg->num_bbs, (UINT32)pc) : -1;
+
+            succ[0] = target >= 0 ? (UINT32)target : f->exit;
+            if (in->op == 0x02u) return 1;
+            succ[1] = b + 1;
+            return succ[0] == succ[1] ? 1 : 2;
+        }
+    }
+    succ[0] = b + 1; /* the exit behind the last block */
+    return 1;
+}
+
+static bool flow_in_loop(const struct flow *f, UINT32 b, UINT32 header)
+{
+    UINT32 loop;
+
+    for (loop = f->blocks[b].loop; loop != FLOW_NONE; loop = f->blocks[loop].outer)
+        if (loop == header) return true;
+    return false;
+}
+
+static bool flow_dominates(const struct flow *f, UINT32 a, UINT32 b)
+{
+    while (f->blocks[b].order > f->blocks[a].order) b = f->blocks[b].idom;
+    return a == b;
+}
+
+/* Order, dominators and loops. False if a loop has a second entry. */
+static bool flow_build(struct flow *f)
+{
+    UINT32 count = f->exit + 1, top = 0, reached, i, j, n, succ[2];
+    UINT32 *order, *stack, *first, *preds, *next;
+    struct flow_block *blocks = f->blocks;
+    bool changed = true, ok = false;
+
+    if (!(order = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * 7 * sizeof(*order)))) return false;
+    stack = order + count;
+    next = stack + count;
+    first = next + count;
+    preds = first + count + 1; /* two edges a block at most */
+
+    for (i = 0; i < count; ++i)
+        blocks[i].order = blocks[i].idom = blocks[i].child = blocks[i].sibling = blocks[i].loop
+                = blocks[i].outer = blocks[i].latch = FLOW_NONE;
+
+    /* Visit the branch target first, which leaves the block that follows in the program next in the order. */
+    reached = count;
+    blocks[0].order = 0;
+    stack[top++] = 0;
+    while (top)
+    {
+        UINT32 b = stack[top - 1];
+
+        n = flow_succs(f, b, succ);
+        if (next[b] < n)
+        {
+            UINT32 s = succ[next[b]++];
+
+            if (blocks[s].order != FLOW_NONE) continue;
+            blocks[s].order = 0;
+            stack[top++] = s;
+        }
+        else
+        {
+            order[--reached] = b;
+            --top;
+        }
+    }
+    for (i = reached; i < count; ++i) blocks[order[i]].order = i - reached;
+    if (blocks[f->exit].order == FLOW_NONE) goto done;
+
+    for (i = reached; i < count; ++i)
+        for (n = flow_succs(f, order[i], succ), j = 0; j < n; ++j) ++first[succ[j] + 1];
+    for (i = 0; i < count; ++i) first[i + 1] += first[i];
+    memset(next, 0, count * sizeof(*next));
+    for (i = reached; i < count; ++i)
+        for (n = flow_succs(f, order[i], succ), j = 0; j < n; ++j)
+            preds[first[succ[j]] + next[succ[j]]++] = order[i];
+
+    blocks[0].idom = 0;
+    while (changed)
+    {
+        changed = false;
+        for (i = reached + 1; i < count; ++i)
+        {
+            UINT32 b = order[i], idom = FLOW_NONE;
+
+            for (j = first[b]; j < first[b + 1]; ++j)
+            {
+                UINT32 p = preds[j];
+
+                if (blocks[p].idom == FLOW_NONE) continue;
+                if (idom == FLOW_NONE) idom = p;
+                while (idom != p)
+                {
+                    if (blocks[p].order > blocks[idom].order) p = blocks[p].idom;
+                    else idom = blocks[idom].idom;
+                }
+            }
+            if (blocks[b].idom == idom) continue;
+            blocks[b].idom = idom;
+            changed = true;
+        }
+    }
+    for (i = count; --i > reached;)
+    {
+        UINT32 b = order[i], idom = blocks[b].idom;
+
+        blocks[b].sibling = blocks[idom].child;
+        blocks[idom].child = b;
+    }
+
+    for (i = reached; i < count; ++i)
+    {
+        UINT32 b = order[i];
+
+        for (j = first[b]; j < first[b + 1]; ++j)
+        {
+            UINT32 p = preds[j];
+
+            if (blocks[p].order < blocks[b].order)
+            {
+                ++blocks[b].entries;
+                continue;
+            }
+            if (!flow_dominates(f, b, p)) goto done;
+            blocks[b].header = true;
+            if (blocks[b].latch == FLOW_NONE || blocks[b].latch < p) blocks[b].latch = p;
+        }
+        if (!blocks[b].header) continue;
+
+        /* The headers of the loops around this one come earlier in the order. */
+        blocks[b].outer = blocks[b].loop;
+        blocks[b].loop = b;
+        stack[0] = b;
+        for (top = 1; top;)
+        {
+            UINT32 q = stack[--top];
+
+            for (j = first[q]; j < first[q + 1]; ++j)
+            {
+                UINT32 p = preds[j];
+
+                if (blocks[p].loop == b || (q == b && blocks[p].order < blocks[b].order)) continue;
+                blocks[p].loop = b;
+                stack[top++] = p;
+            }
+        }
+    }
+    ok = true;
+done:
+    HeapFree(GetProcessHeap(), 0, order);
+    return ok;
+}
+
+static void flow_store_flag(struct flow *f, UINT32 target, bool set)
+{
+    struct flow_block *b = &f->blocks[target];
+
+    if (f->plan) return;
+    if (!b->flag_var) b->flag_var = alloc_fn_var(f->c, f->c->t_ptr_fn_bool, f->c->c_false);
+    emit_store(f->c, b->flag_var, set ? f->c->c_true : f->c->c_false);
+}
+
+static struct flow_edges *flow_scope_edges(struct flow *f, const struct flow_scope *scope)
+{
+    return scope->header != FLOW_NONE ? &f->blocks[scope->header].loop_edges : &f->blocks[scope->target].join_edges;
+}
+
+/* The label that takes control to block t from directly inside scope, or 0. */
+static UINT32 flow_exit_label(struct flow_scope *scope, UINT32 t)
+{
+    if (!scope) return 0;
+    if (scope->target == t)
+    {
+        scope->left = true;
+        return scope->merge;
+    }
+    return scope->header == t ? scope->cont : 0;
+}
+
+/* Go to block t, which is not what follows. */
+static void flow_jump(struct flow *f, UINT32 t, struct flow_scope *scope)
+{
+    struct flow_edges *edges;
+    struct flow_scope *s;
+    UINT32 i;
+
+    if (scope && (scope->target == t || scope->header == t))
+    {
+        flow_goto(f, flow_exit_label(scope, t));
+        return;
+    }
+    if (t == f->exit && f->c->prog->stage == XS_STAGE_CS)
+    {
+        /* Nothing follows the program, and no other subgroup waits for this one (emit_structured_cfg). */
+        if (!f->plan) spv_op(&f->c->sec_body, SpvOpReturn, 1);
+        return;
+    }
+    for (s = scope; s; s = s->outer)
+        if (s->target == t || s->header == t) break;
+    if (!s)
+    {
+        if (!f->plan || f->blocks[t].wrapped) f->failed = true;
+        f->blocks[t].wanted = f->again = true;
+        return;
+    }
+    edges = flow_scope_edges(f, scope);
+    for (i = 0; i < edges->count && edges->targets[i] != t; ++i) ;
+    if (i == edges->count)
+    {
+        if (!f->plan || i == FLOW_MAX_PENDING)
+        {
+            f->failed = true;
+            return;
+        }
+        edges->targets[edges->count++] = t;
+    }
+    flow_store_flag(f, t, true);
+    scope->left = true;
+    flow_goto(f, scope->merge);
+}
+
+/* Behind a construct: send on the edges that want to go further. */
+static void flow_forward(struct flow *f, const struct flow_edges *edges, struct flow_scope *scope)
+{
+    UINT32 i;
+
+    for (i = 0; i < edges->count; ++i)
+    {
+        UINT32 t = edges->targets[i], stay = flow_new_label(f), go = flow_exit_label(scope, t), cond = 0;
+        bool direct = go != 0;
+
+        if (!direct) go = flow_new_label(f);
+        if (!f->plan) cond = emit_load(f->c, f->c->t_bool, f->blocks[t].flag_var);
+        flow_select(f, cond, go, stay, stay);
+        if (!direct)
+        {
+            flow_label(f, go);
+            flow_jump(f, t, scope);
+        }
+        flow_label(f, stay);
+    }
+}
+
+static void flow_reset_flags(struct flow *f, const struct flow_edges *edges)
+{
+    UINT32 i;
+
+    for (i = 0; i < edges->count; ++i) flow_store_flag(f, edges->targets[i], false);
+}
+
+static bool flow_node(struct flow *f, UINT32 x, bool inner, UINT32 follow, struct flow_scope *scope);
+
+/* The loop with header x, up to the block behind it. */
+static bool flow_loop(struct flow *f, UINT32 x, UINT32 follow, struct flow_scope *outer)
+{
+    struct flow_block *b = &f->blocks[x];
+    struct flow_scope scope = {outer, follow, x};
+    UINT32 head = flow_new_label(f), body = flow_new_label(f);
+    struct spv_ctx *c = f->c;
+    bool falls;
+
+    /* What follows a way out of a loop can end up in there, so this may be deeper than the loops are nested. */
+    if (f->loop_depth >= ARRAY_SIZE(c->loop_iter_var))
+    {
+        f->failed = true;
+        return false;
+    }
+    scope.merge = flow_new_label(f);
+    scope.cont = flow_new_label(f);
+    if (f->plan) b->loop_edges.count = 0;
+    else
+    {
+        c->num_loops++;
+        flow_reset_flags(f, &b->loop_edges);
+        if (b->cap)
+        {
+            if (!c->loop_iter_var[f->loop_depth])
+                c->loop_iter_var[f->loop_depth] = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            b->iter_var = c->loop_iter_var[f->loop_depth];
+            emit_store(c, b->iter_var, const_u32(c, 0));
+        }
+        flow_goto(f, head);
+        flow_label(f, head);
+        spv_op(&c->sec_body, SpvOpLoopMerge, 4);
+        spv_put(&c->sec_body, scope.merge); spv_put(&c->sec_body, scope.cont);
+        spv_put(&c->sec_body, SpvLoopControlMaskNone);
+        flow_goto(f, body);
+        flow_label(f, body);
+    }
+    if (b->cap && b->cap_exit == FLOW_NONE)
+    {
+        /* At the cap the program did not leave the loop. What the lanes hold is half a result, so they leave the
+         * program without writing it, and a pixel is discarded. */
+        UINT32 run = flow_new_label(f), stop = flow_new_label(f), cond = 0;
+
+        if (!f->plan)
+        {
+            UINT32 iter = emit_load(c, c->t_u32, b->iter_var);
+
+            cond = emit_binop(c, SpvOpULessThan, c->t_bool, iter, const_u32(c, b->cap));
+            emit_store(c, b->iter_var, emit_binop(c, SpvOpIAdd, c->t_u32, iter, const_u32(c, 1)));
+        }
+        flow_select(f, cond, run, stop, run);
+        flow_label(f, stop);
+        if (c->prog->stage == XS_STAGE_PS && c->ps_can_kill)
+        {
+            if (!f->plan) spv_op(&c->sec_body, SpvOpKill, 1);
+        }
+        else
+        {
+            if (!f->plan && c->cs_mask_mode)
+            {
+                emit_store(c, c->exec_lo_var, const_u32(c, 0));
+                emit_store(c, c->exec_hi_var, const_u32(c, 0));
+            }
+            else if (!f->plan)
+                emit_store(c, c->exec_var, c->c_false);
+            flow_jump(f, f->exit, &scope);
+        }
+        flow_label(f, run);
+    }
+
+    ++f->loop_depth;
+    c->cur_loop_depth++;
+    falls = flow_node(f, x, true, x, &scope);
+    c->cur_loop_depth--;
+    --f->loop_depth;
+    if (falls) flow_goto(f, scope.cont);
+    flow_label(f, scope.cont);
+    flow_goto(f, head);
+    flow_label(f, scope.merge);
+    if (!scope.left)
+    {
+        if (!f->plan) spv_op(&c->sec_body, SpvOpUnreachable, 1);
+        return false;
+    }
+    flow_forward(f, &b->loop_edges, outer);
+    return true;
+}
+
+/* Leave block x, whose branch condition is cond. Returns the block to go on with in the same place, or FLOW_NONE
+ * after setting falls to whether control runs into what follows. */
+static UINT32 flow_branch(struct flow *f, UINT32 x, UINT32 cond, UINT32 follow, struct flow_scope *scope, bool *falls)
+{
+    enum { FALL, INSIDE, JUMP } kind[2];
+    UINT32 succ[2], n = flow_succs(f, x, succ), i, arm, merge, labels[2];
+
+    for (i = 0; i < n; ++i)
+    {
+        const struct flow_block *s = &f->blocks[succ[i]];
+
+        if (succ[i] == follow) kind[i] = FALL;
+        else if (s->entries == 1 && s->order > f->blocks[x].order && succ[i] != f->exit
+                && (!f->blocks[x].header || flow_in_loop(f, succ[i], x))) kind[i] = INSIDE;
+        else kind[i] = JUMP;
+    }
+
+    *falls = false;
+    if (n == 1)
+    {
+        if (kind[0] == INSIDE) return succ[0];
+        if (kind[0] == JUMP) flow_jump(f, succ[0], scope);
+        else *falls = true;
+        return FLOW_NONE;
+    }
+
+    merge = flow_new_label(f);
+    if (kind[0] == JUMP || kind[1] == JUMP)
+    {
+        UINT32 label;
+
+        arm = kind[0] != JUMP;
+        if ((label = flow_exit_label(scope, succ[arm])))
+            flow_select(f, cond, arm ? merge : label, arm ? label : merge, merge);
+        else
+        {
+            label = flow_new_label(f);
+            flow_select(f, cond, arm ? merge : label, arm ? label : merge, merge);
+            flow_label(f, label);
+            flow_jump(f, succ[arm], scope);
+        }
+        flow_label(f, merge);
+        if (kind[!arm] == INSIDE) return succ[!arm];
+        if (kind[!arm] == JUMP) flow_jump(f, succ[!arm], scope);
+        else *falls = true;
+        return FLOW_NONE;
+    }
+
+    if (kind[0] == INSIDE && kind[1] == INSIDE)
+    {
+        if (f->plan)
+        {
+            f->blocks[succ[0]].falls = flow_node(f, succ[0], false, follow, scope);
+            f->blocks[succ[1]].falls = flow_node(f, succ[1], false, follow, scope);
+            *falls = f->blocks[succ[0]].falls || f->blocks[succ[1]].falls;
+            return FLOW_NONE;
+        }
+        if (f->blocks[succ[0]].falls && f->blocks[succ[1]].falls)
+        {
+            labels[0] = flow_new_label(f);
+            labels[1] = flow_new_label(f);
+            flow_select(f, cond, labels[0], labels[1], merge);
+            for (i = 0; i < 2; ++i)
+            {
+                flow_label(f, labels[i]);
+                if (flow_node(f, succ[i], false, follow, scope)) flow_goto(f, merge);
+                else f->failed = true;
+            }
+            flow_label(f, merge);
+            *falls = true;
+            return FLOW_NONE;
+        }
+        arm = f->blocks[succ[0]].falls; /* the one that does not come back */
+    }
+    else
+        arm = kind[0] != INSIDE;
+
+    labels[0] = flow_new_label(f);
+    flow_select(f, cond, arm ? merge : labels[0], arm ? labels[0] : merge, merge);
+    flow_label(f, labels[0]);
+    if (flow_node(f, succ[arm], false, follow, scope)) flow_goto(f, merge);
+    flow_label(f, merge);
+    if (kind[!arm] == INSIDE) return succ[!arm];
+    *falls = true;
+    return FLOW_NONE;
+}
+
+/* Whether every full pass of the loop at h runs block b, and only once. */
+static bool flow_in_every_pass(const struct flow *f, UINT32 h, UINT32 b)
+{
+    return f->blocks[b].loop == h && flow_dominates(f, b, f->blocks[h].latch);
+}
+
+/* Whether a part of the loop at h that a pass may skip or repeat writes to a register. */
+static bool flow_writes_aside(const struct flow *f, UINT32 h, UINT32 reg)
+{
+    const struct spv_cfg_ctx *cfg = f->cfg;
+    UINT32 b, i;
+
+    for (b = 0; b < f->exit; ++b)
+    {
+        if (!flow_in_loop(f, b, h) || flow_in_every_pass(f, h, b)) continue;
+        for (i = cfg->bb_first_inst[b]; i < cfg->bb_end_inst[b]; ++i)
+            if (reg < GFX10_OP_VGPR0 ? lane_scalar_write(&cfg->insts[i], reg) : lane_writes(&cfg->insts[i], reg) & 1u)
+                return true;
+    }
+    return false;
+}
+
+/* Finds what a register held before an instruction that copies it or adds a constant. False for all else that writes it. */
+static bool flow_value_before(const struct xs_gfx10_inst *in, UINT32 *reg, UINT32 *sum)
+{
+    UINT32 src, imm, op = in->op;
+    bool plain = !in->dpp_mode && !in->sdwa_valid && !in->abs_mask && !in->neg_mask && !in->omod && !in->clamp;
+
+    if (*reg < GFX10_OP_VGPR0)
+    {
+        if (!lane_scalar_write(in, *reg)) return true;
+        if (plain && in->src0 >= GFX10_OP_VGPR0 && ((in->enc == GFX10_ENC_VOP1 && op == 0x02u)
+                || (in->enc == GFX10_ENC_VOP3 && op == 0x182u))) /* v_readfirstlane_b32 */
+        {
+            *reg = in->src0;
+            return true;
+        }
+        if (classify_sgpr_write(in, *reg, &src, &imm) != SGPR_WR_ADD) return false;
+        *reg = src;
+        *sum += imm;
+        return true;
+    }
+
+    if (!(lane_writes(in, *reg) & 1u)) return true;
+    if (!plain) return false;
+    if ((in->enc == GFX10_ENC_VOP1 && op == 0x01u) || (in->enc == GFX10_ENC_VOP3 && op == 0x181u)) /* v_mov_b32 */
+    {
+        *reg = in->src0;
+        return in->src0 < MAX_SGPRS || in->src0 >= GFX10_OP_VGPR0;
+    }
+    if (in->enc == GFX10_ENC_VOP3 && op >= 0x100u) op -= 0x100u;
+    else if (in->enc != GFX10_ENC_VOP2) return false;
+    if ((op == 0x25u || op == 0x26u) && eval_imm_u32(in->src1, in->literal, &imm)) /* v_add_nc_u32, v_sub_nc_u32 */
+    {
+        *reg = in->src0;
+        *sum += op == 0x25u ? imm : 0u - imm;
+    }
+    else if ((op == 0x25u || op == 0x27u) && eval_imm_u32(in->src0, in->literal, &imm)) /* v_subrev_nc_u32 */
+    {
+        *reg = in->src1;
+        *sum += op == 0x25u ? imm : 0u - imm;
+    }
+    else return false;
+    return *reg < MAX_SGPRS || *reg >= GFX10_OP_VGPR0;
+}
+
+/* The register that held at the top of the loop at h what reg holds in front of instruction 'end' of block b, a constant
+ * *sum aside. FLOW_NONE if there is none. */
+static UINT32 flow_value_at_top(const struct flow *f, UINT32 h, UINT32 b, UINT32 end, UINT32 reg, UINT32 *sum)
+{
+    UINT32 i, checked = FLOW_NONE;
+
+    *sum = 0;
+    for (;;)
+    {
+        if (f->blocks[b].loop == h)
+            for (i = end; i-- > f->cfg->bb_first_inst[b]; )
+                if (!flow_value_before(&f->cfg->insts[i], &reg, sum)) return FLOW_NONE;
+        if (b == h) return reg;
+        if (reg != checked && flow_writes_aside(f, h, reg)) return FLOW_NONE;
+        checked = reg;
+        b = f->blocks[b].idom;
+        end = f->cfg->bb_end_inst[b];
+    }
+}
+
+/* What a lane mask or SCC says about a count that changes by the same amount in every pass and its limit. */
+enum flow_count
+{
+    COUNT_NONE = 0, /* nothing */
+    COUNT_DONE,     /* set when it is reached */
+    COUNT_LEFT,     /* clear when it is reached */
+    COUNT_ALL,      /* always set */
+    COUNT_EMPTY,    /* never set */
+};
+
+static enum flow_count flow_count_not(enum flow_count a)
+{
+    static const UINT8 inverse[] = {COUNT_NONE, COUNT_LEFT, COUNT_DONE, COUNT_EMPTY, COUNT_ALL};
+    return inverse[a];
+}
+
+static enum flow_count flow_count_and(enum flow_count a, enum flow_count b)
+{
+    if (a == COUNT_EMPTY || b == COUNT_EMPTY) return COUNT_EMPTY;
+    if (a == COUNT_LEFT || b == COUNT_LEFT) return COUNT_LEFT;
+    if (a == COUNT_NONE || b == COUNT_NONE) return COUNT_NONE;
+    return a == COUNT_ALL ? b : a;
+}
+
+static enum flow_count flow_count_or(enum flow_count a, enum flow_count b)
+{
+    return flow_count_not(flow_count_and(flow_count_not(a), flow_count_not(b)));
+}
+
+/* The same for the result of a compare, instruction i of block b. */
+static enum flow_count flow_count_compare(const struct flow *f, UINT32 h, UINT32 b, UINT32 i)
+{
+    enum { LT = 1, EQ, LE, GT, NE, GE };
+    static const UINT8 scalar[] = {EQ, NE, GT, GE, LT, LE};
+    const struct xs_gfx10_inst *in = &f->cfg->insts[i];
+    UINT32 src[2] = {in->src0, in->src1}, step[2] = {0}, latch = f->blocks[h].latch, op = in->op & ~0x10u, base, k, imm;
+
+    if (in->enc == GFX10_ENC_SOPC && in->op < 12u) op = scalar[in->op % 6u];
+    else if (in->enc == GFX10_ENC_SOPK && in->op >= 0x03u && in->op <= 0x0eu)
+    {
+        op = scalar[(in->op - 0x03u) % 6u];
+        src[0] = in->dst;
+        src[1] = 128u; /* some constant */
+    }
+    else if (((in->enc == GFX10_ENC_VOPC && !in->dpp_mode) || (in->enc == GFX10_ENC_VOP3 && in->op < 0x100u))
+            && ((op & ~7u) == 0x80u || (op & ~7u) == 0xc0u) && (op & 7u) % 7u) op &= 7u; /* v_cmp_*_i32, v_cmp_*_u32 */
+    else return COUNT_NONE;
+
+    for (k = 0; k < 2; ++k)
+    {
+        if (eval_imm_u32(src[k], in->literal, &imm)) continue;
+        if ((src[k] >= MAX_SGPRS && src[k] < GFX10_OP_VGPR0)
+                || (in->sdwa_valid && (k ? in->sdwa_src1_sel : in->sdwa_src0_sel) != 6u)) continue;
+        if ((base = flow_value_at_top(f, h, b, i, src[k], &imm)) == FLOW_NONE
+                || flow_value_at_top(f, h, latch, f->cfg->bb_end_inst[latch], base, &step[k]) != base) step[k] = 0;
+    }
+    if (!step[0] == !step[1]) return COUNT_NONE;
+    if (op == EQ || op == NE) return op == EQ ? COUNT_DONE : COUNT_LEFT;
+    /* Going up towards the limit, or down. */
+    return (op == GT || op == GE) == ((INT32)(step[0] ? step[0] : 0u - step[1]) > 0) ? COUNT_DONE : COUNT_LEFT;
+}
+
+struct flow_counts
+{
+    UINT8 mask[128]; /* enum flow_count of the lane mask that starts at each scalar register */
+    UINT8 scc;
+};
+
+static enum flow_count flow_count_operand(const struct flow_counts *fc, UINT32 op)
+{
+    if (op < ARRAY_SIZE(fc->mask)) return fc->mask[op];
+    return op == 193u ? COUNT_ALL : op == 128u ? COUNT_EMPTY : COUNT_NONE; /* -1, 0 */
+}
+
+/* Follows the masks through instruction i of block b. */
+static void flow_count_step(const struct flow *f, UINT32 h, UINT32 b, UINT32 i, struct flow_counts *fc)
+{
+    const struct xs_gfx10_inst *in = &f->cfg->insts[i];
+    enum flow_count s0 = flow_count_operand(fc, in->src0), s1 = flow_count_operand(fc, in->src1);
+    enum flow_count exec = fc->mask[GFX10_OP_EXEC_LO], to = COUNT_NONE, to_exec = COUNT_NONE;
+    bool wave32 = f->c->prog->wave32, sets = false, sets_exec = false, scc = true;
+    enum flow_count lanes = exec ? exec : COUNT_ALL; /* where it is and'ed with EXEC, only the lanes that run matter */
+    UINT32 r;
+
+    if (in->enc == GFX10_ENC_SOPC || (in->enc == GFX10_ENC_SOPK && in->op >= 0x03u && in->op <= 0x0eu))
+    {
+        fc->scc = flow_count_compare(f, h, b, i);
+        return;
+    }
+    if (in->enc == GFX10_ENC_VOPC || (in->enc == GFX10_ENC_VOP3 && in->op < 0x100u))
+    {
+        to = flow_count_compare(f, h, b, i);
+        scc = false;
+        sets = !(in->op & 0x10u);
+        sets_exec = !sets;
+        to_exec = flow_count_and(lanes, to);
+    }
+    else if (in->enc == GFX10_ENC_SOP2 && (in->op == 0x0au || in->op == 0x0bu)) /* s_cselect */
+    {
+        if (in->src0 == GFX10_OP_EXEC_LO) s0 = COUNT_ALL;
+        if (in->src1 == GFX10_OP_EXEC_LO) s1 = COUNT_ALL;
+        to = fc->scc == COUNT_DONE ? s0 : fc->scc == COUNT_LEFT ? s1 : COUNT_NONE;
+        to = to == COUNT_ALL ? COUNT_DONE : to == COUNT_EMPTY ? COUNT_LEFT : to;
+        sets = true;
+        scc = false;
+    }
+    else if (in->enc == GFX10_ENC_SOP2 && in->op >= 0x0eu && in->op <= 0x17u)
+    {
+        if (in->op >= 0x14u) s1 = flow_count_not(s1); /* s_andn2, s_orn2 */
+        if (in->op == 0x0eu || in->op == 0x0fu || in->op == 0x14u || in->op == 0x15u) to = flow_count_and(s0, s1);
+        else if (in->op != 0x12u && in->op != 0x13u) to = flow_count_or(s0, s1);
+        else if (in->src0 == GFX10_OP_EXEC_LO) to = flow_count_not(s1); /* s_xor */
+        else if (in->src1 == GFX10_OP_EXEC_LO) to = flow_count_not(s0);
+        sets = true;
+    }
+    else if (in->enc == GFX10_ENC_SOP1 && (in->op == 0x03u || in->op == 0x04u)) /* s_mov */
+    {
+        to = s0;
+        sets = true;
+        scc = false;
+    }
+    else if (in->enc == GFX10_ENC_SOP1 && (in->op == 0x07u || in->op == 0x08u)) /* s_not */
+    {
+        to = flow_count_not(s0);
+        sets = true;
+    }
+    else if (in->enc == GFX10_ENC_SOP1 && inst_modifies_exec(in) && in->dst != GFX10_OP_EXEC_LO)
+    {
+        switch (in->op - (wave32 ? 0x3cu : 0x24u))
+        {
+        case 0: to_exec = flow_count_and(s0, lanes); break;                /* s_and_saveexec */
+        case 1: to_exec = flow_count_or(s0, exec); break;                  /* s_or_saveexec */
+        case 3: to_exec = flow_count_and(s0, flow_count_not(exec)); break; /* s_andn2_saveexec */
+        default: break;
+        }
+        if (in->op == (wave32 ? 0x44u : 0x37u)) to_exec = flow_count_and(flow_count_not(s0), lanes); /* s_andn1_saveexec */
+        to = exec;
+        if (in->op == (wave32 ? 0x47u : 0x3au)) to = to_exec = flow_count_and(s0, flow_count_not(exec)); /* s_andn2_wrexec */
+        else if (in->op == (wave32 ? 0x46u : 0x39u)) to = COUNT_NONE;
+        sets = sets_exec = true;
+    }
+    else
+    {
+        scc = in->enc == GFX10_ENC_SOP1 || in->enc == GFX10_ENC_SOP2 || in->enc == GFX10_ENC_SOPK
+                || in->enc == GFX10_ENC_UNKNOWN;
+        sets_exec = inst_modifies_exec(in);
+    }
+
+    for (r = 0; r <= GFX10_OP_VCC_LO; ++r)
+        if (fc->mask[r] && (lane_scalar_write(in, r) || (!wave32 && lane_scalar_write(in, r + 1u)))) fc->mask[r] = COUNT_NONE;
+    if (sets_exec) fc->mask[GFX10_OP_EXEC_LO] = to_exec;
+    if (sets && (in->dst <= GFX10_OP_VCC_LO || in->dst == GFX10_OP_EXEC_LO)) fc->mask[in->dst] = to;
+    /* Bits left over, which says nothing the other way round. */
+    if (scc) fc->scc = (sets_exec ? to_exec : to) == COUNT_LEFT ? COUNT_LEFT : COUNT_NONE;
+}
+
+/* Whether a count takes each lane out of the loop at h: every pass compares it with a limit, and the lanes for which it
+ * is reached leave, at once or with the last of them. Only a compare can hide in a mask here, whatever else is or'ed to
+ * it. This is what the shaders look like and not a proof that the loop ends. */
+static bool flow_ends_by_count(const struct flow *f, UINT32 h)
+{
+    const struct spv_cfg_ctx *cfg = f->cfg;
+    UINT32 b, i, x, succ[2], r;
+    struct flow_counts fc = {{0}};
+
+    fc.mask[GFX10_OP_EXEC_LO] = COUNT_ALL;
+    for (b = h; b != FLOW_NONE; )
+    {
+        if (f->blocks[b].loop == h)
+        {
+            for (i = cfg->bb_first_inst[b]; i < cfg->bb_end_inst[b]; ++i)
+            {
+                const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+                if (in->enc != GFX10_ENC_SOPP) flow_count_step(f, h, b, i, &fc);
+                else if (in->op >= 0x04u && in->op <= 0x09u) /* s_cbranch_scc0, scc1, vccz, vccnz, execz, execnz */
+                {
+                    enum flow_count what = in->op < 0x06u ? fc.scc : in->op < 0x08u ? fc.mask[GFX10_OP_VCC_LO]
+                            : fc.mask[GFX10_OP_EXEC_LO];
+                    bool stays;
+
+                    if (flow_succs(f, b, succ) != 2 || flow_in_loop(f, succ[0], h) == flow_in_loop(f, succ[1], h)) break;
+                    /* Does it stay if the condition holds, or if bits are set? */
+                    stays = flow_in_loop(f, succ[0], h) == !!(in->op & 1u);
+                    if (what == (stays ? COUNT_LEFT : COUNT_DONE) && (stays || in->op < 0x06u)) return true;
+                    break;
+                }
+            }
+        }
+
+        for (x = f->blocks[b].child; x != FLOW_NONE && !flow_dominates(f, x, f->blocks[h].latch); )
+            x = f->blocks[x].sibling;
+        if (x != FLOW_NONE && (f->blocks[x].entries != 1 || f->blocks[b].loop != h))
+        {
+            /* There are other ways to get there. */
+            fc.scc = COUNT_NONE;
+            for (r = 0; r < ARRAY_SIZE(fc.mask); ++r)
+                if (fc.mask[r] && r != GFX10_OP_EXEC_LO && (flow_writes_aside(f, h, r)
+                        || (!f->c->prog->wave32 && flow_writes_aside(f, h, r + 1u)))) fc.mask[r] = COUNT_NONE;
+        }
+        b = x;
+    }
+    return false;
+}
+
+/* A loop may do without a separate way out at its cap, from which the lanes leave the program. After such a place the host
+ * can't tell which lanes are left and spends a lot on keeping them together. It takes a loop
+ *  - with one branch back and a branch out of it that every pass comes to, which can end the loop just as well, and
+ *  - that is known to end by itself, so that the cap only guards against mistakes, or that a count ends. Then the cap does
+ *    the same as a smaller limit, and what comes next is made for that.
+ * The host loop ends at the cap in any case. Returns the block with that branch, or FLOW_NONE. */
+static UINT32 flow_soft_cap(const struct flow *f, UINT32 h, UINT32 first, UINT32 last)
+{
+    const struct spv_cfg_ctx *cfg = f->cfg;
+    UINT32 latch = f->blocks[h].latch, succ[2], n, b;
+    bool mask_limit = false;
+
+    for (b = 0; b < f->exit; ++b)
+    {
+        if (b == latch || f->blocks[b].order == FLOW_NONE || f->blocks[b].order < f->blocks[h].order) continue;
+        for (n = flow_succs(f, b, succ); n--; ) if (succ[n] == h) return FLOW_NONE;
+    }
+    for (b = latch; f->blocks[b].loop != h || flow_succs(f, b, succ) != 2
+            || flow_in_loop(f, succ[0], h) == flow_in_loop(f, succ[1], h); b = f->blocks[b].idom)
+        if (b == h) return FLOW_NONE;
+
+    if ((latch == h && cfg_loop_retires_lanes(cfg, h, f->c->prog->wave32))
+            || cfg_loop_const_trips(cfg, first, last, f->c->cs_mask_mode && f->c->prog->wave32, &mask_limit)
+            || flow_ends_by_count(f, h)) return b;
+    return FLOW_NONE;
+}
+
+/* The condition of the branch at the end of block x, which can't repeat a loop with a soft cap more often than that. */
+static UINT32 flow_limit_passes(struct flow *f, UINT32 x, UINT32 cond)
+{
+    UINT32 h = f->blocks[x].loop, succ[2], iter, more;
+    struct spv_ctx *c = f->c;
+
+    if (h == FLOW_NONE || !f->blocks[h].cap || f->blocks[h].cap_exit != x) return cond;
+    iter = emit_binop(c, SpvOpIAdd, c->t_u32, emit_load(c, c->t_u32, f->blocks[h].iter_var), const_u32(c, 1));
+    emit_store(c, f->blocks[h].iter_var, iter);
+    more = emit_binop(c, SpvOpULessThan, c->t_bool, iter, const_u32(c, f->blocks[h].cap));
+    if (f->blocks[h].nested)
+    {
+        /* The caps of nested loops multiply, so one that is reached ends all others too. */
+        more = emit_binop(c, SpvOpLogicalAnd, c->t_bool, more,
+                emit_unop(c, SpvOpLogicalNot, c->t_bool, emit_load(c, c->t_bool, f->spent_var)));
+        emit_store(c, f->spent_var, emit_unop(c, SpvOpLogicalNot, c->t_bool, more));
+    }
+    flow_succs(f, x, succ);
+    if (flow_in_loop(f, succ[0], h)) return emit_binop(c, SpvOpLogicalAnd, c->t_bool, cond, more);
+    return emit_binop(c, SpvOpLogicalOr, c->t_bool, cond, emit_unop(c, SpvOpLogicalNot, c->t_bool, more));
+}
+
+/* Block x itself, or the loop it is the header of. */
+static UINT32 flow_head(struct flow *f, UINT32 x, bool inner, UINT32 follow, struct flow_scope *scope, bool *falls)
+{
+    struct spv_ctx *c = f->c;
+    UINT32 cond = 0;
+
+    if (f->blocks[x].header && !inner)
+    {
+        *falls = flow_loop(f, x, follow, scope);
+        return FLOW_NONE;
+    }
+    if (!f->plan)
+    {
+        if (c->ms_direct_alloc && x == c->ms_alloc_merge_bb)
+        {
+            emit_ms_direct_alloc_sync(c);
+            if (f->sized_var) emit_store(c, f->sized_var, c->c_true);
+        }
+        /* Without a guard around it. Block zero may assume the EXEC of the program's start unless it repeats. */
+        c->cur_block_guaranteed = x || !f->blocks[x].header;
+        c->cur_block_deferred_barrier = false;
+        cond = flow_limit_passes(f, x, emit_cfg_block(c, f->cfg, x, true));
+    }
+    return flow_branch(f, x, cond, follow, scope, falls);
+}
+
+/* Block x and all but the last of its count joins at list[base], up to that last one. */
+static bool flow_joins(struct flow *f, UINT32 x, bool inner, UINT32 base, UINT32 count, struct flow_scope *outer)
+{
+    UINT32 join = f->list[base + count - 1], next, body;
+    struct flow_scope wrap, *scope = outer;
+    struct flow_block *b = &f->blocks[join];
+    bool falls;
+
+    if (++f->depth > FLOW_MAX_DEPTH)
+    {
+        --f->depth;
+        f->failed = true;
+        return true;
+    }
+    if (b->wrapped)
+    {
+        wrap = (struct flow_scope){outer, join, FLOW_NONE, flow_new_label(f), 0, false};
+        scope = &wrap;
+        if (f->plan) b->join_edges.count = 0;
+        else
+        {
+            struct spv_buf *out = &f->c->sec_body;
+
+            flow_reset_flags(f, &b->join_edges);
+            body = flow_new_label(f);
+            spv_op(out, SpvOpSelectionMerge, 3); spv_put(out, wrap.merge); spv_put(out, SpvSelectionControlMaskNone);
+            spv_op(out, SpvOpSwitch, 3); spv_put(out, const_u32(f->c, 0)); spv_put(out, body);
+            flow_label(f, body);
+        }
+    }
+
+    if (count > 1)
+    {
+        /* While a construct is still missing, the edges to a join can all seem to be gone. */
+        if (!flow_joins(f, x, inner, base, count - 1, scope) && !f->again) f->failed = true;
+        falls = flow_node(f, f->list[base + count - 2], false, join, scope);
+    }
+    else if ((next = flow_head(f, x, inner, join, scope, &falls)) != FLOW_NONE)
+        falls = flow_node(f, next, false, join, scope);
+
+    if (scope == &wrap)
+    {
+        if (falls) flow_goto(f, wrap.merge);
+        flow_label(f, wrap.merge);
+        flow_forward(f, &b->join_edges, outer);
+        falls |= wrap.left;
+    }
+    --f->depth;
+    return falls;
+}
+
+/* The blocks that x dominates, x first, or only those inside the loop of header x if inner is set. Control goes on
+ * to follow, a loop's own header standing for its next pass. Returns whether it can get there by running out of
+ * the end of this code. */
+static bool flow_node(struct flow *f, UINT32 x, bool inner, UINT32 follow, struct flow_scope *scope)
+{
+    bool falls = true;
+
+    if (++f->depth > FLOW_MAX_DEPTH) f->failed = true;
+    while (!f->failed)
+    {
+        const struct flow_block *b = &f->blocks[x];
+        UINT32 base = f->list_count, next, k;
+
+        for (k = b->child; k != FLOW_NONE; k = f->blocks[k].sibling)
+        {
+            if (k == f->exit) continue;
+            if (b->header ? inner != flow_in_loop(f, k, x) : f->blocks[k].entries < 2) continue;
+            if (b->header && inner && f->blocks[k].entries < 2) continue;
+            f->list[f->list_count++] = k;
+        }
+        if (f->list_count > base)
+        {
+            if (!flow_joins(f, x, inner, base, f->list_count - base, scope) && !f->again) f->failed = true;
+            next = f->list[f->list_count - 1];
+            f->list_count = base;
+        }
+        else if ((next = flow_head(f, x, inner, follow, scope, &falls)) == FLOW_NONE)
+            break;
+        x = next;
+        inner = false;
+    }
+    --f->depth;
+    return falls;
+}
+
+/* The whole program: the end of the program is what follows its first block. */
+static void flow_program(struct flow *f)
+{
+    struct flow_block *exit = &f->blocks[f->exit];
+    struct flow_scope wrap = {NULL, f->exit, FLOW_NONE, 0, 0, false};
+    UINT32 body;
+    bool falls;
+
+    if (!f->plan)
+    {
+        /* This may be one of several waves that run in turn. */
+        if (f->sized_var) emit_store(f->c, f->sized_var, f->c->c_false);
+        if (f->spent_var) emit_store(f->c, f->spent_var, f->c->c_false);
+    }
+    if (exit->wrapped && !f->plan)
+    {
+        struct spv_buf *out = &f->c->sec_body;
+
+        wrap.merge = flow_new_label(f);
+        body = flow_new_label(f);
+        spv_op(out, SpvOpSelectionMerge, 3); spv_put(out, wrap.merge); spv_put(out, SpvSelectionControlMaskNone);
+        spv_op(out, SpvOpSwitch, 3); spv_put(out, const_u32(f->c, 0)); spv_put(out, body);
+        flow_label(f, body);
+    }
+    falls = flow_node(f, 0, false, f->exit, exit->wrapped ? &wrap : NULL);
+    if (exit->wrapped)
+    {
+        if (falls) flow_goto(f, wrap.merge);
+        flow_label(f, wrap.merge);
+    }
+    else if (!falls && !f->plan)
+        flow_label(f, flow_new_label(f)); /* every path has returned; what the caller adds is never reached */
+
+    if (f->sized_var && !f->plan)
+    {
+        /* A wave that ended at a pass limit before it got to size the outputs still has to do that, and to fill
+         * the slots it owns with something that draws nothing. */
+        UINT32 late = flow_new_label(f), done = flow_new_label(f);
+
+        flow_select(f, emit_load(f->c, f->c->t_bool, f->sized_var), done, late, done);
+        flow_label(f, late);
+        emit_ms_direct_alloc_sync(f->c);
+        flow_goto(f, done);
+        flow_label(f, done);
+    }
+}
+
+static bool emit_structured_cfg(struct spv_ctx *c, const struct spv_cfg_ctx *cfg)
+{
+    struct flow f = {c, cfg};
+    UINT32 i, round;
+    bool ok = false;
+
+    /* Programs with ray queries have only been run with the other form so far. */
+    if (!c->opt_structured || c->diag_on || c->rt_enabled || cfg->num_bbs > FLOW_MAX_BLOCKS) return false;
+    /* A workgroup barrier needs every subgroup to get there, whichever way its lanes went. */
+    if (c->ms_direct_alloc && !c->ms_wave_loop && c->ms_group_lanes > 32u) return false;
+    if (stage_uses_multiwarp_wg_barrier(c))
+        for (i = 0; i < cfg->num_insts; ++i)
+            if (cfg->insts[i].enc == GFX10_ENC_SOPP && cfg->insts[i].op == 0x0au) return false;
+
+    f.exit = cfg->num_bbs;
+    f.blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (f.exit + 1) * sizeof(*f.blocks));
+    f.list = HeapAlloc(GetProcessHeap(), 0, (f.exit + 1) * sizeof(*f.list));
+    if (!f.blocks || !f.list || !flow_build(&f)) goto done;
+    if (c->ms_direct_alloc && (f.blocks[c->ms_alloc_merge_bb].order == FLOW_NONE
+            || f.blocks[c->ms_alloc_merge_bb].loop != FLOW_NONE
+            || !flow_dominates(&f, c->ms_alloc_merge_bb, f.exit))) goto done;
+
+    for (i = 0; i < f.exit; ++i)
+    {
+        UINT32 depth = 0, loop, first = i, last = i;
+        bool proven;
+
+        if (!f.blocks[i].header) continue;
+        for (loop = f.blocks[i].outer; loop != FLOW_NONE; loop = f.blocks[loop].outer) ++depth;
+        if (depth + 1 >= ARRAY_SIZE(c->loop_iter_var)) goto done;
+        /* The end of a pass may come before the header. */
+        for (loop = 0; loop < f.exit; ++loop)
+        {
+            if (!flow_in_loop(&f, loop, i)) continue;
+            first = min(first, loop);
+            last = max(last, loop);
+        }
+        f.blocks[i].cap = loop_pass_cap(c, cfg, first, last, depth, &proven);
+        if (proven && c->opt_uncapped_loops) f.blocks[i].cap = 0;
+        f.blocks[i].cap_exit = c->opt_soft_cap && f.blocks[i].cap ? flow_soft_cap(&f, i, first, last) : FLOW_NONE;
+        TRACE("tag %08x: loop at %#x, %u passes%s.\n", xs_cur_shader_tag, cfg->bb_pcs[i], f.blocks[i].cap,
+                f.blocks[i].cap && f.blocks[i].cap_exit == FLOW_NONE ? ", hard" : "");
+        for (loop = f.blocks[i].outer; loop != FLOW_NONE; loop = f.blocks[loop].outer)
+            f.blocks[i].nested = f.blocks[loop].nested = true;
+        if (f.blocks[i].cap && f.blocks[i].cap_exit == FLOW_NONE && c->ms_direct_alloc && !f.sized_var
+                && !flow_dominates(&f, c->ms_alloc_merge_bb, i))
+            f.sized_var = alloc_fn_var(c, c->t_ptr_fn_bool, c->c_false);
+    }
+    for (i = 0; i < f.exit && !f.spent_var; ++i)
+        if (f.blocks[i].cap && f.blocks[i].cap_exit != FLOW_NONE && f.blocks[i].nested)
+            f.spent_var = alloc_fn_var(c, c->t_ptr_fn_bool, c->c_false);
+
+    /* A construct found missing can change which edges have to leave two at once. */
+    f.plan = true;
+    for (round = 0; round < 16 && !f.failed; ++round)
+    {
+        f.again = false;
+        flow_program(&f);
+        if (!f.again) break;
+        for (i = 0; i <= f.exit; ++i) f.blocks[i].wrapped = f.blocks[i].wanted;
+    }
+    if (f.failed || f.again) goto done;
+    f.plan = false;
+    flow_program(&f);
+    if (f.failed) ERR("tag %08x: control flow differs from its plan.\n", xs_cur_shader_tag);
+    ok = true;
+done:
+    HeapFree(GetProcessHeap(), 0, f.blocks);
+    HeapFree(GetProcessHeap(), 0, f.list);
+    return ok;
+}
+
 /* VIctory v2.1's widened VCC branches, in guest bytes. One physical subgroup
  * runs both halves in Wine, so vote over the combined VCC without adding
  * cross-subgroup meetings or moving any LDS instructions or barriers. */
@@ -22642,6 +23870,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     && xs_spv_feature_on("XS_SPV_CFG_FORWARD_PS"));
         if (cf && cf[0] && !strcmp(cf, "0")) c->opt_cfg_forward = false;
     }
+    c->opt_structured         = xs_spv_feature_on("XS_SPV_STRUCTURED");
+    c->opt_soft_cap           = xs_spv_feature_on("XS_SPV_SOFT_CAP");
     c->opt_direct_latch       = xs_spv_feature_on("XS_SPV_DIRECT_LATCH");
     /* The direct-latch path for folded wave64 compute loops adds live values
      * and moves at the latch; the generic loop form is smaller in SASS for the
@@ -23697,7 +24927,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
-            if (!emit_cfg_schedule(c, &cfg))
+            if (!emit_cfg_schedule(c, &cfg) && !emit_structured_cfg(c, &cfg))
             {
                 cfg_init_loop_arms(c, &cfg, prog->stage);
                 emit_cfg_region(c, &cfg, 0, num_bbs, false, 0, 0);

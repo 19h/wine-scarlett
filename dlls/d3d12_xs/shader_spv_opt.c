@@ -683,6 +683,7 @@ struct spv_mod
      * or per candidate instruction in nested loop walks. */
     bool dom_loads, ballot_self;
     bool licm, licm_no_loads, licm_force_hdr, licm_auto;
+    bool demand, own_bits;
 };
 
 static bool mod_ensure_id_cap(struct spv_mod *m, UINT32 need)
@@ -6928,6 +6929,1040 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
 }
 
 /* ============================================================================
+ * Pass 5a: Own Bits of Lane Masks
+ *
+ * A guest lane mask is a word made of ballots, and a lane that depends on it tests its own bit in there. That bit follows
+ * from the predicates that went into the ballots, by the same and/or/xor/not, and needs no word: a ballot whose result
+ * dominates the test was run by this lane, so the lane's bit is the lane's predicate. The same goes for a phi or a select
+ * of masks, also around a loop.
+ *
+ * Every mask word gets one boolean next to it, so that nothing is computed twice. Tests for an empty mask are left alone: as
+ * votes on that boolean they take the driver far more code than the words do.
+ * ============================================================================ */
+
+struct own_bits
+{
+    struct spv_mod *m;
+    struct opt_fn *fn;
+    UINT32 cap;
+    UINT32 *index; /* by id: position in words[] + 1 */
+    struct own_bit_word
+    {
+        UINT32 id, bit; /* the word, the boolean */
+        bool   known, wanted;
+    } *words;
+    UINT32 count, size;
+};
+
+/* Is this a test of one bit of a word, the one of the lane itself? Returns the word. */
+static UINT32 own_bit_test(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off, *a, *s, *l;
+    UINT32 zero, one, awc, swc, side;
+    UINT16 aop, sop, lop;
+
+    if ((in->op != OP_INotEqual && in->op != OP_IEqual) || in->wc != 5u) return 0;
+    side = is_const32(m, w[3], &zero) ? 4u : 3u;
+    if (!is_const32(m, w[7u - side], &zero) || zero) return 0;
+    if (!(a = get_fn_def(m, fn, w[side], &aop, &awc)) || aop != OP_BitwiseAnd || awc != 5u) return 0;
+    for (side = 3; side <= 4u; ++side)
+    {
+        UINT32 word, lane;
+
+        if (!(s = get_fn_def(m, fn, a[side], &sop, &swc)) || swc != 5u) continue;
+        if (sop == OP_ShiftLeftLogical && is_const32(m, s[3], &one) && one == 1u)
+        {
+            word = a[7u - side]; /* word & (1 << lane) */
+            lane = s[4];
+        }
+        else if (sop == OP_ShiftRightLogical && is_const32(m, a[7u - side], &one) && one == 1u)
+        {
+            word = s[3]; /* (word >> lane) & 1 */
+            lane = s[4];
+        }
+        else continue;
+        if ((l = get_fn_def(m, fn, lane, &lop, NULL)) && lop == OP_Load && l[3] == m->var_subgroup_local_id) return word;
+    }
+    return 0;
+}
+
+static struct own_bit_word *own_bits_word(const struct own_bits *o, UINT32 id)
+{
+    return id && id < o->cap && o->index[id] ? &o->words[o->index[id] - 1u] : NULL;
+}
+
+/* The boolean of a word that needs no instruction, or 0. */
+static UINT32 own_bit_leaf(struct spv_mod *m, const struct opt_fn *fn, UINT32 id)
+{
+    UINT32 val;
+
+    if (is_const32(m, id, &val)) return !val ? m->c_false : val == UINT32_MAX ? m->c_true : 0;
+    return get_self_ballot_predicate(m, fn, id);
+}
+
+/* The operands of a word that are words again: from *first in steps of *step. */
+static bool own_bit_operands(UINT16 op, UINT32 wc, UINT32 *first, UINT32 *end, UINT32 *step)
+{
+    *first = 3u;
+    *end = wc;
+    *step = 1u;
+    switch (op)
+    {
+    case OP_BitwiseAnd: case OP_BitwiseOr: case OP_BitwiseXor: return wc == 5u;
+    case OP_Not: return wc == 4u;
+    case OP_Select: *first = 4u; return wc == 6u;
+    case OP_Phi: *step = 2u; return true;
+    default: return false;
+    }
+}
+
+static bool own_bits_collect(struct own_bits *o, UINT32 id)
+{
+    if (id >= o->cap || o->index[id]) return true;
+    if (o->count == o->size)
+    {
+        UINT32 size = o->size ? o->size * 2u : 256u;
+        struct own_bit_word *grown = o->words
+                ? HeapReAlloc(GetProcessHeap(), 0, o->words, size * sizeof(*grown))
+                : HeapAlloc(GetProcessHeap(), 0, size * sizeof(*grown));
+
+        if (!grown) return false;
+        o->words = grown;
+        o->size = size;
+    }
+    memset(&o->words[o->count], 0, sizeof(*o->words));
+    o->words[o->count].id = id;
+    o->index[id] = ++o->count;
+    return true;
+}
+
+static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    struct own_bits o = {m, fn, m->id_cap};
+    UINT32 i, k, first = 0, end = 0, step = 1, wc = 0, word;
+    struct own_bit_word *x;
+    bool ret = false, again;
+    const UINT32 *w;
+    UINT16 op = 0;
+    INT32 ii;
+
+    if (!m->ballot_self || !m->var_subgroup_local_id || !fn->rpo_cnt) return true;
+    if (!(o.index = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, o.cap * sizeof(*o.index)))) return false;
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            fn->insts[ii].bb = fn->rpo[i];
+            if ((word = own_bit_test(m, fn, &fn->insts[ii])) && !own_bits_collect(&o, word)) goto done;
+        }
+    }
+    if (!o.count || !mod_get_const_bool(m, true) || !mod_get_const_bool(m, false))
+    {
+        ret = true;
+        goto done;
+    }
+    for (i = 0; i < o.count; ++i)
+    {
+        if ((o.words[i].bit = own_bit_leaf(m, fn, o.words[i].id)))
+        {
+            o.words[i].known = true;
+            continue;
+        }
+        if (!(w = get_fn_def(m, fn, o.words[i].id, &op, &wc)) || !own_bit_operands(op, wc, &first, &end, &step)
+                || (op == OP_Select && m->id_type[w[3]] != m->t_bool))
+            continue;
+        o.words[i].known = true;
+        for (k = first; k < end; k += step) if (!own_bits_collect(&o, w[k])) goto done;
+    }
+
+    /* Whatever has an operand without a boolean has none either. */
+    do
+    {
+        for (again = false, i = o.count; i-- > 0; )
+        {
+            if (!o.words[i].known || o.words[i].bit) continue;
+            w = get_fn_def(m, fn, o.words[i].id, &op, &wc);
+            own_bit_operands(op, wc, &first, &end, &step);
+            for (k = first; k < end; k += step)
+            {
+                if ((x = own_bits_word(&o, w[k])) && x->known) continue;
+                o.words[i].known = false;
+                again = true;
+                break;
+            }
+        }
+    } while (again);
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+            if ((x = own_bits_word(&o, own_bit_test(m, fn, &fn->insts[ii]))) && x->known) x->wanted = true;
+    do
+    {
+        for (again = false, i = 0; i < o.count; ++i)
+        {
+            if (!o.words[i].wanted || o.words[i].bit) continue;
+            if (!(o.words[i].bit = mod_alloc_id(m))) goto done;
+            w = get_fn_def(m, fn, o.words[i].id, &op, &wc);
+            own_bit_operands(op, wc, &first, &end, &step);
+            for (k = first; k < end; k += step) own_bits_word(&o, w[k])->wanted = true;
+            again = true;
+        }
+    } while (again);
+
+    for (i = 0; i < o.count; ++i)
+    {
+        UINT32 *nw, buf[6], def, id;
+        INT32 ni;
+
+        if (!o.words[i].wanted || own_bit_leaf(m, fn, o.words[i].id)) continue;
+        def = m->id_fdef_inst[o.words[i].id];
+        w = get_fn_def(m, fn, o.words[i].id, &op, &wc);
+        own_bit_operands(op, wc, &first, &end, &step);
+        nw = wc <= ARRAY_SIZE(buf) ? buf : HeapAlloc(GetProcessHeap(), 0, wc * sizeof(*nw));
+        if (!nw) goto done;
+        memcpy(nw, w, wc * sizeof(*nw));
+        if (op == OP_BitwiseAnd) op = OP_LogicalAnd;
+        else if (op == OP_BitwiseOr) op = OP_LogicalOr;
+        else if (op == OP_BitwiseXor) op = OP_LogicalNotEqual;
+        else if (op == OP_Not) op = OP_LogicalNot;
+        nw[0] = (wc << 16) | op;
+        nw[1] = m->t_bool;
+        nw[2] = o.words[i].bit;
+        for (k = first; k < end; k += step) nw[k] = own_bits_word(&o, nw[k])->bit;
+        ni = fn_new_inst(m, fn, nw, wc, fn->insts[def].bb);
+        id = o.words[i].bit;
+        if (nw != buf) HeapFree(GetProcessHeap(), 0, nw);
+        if (ni < 0) goto done;
+        bb_insert_before(fn, fn->insts[def].bb, op == OP_Phi ? (INT32)def : fn->insts[def].next, ni);
+        m->id_type[id] = m->t_bool;
+        m->id_fdef_fn[id] = (INT32)(fn - m->fns);
+        m->id_fdef_inst[id] = ni;
+        *changed_out = true;
+    }
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            UINT32 nw[4], off;
+
+            if (!(x = own_bits_word(&o, own_bit_test(m, fn, in))) || !x->wanted) continue;
+            nw[0] = (4u << 16) | (in->op == OP_IEqual ? OP_LogicalNot : OP_CopyObject);
+            nw[1] = m->t_bool;
+            nw[2] = m->wp.data[in->w_off + 2u];
+            nw[3] = x->bit;
+            if ((off = wp_alloc(&m->wp, nw, ARRAY_SIZE(nw))) == UINT32_MAX) goto done;
+            in->op = nw[0] & 0xffffu;
+            in->wc = ARRAY_SIZE(nw);
+            in->w_off = off;
+            *changed_out = true;
+        }
+    }
+    ret = true;
+
+done:
+    HeapFree(GetProcessHeap(), 0, o.words);
+    HeapFree(GetProcessHeap(), 0, o.index);
+    return ret;
+}
+
+/* ============================================================================
+ * Pass 5b: Demand Contexts
+ *
+ * Guest code computes for every lane and keeps the result where EXEC is set, which arrives here as
+ * select(exec, new, old) after nearly every operation. Most of these need no select: whatever reads the value does so
+ * under the same EXEC bit, in a branch only taken with it, or through another select on it.
+ *
+ * For every value this finds the context in which anything looks at it: which conditions of the function are then known
+ * to be true or false. The conditions ("atoms") are the operands of selects and branches and the booleans they are made
+ * of. A context is closed under and/or/not and the group votes, and contexts are interned, so that the common
+ * operations on them are a table lookup.
+ *
+ * An atom in a context means the value it had when it was last computed before the point of observation. That is the
+ * instance a value was computed from if the atom dominates the value and the value dominates the observer. Going from a
+ * phi to an operand crosses an edge: atoms that don't strictly dominate the phi's block belong to an earlier pass of a
+ * loop there and are dropped, phis of the block become their operand.
+ *
+ * Values start as never observed and only ever lose knowledge, up to the fixpoint. What derivatives and operations
+ * across lanes read counts as always observed. Coordinates and offsets of reads count as observed where the result is.
+ * ============================================================================ */
+
+#define XS_DEMAND_NEVER    UINT32_MAX
+#define XS_DEMAND_NO_ATOM  UINT32_MAX
+#define XS_DEMAND_TRUE     (UINT32_MAX - 1u)
+#define XS_DEMAND_FALSE    (UINT32_MAX - 2u)
+#define XS_DEMAND_ATOMS    4096u
+#define XS_DEMAND_POOL     (12u << 20) /* words */
+#define XS_DEMAND_SWEEPS   64u
+
+enum demand_atom_kind
+{
+    DEMAND_LEAF,
+    DEMAND_NOT,
+    DEMAND_AND,
+    DEMAND_OR,
+    DEMAND_ANY,  /* some lane of the group has it, so it holds if this one does */
+    DEMAND_ALL,
+    DEMAND_NONE, /* no lane of the group has it */
+    DEMAND_PHI,
+};
+
+enum demand_op
+{
+    DEMAND_OP_ADD,     /* a context and a literal */
+    DEMAND_OP_MEET,    /* what two contexts agree on */
+    DEMAND_OP_BOTH,    /* all that two contexts know */
+    DEMAND_OP_PROJECT, /* a context at a phi, as seen from the end of a predecessor */
+};
+
+struct demand_atom
+{
+    UINT32 id, bb;
+    enum demand_atom_kind kind;
+    UINT32 a, b;
+    UINT32 user_first; /* link of the first use as an operand, 0 if none */
+    UINT32 tests;      /* selects and branches it decides */
+};
+
+struct demand
+{
+    struct spv_mod *m;
+    struct opt_fn *fn;
+    UINT32 cap;
+    UINT32 *atom_of, *lbl_bb, *need, *rep, *facts;
+    struct demand_atom *atoms;
+    UINT32 atom_cnt, words;
+    UINT32 *links, link_cnt; /* pairs: atom, next */
+    UINT32 *tmp, *stack, sp;
+    UINT32 *pool, ctx_cnt, ctx_cap;
+    UINT32 *table, table_mask;
+    struct demand_memo
+    {
+        UINT64 key;
+        UINT32 result, used;
+    } *memo;
+    UINT32 memo_cnt, memo_mask;
+    bool failed;
+};
+
+static UINT32 demand_atom(const struct demand *d, UINT32 id)
+{
+    if (id == d->m->c_true) return XS_DEMAND_TRUE;
+    if (id == d->m->c_false) return XS_DEMAND_FALSE;
+    return id < d->cap ? d->atom_of[id] : XS_DEMAND_NO_ATOM;
+}
+
+/* What a set of bits knows about an atom: 1, 0 or -1. */
+static int demand_known(const struct demand *d, const UINT32 *bits, UINT32 atom)
+{
+    if (atom == XS_DEMAND_TRUE) return 1;
+    if (atom == XS_DEMAND_FALSE) return 0;
+    if (atom == XS_DEMAND_NO_ATOM) return -1;
+    if (bits[atom / 32u] & (1u << (atom & 31u))) return 1;
+    if (bits[d->words + atom / 32u] & (1u << (atom & 31u))) return 0;
+    return -1;
+}
+
+static int demand_value(const struct demand *d, UINT32 ctx, UINT32 id)
+{
+    if (ctx == XS_DEMAND_NEVER) return -1;
+    return demand_known(d, d->pool + (size_t)ctx * 2u * d->words, demand_atom(d, id));
+}
+
+/* Add a literal to the set under construction. False if it contradicts what is there. */
+static bool demand_assume(struct demand *d, UINT32 atom, bool value)
+{
+    int known = demand_known(d, d->tmp, atom);
+
+    if (atom == XS_DEMAND_NO_ATOM) return true;
+    if (known >= 0) return known == (int)value;
+    d->tmp[(value ? 0u : d->words) + atom / 32u] |= 1u << (atom & 31u);
+    d->stack[d->sp++] = atom * 2u + value;
+    return true;
+}
+
+/* Two operands and their conjunction (or, with the values flipped, disjunction), one of which was just learnt. */
+static bool demand_close_pair(struct demand *d, UINT32 atom, UINT32 a, UINT32 b, bool neutral)
+{
+    int known = demand_known(d, d->tmp, atom), va, vb;
+
+    if (known == (int)neutral)
+        return demand_assume(d, a, neutral) && demand_assume(d, b, neutral);
+    va = demand_known(d, d->tmp, a);
+    vb = demand_known(d, d->tmp, b);
+    if (va == (int)!neutral || vb == (int)!neutral) return demand_assume(d, atom, !neutral);
+    if (va == (int)neutral && vb == (int)neutral) return demand_assume(d, atom, neutral);
+    if (known == (int)!neutral)
+    {
+        if (va == (int)neutral) return demand_assume(d, b, !neutral);
+        if (vb == (int)neutral) return demand_assume(d, a, !neutral);
+    }
+    return true;
+}
+
+static bool demand_close_atom(struct demand *d, UINT32 atom)
+{
+    const struct demand_atom *x = &d->atoms[atom];
+    int known = demand_known(d, d->tmp, atom), va;
+
+    switch (x->kind)
+    {
+        case DEMAND_AND:
+            return demand_close_pair(d, atom, x->a, x->b, true);
+        case DEMAND_OR:
+            return demand_close_pair(d, atom, x->a, x->b, false);
+        case DEMAND_NOT:
+            if (known >= 0) return demand_assume(d, x->a, !known);
+            va = demand_known(d, d->tmp, x->a);
+            return va < 0 || demand_assume(d, atom, !va);
+        case DEMAND_ANY:
+            if (known == 0) return demand_assume(d, x->a, false);
+            return demand_known(d, d->tmp, x->a) != 1 || demand_assume(d, atom, true);
+        case DEMAND_ALL:
+            if (known == 1) return demand_assume(d, x->a, true);
+            return demand_known(d, d->tmp, x->a) != 0 || demand_assume(d, atom, false);
+        case DEMAND_NONE:
+            if (known == 1) return demand_assume(d, x->a, false);
+            return demand_known(d, d->tmp, x->a) != 1 || demand_assume(d, atom, false);
+        default:
+            return true;
+    }
+}
+
+/* Draw all conclusions and return the number of the resulting context. */
+static UINT32 demand_intern(struct demand *d)
+{
+    UINT32 n = 2u * d->words, hash = 2166136261u, k, slot;
+
+    while (d->sp)
+    {
+        UINT32 atom = d->stack[--d->sp] / 2u, link;
+
+        if (!demand_close_atom(d, atom)) goto contradiction;
+        for (link = d->atoms[atom].user_first; link; link = d->links[link * 2u + 1u])
+            if (!demand_close_atom(d, d->links[link * 2u])) goto contradiction;
+    }
+
+    for (k = 0; k < n; ++k) hash = (hash ^ d->tmp[k]) * 16777619u;
+    hash ^= hash >> 15;
+    for (slot = hash & d->table_mask; d->table[slot]; slot = (slot + 1u) & d->table_mask)
+        if (!memcmp(d->pool + (size_t)(d->table[slot] - 1u) * n, d->tmp, n * sizeof(UINT32)))
+            return d->table[slot] - 1u;
+    if (d->ctx_cnt == d->ctx_cap)
+    {
+        d->failed = true;
+        return 0;
+    }
+    memcpy(d->pool + (size_t)d->ctx_cnt * n, d->tmp, n * sizeof(UINT32));
+    d->table[slot] = ++d->ctx_cnt;
+    return d->ctx_cnt - 1u;
+
+contradiction:
+    d->sp = 0;
+    return XS_DEMAND_NEVER;
+}
+
+static struct demand_memo *demand_lookup(struct demand *d, enum demand_op op, UINT32 a, UINT32 b)
+{
+    UINT64 key = ((UINT64)op << 62) | ((UINT64)a << 31) | b, hash;
+    UINT32 slot;
+
+    if (d->memo_cnt * 2u > d->memo_mask)
+    {
+        UINT32 mask = d->memo_mask * 2u + 1u, k;
+        struct demand_memo *grown = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (mask + (size_t)1u) * sizeof(*grown));
+
+        if (!grown)
+        {
+            d->failed = true;
+            memset(d->memo, 0, (d->memo_mask + (size_t)1u) * sizeof(*d->memo));
+        }
+        else
+        {
+            for (k = 0; k <= d->memo_mask; ++k)
+            {
+                if (!d->memo[k].used) continue;
+                hash = d->memo[k].key * 0x9e3779b97f4a7c15ull;
+                for (slot = (UINT32)(hash >> 32) & mask; grown[slot].used; slot = (slot + 1u) & mask) {}
+                grown[slot] = d->memo[k];
+            }
+            HeapFree(GetProcessHeap(), 0, d->memo);
+            d->memo = grown;
+            d->memo_mask = mask;
+        }
+    }
+    hash = key * 0x9e3779b97f4a7c15ull;
+    for (slot = (UINT32)(hash >> 32) & d->memo_mask; d->memo[slot].used; slot = (slot + 1u) & d->memo_mask)
+        if (d->memo[slot].key == key) return &d->memo[slot];
+    d->memo[slot].key = key;
+    return &d->memo[slot];
+}
+
+static UINT32 demand_remember(struct demand *d, struct demand_memo *memo, UINT32 result)
+{
+    memo->used = 1u;
+    memo->result = result;
+    ++d->memo_cnt;
+    return result;
+}
+
+static const UINT32 *demand_bits(const struct demand *d, UINT32 ctx)
+{
+    return d->pool + (size_t)ctx * 2u * d->words;
+}
+
+static UINT32 demand_add(struct demand *d, UINT32 ctx, UINT32 id, bool value)
+{
+    UINT32 atom = demand_atom(d, id);
+    struct demand_memo *memo;
+    int known;
+
+    if (ctx == XS_DEMAND_NEVER || atom == XS_DEMAND_NO_ATOM) return ctx;
+    known = demand_known(d, demand_bits(d, ctx), atom);
+    if (known >= 0) return known == (int)value ? ctx : XS_DEMAND_NEVER;
+    memo = demand_lookup(d, DEMAND_OP_ADD, ctx, atom * 2u + value);
+    if (memo->used) return memo->result;
+    memcpy(d->tmp, demand_bits(d, ctx), 2u * d->words * sizeof(UINT32));
+    demand_assume(d, atom, value);
+    return demand_remember(d, memo, demand_intern(d));
+}
+
+static UINT32 demand_meet(struct demand *d, UINT32 a, UINT32 b)
+{
+    struct demand_memo *memo;
+    UINT32 k;
+
+    if (a == b || b == XS_DEMAND_NEVER) return a;
+    if (a == XS_DEMAND_NEVER) return b;
+    if (!a || !b) return 0;
+    if (a > b) { k = a; a = b; b = k; }
+    memo = demand_lookup(d, DEMAND_OP_MEET, a, b);
+    if (memo->used) return memo->result;
+    for (k = 0; k < 2u * d->words; ++k) d->tmp[k] = demand_bits(d, a)[k] & demand_bits(d, b)[k];
+    return demand_remember(d, memo, demand_intern(d));
+}
+
+/* Put every literal of the set under construction up for closing. False if it contradicts itself. */
+static bool demand_reopen(struct demand *d)
+{
+    UINT32 w, bits;
+
+    for (w = 0; w < d->words; ++w)
+    {
+        if (d->tmp[w] & d->tmp[d->words + w])
+        {
+            d->sp = 0;
+            return false;
+        }
+        for (bits = d->tmp[w] | d->tmp[d->words + w]; bits; bits &= bits - 1u)
+        {
+            UINT32 atom = w * 32u;
+            UINT32 low = bits & (0u - bits);
+
+            while (low >>= 1) ++atom;
+            d->stack[d->sp++] = atom * 2u;
+        }
+    }
+    return true;
+}
+
+static UINT32 demand_both(struct demand *d, UINT32 a, UINT32 b)
+{
+    struct demand_memo *memo;
+    UINT32 k;
+
+    if (a == b || !b) return a;
+    if (a == XS_DEMAND_NEVER || b == XS_DEMAND_NEVER) return XS_DEMAND_NEVER;
+    if (!a) return b;
+    if (a > b) { k = a; a = b; b = k; }
+    memo = demand_lookup(d, DEMAND_OP_BOTH, a, b);
+    if (memo->used) return memo->result;
+    for (k = 0; k < 2u * d->words; ++k) d->tmp[k] = demand_bits(d, a)[k] | demand_bits(d, b)[k];
+    return demand_remember(d, memo, demand_reopen(d) ? demand_intern(d) : XS_DEMAND_NEVER);
+}
+
+/* The context of the operands a phi of block B takes over predecessor edge K, given that of the phi. */
+static UINT32 demand_project(struct demand *d, UINT32 ctx, UINT32 b, UINT32 k)
+{
+    struct opt_fn *fn = d->fn;
+    UINT32 edge = fn->bbs[b].pred_off + k, label = fn->bbs[fn->preds[edge]].label_id, w, i, j;
+    struct demand_memo *memo;
+    bool possible = true;
+
+    if (!ctx || ctx == XS_DEMAND_NEVER) return ctx;
+    memo = demand_lookup(d, DEMAND_OP_PROJECT, ctx, edge);
+    if (memo->used) return memo->result;
+    memset(d->tmp, 0, 2u * d->words * sizeof(UINT32));
+    for (w = 0; w < 2u * d->words; ++w)
+    {
+        UINT32 bits = demand_bits(d, ctx)[w];
+
+        for (i = 0; bits; ++i, bits >>= 1)
+            if ((bits & 1u) && d->atoms[(w % d->words) * 32u + i].bb != b
+                    && bb_dominates(fn, d->atoms[(w % d->words) * 32u + i].bb, b))
+                d->tmp[w] |= 1u << i;
+    }
+    possible = demand_reopen(d);
+    for (w = 0; w < 2u * d->words && possible; ++w)
+    {
+        UINT32 bits = demand_bits(d, ctx)[w];
+
+        for (i = 0; bits && possible; ++i, bits >>= 1)
+        {
+            const struct demand_atom *atom = &d->atoms[(w % d->words) * 32u + i];
+            const UINT32 *phi;
+            UINT32 wc;
+
+            if (!(bits & 1u) || atom->bb != b || atom->kind != DEMAND_PHI) continue;
+            if (!(phi = get_fn_def(d->m, fn, atom->id, NULL, &wc))) continue;
+            for (j = 3; j + 1u < wc; j += 2u)
+                if (phi[j + 1u] == label) possible = possible && demand_assume(d, demand_atom(d, phi[j]), w < d->words);
+        }
+    }
+    if (!possible) d->sp = 0;
+    return demand_remember(d, memo, possible ? demand_intern(d) : XS_DEMAND_NEVER);
+}
+
+/* What is known at the end of P given that control goes on to B. */
+static UINT32 demand_edge(struct demand *d, UINT32 p, UINT32 b)
+{
+    const struct opt_fn *fn = d->fn;
+    INT32 last = fn->bbs[p].last;
+    const UINT32 *w;
+
+    if (last < 0 || fn->insts[last].op != OP_BranchConditional) return d->facts[p];
+    w = d->m->wp.data + fn->insts[last].w_off;
+    if (w[2] == w[3]) return d->facts[p];
+    return demand_add(d, d->facts[p], w[1], fn->bbs[b].label_id == w[2]);
+}
+
+static bool demand_note(struct demand *d, UINT32 id, UINT32 ctx)
+{
+    UINT32 met;
+
+    if (ctx == XS_DEMAND_NEVER || id >= d->cap || d->m->id_fdef_inst[id] < 0) return false;
+    met = demand_meet(d, d->need[id], ctx);
+    if (met == d->need[id]) return false;
+    d->need[id] = met;
+    return true;
+}
+
+static UINT32 demand_new_atom(struct demand *d, UINT32 id)
+{
+    const struct spv_mod *m = d->m;
+    struct demand_atom *x;
+    UINT32 zero, inner;
+    const UINT32 *w;
+    UINT16 op;
+
+    if (id >= d->cap || m->id_type[id] != m->t_bool || !(w = get_fn_def(m, d->fn, id, &op, NULL)))
+        return demand_atom(d, id);
+    if (d->atom_of[id] != XS_DEMAND_NO_ATOM || d->atom_cnt == XS_DEMAND_ATOMS) return d->atom_of[id];
+    x = &d->atoms[d->atom_cnt];
+    memset(x, 0, sizeof(*x));
+    x->id = id;
+    x->bb = d->fn->insts[m->id_fdef_inst[id]].bb;
+    x->a = x->b = XS_DEMAND_NO_ATOM;
+    switch (op)
+    {
+        case OP_LogicalNot: x->kind = DEMAND_NOT; break;
+        case OP_LogicalAnd: x->kind = DEMAND_AND; break;
+        case OP_LogicalOr: x->kind = DEMAND_OR; break;
+        case OP_GroupNonUniformAny: case OP_SubgroupAnyKHR: x->kind = DEMAND_ANY; break;
+        case OP_GroupNonUniformAll: case OP_SubgroupAllKHR: x->kind = DEMAND_ALL; break;
+        case OP_Phi: x->kind = DEMAND_PHI; break;
+        case OP_IEqual:
+        case OP_INotEqual:
+            if (is_const32(m, w[4], &zero) && !zero && (inner = get_self_ballot_predicate(m, d->fn, w[3])))
+            {
+                x->kind = op == OP_IEqual ? DEMAND_NONE : DEMAND_ANY;
+                x->a = inner; /* an id until demand_link() */
+            }
+            break;
+        default: break;
+    }
+    return d->atom_of[id] = d->atom_cnt++;
+}
+
+/* Find the atoms and connect them. */
+static bool demand_collect(struct demand *d)
+{
+    struct spv_mod *m = d->m;
+    struct opt_fn *fn = d->fn;
+    UINT32 i, k, wc;
+    const UINT32 *w;
+    INT32 ii;
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT32 id, atom;
+
+            w = m->wp.data + fn->insts[ii].w_off;
+            fn->insts[ii].bb = fn->rpo[i];
+            if (fn->insts[ii].op == OP_Select && fn->insts[ii].wc == 6u) id = w[3];
+            else if (fn->insts[ii].op == OP_BranchConditional) id = w[1];
+            else continue;
+            atom = demand_new_atom(d, id);
+            if (atom < XS_DEMAND_FALSE) ++d->atoms[atom].tests;
+        }
+    }
+    for (i = 0; i < d->atom_cnt; ++i)
+    {
+        enum demand_atom_kind kind = d->atoms[i].kind;
+        UINT32 a, b;
+
+        if (kind == DEMAND_LEAF || !(w = get_fn_def(m, fn, d->atoms[i].id, NULL, &wc))) continue;
+        if (kind == DEMAND_PHI)
+        {
+            for (k = 3; k + 1u < wc; k += 2u) demand_new_atom(d, w[k]);
+            continue;
+        }
+        if (kind == DEMAND_NOT) a = w[3];
+        else if (kind == DEMAND_AND || kind == DEMAND_OR) a = w[3];
+        else if (d->atoms[i].a != XS_DEMAND_NO_ATOM) a = d->atoms[i].a;
+        else a = fn->insts[m->id_fdef_inst[d->atoms[i].id]].op >= OP_SubgroupAllKHR ? w[3] : w[4];
+        b = kind == DEMAND_AND || kind == DEMAND_OR ? w[4] : 0;
+        a = demand_new_atom(d, a);
+        b = b ? demand_new_atom(d, b) : XS_DEMAND_NO_ATOM;
+        d->atoms[i].a = a;
+        d->atoms[i].b = b;
+    }
+    if (!d->atom_cnt) return true;
+
+    d->words = (d->atom_cnt + 31u) / 32u;
+    d->links = HeapAlloc(GetProcessHeap(), 0, (d->atom_cnt * 2u + 1u) * 2u * sizeof(UINT32));
+    d->tmp = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2u * d->words * sizeof(UINT32));
+    d->stack = HeapAlloc(GetProcessHeap(), 0, (d->atom_cnt * 2u + 1u) * sizeof(UINT32));
+    if (!d->links || !d->tmp || !d->stack) return false;
+    d->link_cnt = 1u;
+    for (i = 0; i < d->atom_cnt; ++i)
+    {
+        UINT32 operand[2];
+
+        operand[0] = d->atoms[i].a;
+        operand[1] = d->atoms[i].b;
+        for (k = 0; k < 2u; ++k)
+        {
+            if (operand[k] >= XS_DEMAND_FALSE) continue;
+            d->links[d->link_cnt * 2u] = i;
+            d->links[d->link_cnt * 2u + 1u] = d->atoms[operand[k]].user_first;
+            d->atoms[operand[k]].user_first = d->link_cnt++;
+        }
+    }
+
+    d->table_mask = 0xffffu;
+    d->ctx_cap = min(d->table_mask / 2u, XS_DEMAND_POOL / (2u * d->words));
+    d->pool = HeapAlloc(GetProcessHeap(), 0, (size_t)d->ctx_cap * 2u * d->words * sizeof(UINT32));
+    d->table = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (d->table_mask + (size_t)1u) * sizeof(UINT32));
+    d->memo_mask = 0xffffu;
+    d->memo = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (d->memo_mask + (size_t)1u) * sizeof(*d->memo));
+    if (!d->pool || !d->table || !d->memo) return false;
+    return demand_intern(d) == 0; /* nothing known */
+}
+
+/* Follow the selects from ID whose condition CTX knows. */
+static bool demand_reaches(const struct demand *d, UINT32 ctx, UINT32 id, UINT32 target)
+{
+    const UINT32 *w;
+    UINT32 depth, wc;
+    UINT16 op;
+    int known;
+
+    for (depth = 0; depth < 16u; ++depth)
+    {
+        if (id == target) return true;
+        if (!(w = get_fn_def(d->m, d->fn, id, &op, &wc)) || op != OP_Select || wc != 6u) return false;
+        if ((known = demand_value(d, ctx, w[3])) < 0) return false;
+        id = known ? w[4] : w[5];
+    }
+    return false;
+}
+
+/* Which operand of an and/or is evaluated first. The other only counts where the first leaves the result open. The more
+ * a condition decides otherwise the more there is to gain from the values behind it being needed under it only. */
+static bool demand_second_first(const struct demand *d, UINT32 a, UINT32 b)
+{
+    UINT32 x = demand_atom(d, a), y = demand_atom(d, b);
+    UINT32 tx = x < XS_DEMAND_FALSE ? d->atoms[x].tests : 0, ty = y < XS_DEMAND_FALSE ? d->atoms[y].tests : 0;
+
+    return ty > tx;
+}
+
+/* Is the value the same as one of its operands in this context? Returns that operand, or 0. */
+static UINT32 demand_same_as(struct demand *d, const struct opt_inst *in, const UINT32 *w, UINT32 ctx)
+{
+    int known;
+
+    if (in->op == OP_Select && in->wc == 6u)
+    {
+        if (d->rep[w[2]]) return d->rep[w[2]];
+        if ((known = demand_value(d, ctx, w[3])) >= 0) return known ? w[4] : w[5];
+    }
+    else if (in->op == OP_LogicalAnd || in->op == OP_LogicalOr)
+    {
+        int neutral = in->op == OP_LogicalAnd;
+
+        if (demand_value(d, ctx, w[3]) == neutral) return w[4];
+        if (demand_value(d, ctx, w[4]) == neutral) return w[3];
+    }
+    return 0;
+}
+
+/* Reads of an image at any coordinate at all have no effect but their result. The ones here also don't look at the
+ * coordinates of other lanes. The image itself still has to be a valid one. */
+static bool demand_reads_image(UINT16 op)
+{
+    return op == OP_ImageSampleExplicitLod || op == OP_ImageSampleDrefExplicit || op == OP_ImageSampleProjExplicit
+            || op == OP_ImageFetch || op == OP_ImageGather || op == OP_ImageDrefGather;
+}
+
+/* The same goes for reads of buffers, whose bounds the host checks. This returns the access chain of such a read. Its
+ * indices up to *STRICT choose the descriptor, which has to be a valid one. */
+static const UINT32 *demand_reads_buffer(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in,
+        UINT32 *strict)
+{
+    const UINT32 *w = m->wp.data + in->w_off, *chain;
+    UINT32 base, index, wc;
+    UINT16 op;
+
+    if (in->op != OP_Load || in->wc < 4u) return NULL;
+    if (!(chain = get_fn_def(m, fn, w[3], &op, &wc)) || op != OP_AccessChain || wc < 5u) return NULL;
+    if (chain[3] >= m->id_cap || m->id_gdef[chain[3]] < 0) return NULL;
+    w = m->wp.data + m->ginsts[m->id_gdef[chain[3]]].w_off;
+    if (m->ginsts[m->id_gdef[chain[3]]].op != OP_Variable || w[3] != SC_StorageBuffer) return NULL;
+    switch (get_resource_access(m, fn, in, &base, &index))
+    {
+        case RESOURCE_NONE: *strict = 3; return chain;
+        case RESOURCE_SLOT: *strict = 4; return chain;
+        default: return NULL;
+    }
+}
+
+static bool demand_sweep_block(struct demand *d, UINT32 b)
+{
+    struct spv_mod *m = d->m;
+    struct opt_fn *fn = d->fn;
+    UINT32 facts = d->facts[b], k, j;
+    bool changed = false;
+    INT32 ii;
+
+    for (ii = fn->bbs[b].last; ii >= 0; ii = fn->insts[ii].prev)
+    {
+        const struct opt_inst *in = &fn->insts[ii];
+        const UINT32 *w = m->wp.data + in->w_off, *chain;
+        UINT32 rid = inst_res_id(w), wc = in->wc, ctx = facts, same, strict;
+
+        if (in->op == OP_LoopMerge || in->op == OP_SelectionMerge || in->op == OP_Branch) continue;
+        if (rid && rid < d->cap && (in->op == OP_Phi || in->op == OP_Select || m->id_type[rid] == m->t_bool
+                || is_trap_free_pure_op(m, in)))
+        {
+            if (d->need[rid] == XS_DEMAND_NEVER) continue;
+            ctx = demand_both(d, d->need[rid], facts);
+            /* A condition whose value the context knows is a constant, which needs nothing. */
+            if (demand_value(d, ctx, rid) >= 0) continue;
+        }
+
+        if (in->op == OP_Phi)
+        {
+            for (k = 3; k + 1u < wc; k += 2u)
+            {
+                UINT32 p = find_bb_by_label(d->lbl_bb, d->cap, w[k + 1u]);
+
+                for (j = 0; j < fn->bbs[b].pred_cnt; ++j)
+                    if (fn->preds[fn->bbs[b].pred_off + j] == p) break;
+                if (j == fn->bbs[b].pred_cnt) continue;
+                changed |= demand_note(d, w[k], demand_both(d, demand_project(d, ctx, b, j), demand_edge(d, p, b)));
+            }
+        }
+        else if ((same = demand_same_as(d, in, w, ctx)))
+        {
+            changed |= demand_note(d, same, ctx);
+        }
+        else if (in->op == OP_Select && wc == 6u && m->id_type[w[3]] == m->t_bool)
+        {
+            changed |= demand_note(d, w[3], ctx);
+            changed |= demand_note(d, w[4], demand_add(d, ctx, w[3], true));
+            changed |= demand_note(d, w[5], demand_add(d, ctx, w[3], false));
+        }
+        else if (in->op == OP_LogicalAnd || in->op == OP_LogicalOr)
+        {
+            UINT32 first = demand_second_first(d, w[3], w[4]) ? 4u : 3u;
+
+            changed |= demand_note(d, w[first], ctx);
+            changed |= demand_note(d, w[7u - first], demand_add(d, ctx, w[first], in->op == OP_LogicalAnd));
+        }
+        else if (demand_reads_image(in->op) && rid && rid < d->cap)
+        {
+            changed |= demand_note(d, w[3], facts);
+            if (d->need[rid] == XS_DEMAND_NEVER) continue;
+            ctx = demand_both(d, d->need[rid], facts);
+            for (k = 4; k < wc; ++k)
+                if (is_id_operand(w, wc, k, false)) changed |= demand_note(d, w[k], ctx);
+        }
+        else if (rid && rid < d->cap && (chain = demand_reads_buffer(m, fn, in, &strict)))
+        {
+            if (strict == 4u) changed |= demand_note(d, chain[4], facts);
+            if (d->need[rid] == XS_DEMAND_NEVER) continue;
+            changed |= demand_note(d, w[3], demand_both(d, d->need[rid], facts));
+        }
+        else if (in->op == OP_AccessChain && rid && rid < d->cap)
+        {
+            /* Only computes an address. What goes through it has its own demands. */
+            if (d->need[rid] == XS_DEMAND_NEVER) continue;
+            ctx = demand_both(d, d->need[rid], facts);
+            for (k = 3; k < wc; ++k)
+                if (is_id_operand(w, wc, k, false)) changed |= demand_note(d, w[k], ctx);
+        }
+        else
+        {
+            if (!is_trap_free_pure_op(m, in))
+            {
+                ctx = facts;
+                if ((in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap) || is_group_vote_op(in->op)
+                        || (in->op >= OP_DPdx && in->op <= OP_FwidthCoarse) || in->op == OP_FunctionCall
+                        || in->op == OP_ImageSampleImplicitLod || in->op == OP_ImageSampleDrefImplicit
+                        || in->op == OP_ImageSampleProjImplicit || in->op == OP_ImageQueryLod)
+                    ctx = 0;
+            }
+            for (k = 1; k < wc; ++k)
+                if (is_id_operand(w, wc, k, false)) changed |= demand_note(d, w[k], ctx);
+        }
+    }
+    return changed;
+}
+
+static bool demand_apply(struct demand *d, bool *changed_out)
+{
+    struct spv_mod *m = d->m;
+    struct opt_fn *fn = d->fn;
+    UINT32 c_true = m->c_true, c_false = m->c_false, i, k;
+    bool changed = false;
+    INT32 ii, next;
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = next)
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            UINT32 rid = inst_res_id(w), ctx, to = 0;
+            int known;
+
+            next = in->next;
+            if (!rid || rid >= d->cap) continue;
+            if (d->need[rid] == XS_DEMAND_NEVER)
+            {
+                d->rep[rid] = 0;
+                continue;
+            }
+            ctx = demand_both(d, d->need[rid], d->facts[fn->rpo[i]]);
+            if ((known = demand_value(d, ctx, rid)) >= 0) to = known ? c_true : c_false;
+            else to = demand_same_as(d, in, w, ctx);
+            d->rep[rid] = to;
+            if (!to) continue;
+            propagate_decor_on_replace(m, rid, to);
+            in->dead = 1;
+            bb_unlink_inst(fn, ii);
+            changed = true;
+        }
+    }
+    if (!changed) return true;
+    *changed_out = true;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+
+            for (k = 1; k < fn->insts[ii].wc; ++k)
+                if (is_id_operand(w, fn->insts[ii].wc, k, false) && w[k] < d->cap && d->rep[w[k]])
+                    w[k] = resolve_rep(d->rep, d->cap, w[k]);
+        }
+    }
+    return true;
+}
+
+/* Returns false if the function is more than this can handle; nothing has changed then. */
+static bool fn_demand(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    struct demand d = {0};
+    bool done = false, changed = true;
+    UINT32 i, sweep;
+    INT32 ii;
+
+    if (!mod_get_const_bool(m, true) || !mod_get_const_bool(m, false)) return false;
+    d.m = m;
+    d.fn = fn;
+    d.cap = m->id_cap;
+    d.atom_of = HeapAlloc(GetProcessHeap(), 0, d.cap * sizeof(UINT32));
+    d.lbl_bb = HeapAlloc(GetProcessHeap(), 0, d.cap * sizeof(UINT32));
+    d.need = HeapAlloc(GetProcessHeap(), 0, d.cap * sizeof(UINT32));
+    d.rep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, d.cap * sizeof(UINT32));
+    d.facts = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt * sizeof(UINT32));
+    d.atoms = HeapAlloc(GetProcessHeap(), 0, XS_DEMAND_ATOMS * sizeof(*d.atoms));
+    if (!d.atom_of || !d.lbl_bb || !d.need || !d.rep || !d.facts || !d.atoms) goto cleanup;
+    memset(d.atom_of, 0xff, d.cap * sizeof(UINT32));
+    memset(d.lbl_bb, 0xff, d.cap * sizeof(UINT32));
+    memset(d.need, 0xff, d.cap * sizeof(UINT32));
+    for (i = 0; i < fn->bb_cnt; ++i)
+        if (fn->bbs[i].label_id < d.cap) d.lbl_bb[fn->bbs[i].label_id] = i;
+
+    if (!demand_collect(&d)) goto cleanup;
+    if (!d.atom_cnt)
+    {
+        done = true;
+        goto cleanup;
+    }
+
+    for (i = 1; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 b = fn->rpo[i];
+
+        d.facts[b] = d.facts[fn->bbs[b].idom];
+        if (fn->bbs[b].pred_cnt == 1u) d.facts[b] = demand_edge(&d, fn->preds[fn->bbs[b].pred_off], b);
+        if (d.facts[b] == XS_DEMAND_NEVER) d.facts[b] = 0; /* never runs */
+    }
+
+    /* select(c, x, y) is x if x comes down to y whenever c is false. */
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+
+            if (fn->insts[ii].op != OP_Select || fn->insts[ii].wc != 6u || demand_atom(&d, w[3]) >= XS_DEMAND_FALSE)
+                continue;
+            if (demand_reaches(&d, demand_add(&d, 0, w[3], false), w[4], w[5])) d.rep[w[2]] = w[4];
+            else if (demand_reaches(&d, demand_add(&d, 0, w[3], true), w[5], w[4])) d.rep[w[2]] = w[5];
+        }
+    }
+
+    for (sweep = 0; changed && !d.failed && sweep < XS_DEMAND_SWEEPS; ++sweep)
+        for (changed = false, i = fn->rpo_cnt; i-- > 0; )
+            changed |= demand_sweep_block(&d, fn->rpo[i]);
+    if (!changed && !d.failed) done = demand_apply(&d, changed_out);
+
+cleanup:
+    HeapFree(GetProcessHeap(), 0, d.memo);
+    HeapFree(GetProcessHeap(), 0, d.table);
+    HeapFree(GetProcessHeap(), 0, d.pool);
+    HeapFree(GetProcessHeap(), 0, d.stack);
+    HeapFree(GetProcessHeap(), 0, d.tmp);
+    HeapFree(GetProcessHeap(), 0, d.links);
+    HeapFree(GetProcessHeap(), 0, d.atoms);
+    HeapFree(GetProcessHeap(), 0, d.facts);
+    HeapFree(GetProcessHeap(), 0, d.rep);
+    HeapFree(GetProcessHeap(), 0, d.need);
+    HeapFree(GetProcessHeap(), 0, d.lbl_bb);
+    HeapFree(GetProcessHeap(), 0, d.atom_of);
+    return done;
+}
+
+/* ============================================================================
  * Pass 5c: Intra-Block Consecutive Identical OpControlBarrier Deduplication
  * ============================================================================ */
 
@@ -8423,6 +9458,8 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
     hdr_env = getenv("XS_SPV_LICM_LOADS_HDR");
     m.licm_force_hdr = hdr_env && hdr_env[0] && strcmp(hdr_env, "0") != 0;
     m.licm_auto = !hdr_env && xs_spv_feature_on("XS_SPV_LICM_AUTO");
+    m.demand = xs_spv_feature_on("XS_SPV_DEMAND");
+    m.own_bits = xs_spv_feature_on("XS_SPV_OWN_BITS");
 
     /* Step 1: Build CFG + Dominators and run pruned mem2reg on every function.
      * On massive CFGs (>4096 reachable BBs, e.g. 20k-32k-BB megakernels), skip
@@ -8468,12 +9505,14 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 {
                     if (!fn_local_mem2reg(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 }
+                if (!giant_fn && m.own_bits && !fn_own_bits(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_simplify_guarded_nested_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_combine_nested_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_combine_shared_cond_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_factor_select_ops(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_gvn_facts_simplify(&m, fn, giant_fn, &any_changed)) { mod_free(&m); return false; }
-                if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                if ((giant_fn || !m.demand || !fn_demand(&m, fn, &any_changed))
+                        && !fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (round < 2u) fn_opt_mul_legacy(&m, fn, opt_flags, &any_changed);
                 if (round < 2u && !giant_fn)
                 {

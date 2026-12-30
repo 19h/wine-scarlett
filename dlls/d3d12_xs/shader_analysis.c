@@ -167,7 +167,7 @@ static bool mask_test_sdst(const struct xs_reg_live *m, UINT16 dst, bool wide)
     return true;
 }
 
-static bool inst_modifies_exec(const struct xs_gfx10_inst *in)
+bool inst_modifies_exec(const struct xs_gfx10_inst *in)
 {
     if (in->enc == GFX10_ENC_SOP1)
     {

@@ -6620,7 +6620,12 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
             AcquireSRWLockExclusive(&q->dev->dump_set_lock);
             /* The target debugger disables batching and residency sweeps.
              * A player capture needs the ordinary execution paths intact. */
-            if (XS_GETENV("XS_CAPTURE_PRESENT_ONLY")) q->dev->capture_present = 1;
+            if (XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
+            {
+                InterlockedExchange(&q->dev->capture_bytes, 0);
+                InterlockedExchange(&q->dev->capture_copies, 0);
+                q->dev->capture_present = 1;
+            }
             else q->dev->dump_collect = 1;
             ReleaseSRWLockExclusive(&q->dev->dump_set_lock);
         }

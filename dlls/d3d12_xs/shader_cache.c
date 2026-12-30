@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x585343bdu/* Guard-set select unwrapping incl. forward-phi/implication, pressure-aware LICM, page-table lookup, KHR vote, legacy compute lowering, hot helper outlining, PS/VS/CS forward branches, wider deferred lane masks incl. mesh/folded-wave64 integer and float writes, three-round pure-arm/switch if-conversion with large-arm gating, scalar retention and load/image/SDWA/DS/FLAT/VOP3C/readfirstlane/VINTRP deferral of lane-local VGPR merges, expanded lane-local opcode set incl. VOP2 pack/f16/co-issue carry and partial-bool-type switch support, entry-block lane mask for compute mask tests, raw VOP1 float-to-int conversion, shared buffer-coordinate dword shifts, wrap-safe ALU shift distribution, default all-stage KHR ballot lowering, observed old-destination liveness with cmpx/saveexec narrowing, bitcast-aware nested-select arm combining gated on block-local condition reuse, select-operand factoring across private same-op select arms, shared-condition select folding and same-condition wrapped-arm collapse, single-use AND/OR nested-select folding, guarded nested-select condition implication, dynamic image copies and scalar mask provenance, single-use non-mesh nested-select arm combining, generic folded-wave64 compute loop form, mesh groups of independent waves run as a loop over one 32-lane host group, only what has no effect and can't fault runs ahead of its branch, structured control flow from the dominator tree, values computed only for the lanes that need them, own bits of lane masks, loop pass caps as part of the exit condition. */
+#define SHADER_CACHE_VERSION 0x585343beu /* Preserve live values across operandless vector instructions. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */
@@ -1109,6 +1109,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
             | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
     diagnostic = probe || xs_shader_diag_enabled(xs_cur_shader_tag)
+            || (stage == XS_STAGE_VS && xs_shader_capture_vertices(xs_cur_shader_tag))
             || (stage == XS_STAGE_PS && xs_null_page_probe_enabled());
     reuse = !diagnostic && !xs_shader_report_mode() && !xs_shader_strict_mode();
     if (reuse && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
@@ -1191,6 +1192,19 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     *spirv_out = res.words;
     *spirv_size_out = (SIZE_T)res.word_count * sizeof(UINT32);
+    if (stage == XS_STAGE_VS && xs_shader_capture_vertices(xs_cur_shader_tag))
+    {
+        const char *dir = XS_GETENV("XS_CORPUS_DIR");
+        char path[MAX_PATH];
+
+        /* This module deliberately bypasses the normal cache. Preserve
+         * the exact instrumented variant in the session that used it. */
+        if (dir && *dir && strlen(dir) + 52 < sizeof(path))
+        {
+            snprintf(path, sizeof(path), "%s\\probe-%016I64x%016I64x.spv", dir, h0, h1);
+            write_file_once(path, *spirv_out, *spirv_size_out);
+        }
+    }
     if (!diagnostic)
     {
         cache_mem_store(h0, h1, *spirv_out, *spirv_size_out);

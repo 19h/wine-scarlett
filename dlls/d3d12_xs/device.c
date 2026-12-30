@@ -5051,6 +5051,12 @@ void xs_device_release(struct xs_device *dev)
         if (dev->mesh_merge_signature) ID3D12CommandSignature_Release(dev->mesh_merge_signature);
         for (unsigned int i = 0; i < ARRAY_SIZE(dev->mesh_stride_signatures); ++i)
             if (dev->mesh_stride_signatures[i]) ID3D12CommandSignature_Release(dev->mesh_stride_signatures[i]);
+        if (dev->capture_switch) ID3D12Resource_Release(dev->capture_switch);
+        if (dev->diag_buf)
+        {
+            if (dev->diag_ptr) ID3D12Resource_Unmap(dev->diag_buf, 0, NULL);
+            ID3D12Resource_Release(dev->diag_buf);
+        }
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
         if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);
         if (dev->detile_rs) ID3D12RootSignature_Release(dev->detile_rs);

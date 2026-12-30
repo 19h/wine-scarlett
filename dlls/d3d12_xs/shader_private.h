@@ -358,6 +358,18 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
 #define XS_INST_SSAMP_UNIFORM   0x40u
 #define XS_INST_MIMG_FLOAT_ONLY 0x80u
 
+/* Destination and source fields in these encodings are padding. They
+ * neither define a vector register nor consume a scalar or vector input. */
+static inline bool xs_vop1_no_operands(const struct xs_gfx10_inst *in)
+{
+    UINT32 op;
+
+    if (in->enc == GFX10_ENC_VOP1) op = in->op;
+    else if (in->enc == GFX10_ENC_VOP3 && in->op >= 0x180u) op = in->op - 0x180u;
+    else return false;
+    return op == 0x00u || op == 0x1bu || op == 0x41u; /* v_nop, v_pipeflush, v_clrexcp */
+}
+
 static inline bool xs_vector_alu_wide(const struct xs_gfx10_inst *in)
 {
     if (in->enc == GFX10_ENC_VOP1)
@@ -488,6 +500,7 @@ struct xs_spirv_result
 
 extern __thread UINT32 xs_cur_shader_tag; /* container bytes 4..7 of the shader being translated */
 bool xs_shader_diag_enabled(UINT32 tag);
+bool xs_shader_capture_vertices(UINT32 tag);
 bool xs_null_page_probe_enabled(void);
 struct xs_primitive_probe
 {

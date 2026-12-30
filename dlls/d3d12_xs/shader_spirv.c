@@ -4908,10 +4908,23 @@ bool xs_shader_diag_enabled(UINT32 tag)
     return false;
 }
 
-static void emit_diag_records(struct spv_ctx *c, UINT32 count, const UINT32 *tags,
-        const UINT32 *values, UINT32 detail)
+bool xs_shader_capture_vertices(UINT32 tag)
 {
-    UINT32 arr, ptr, img, tptr, first, i, k;
+    const char *p = XS_GETENV("XS_CAPTURE_VERTICES");
+    while (p && *p)
+    {
+        char *end;
+        UINT32 value = strtoul(p, &end, 16);
+        if (p == end || (*end && *end != ',')) break;
+        if (value == tag) return true;
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
+static UINT32 diag_image_ptr(struct spv_ctx *c)
+{
+    UINT32 arr, ptr;
 
     ensure_img_buf_uav_type(c);
     if (!c->t_ptr_img_u32)
@@ -4927,12 +4940,18 @@ static void emit_diag_records(struct spv_ctx *c, UINT32 count, const UINT32 *tag
     spv_op(&c->sec_body, SpvOpAccessChain, 5);
     spv_put(&c->sec_body, c->t_ptr_uc_img_buf_uav); spv_put(&c->sec_body, ptr);
     spv_put(&c->sec_body, arr); spv_put(&c->sec_body, const_u32(c, XS_DESC_DIAG_SLOT));
+    return ptr;
+}
+
+static UINT32 diag_reserve(struct spv_ctx *c, UINT32 ptr, UINT32 word, UINT32 count)
+{
+    UINT32 tptr, first;
     {
-        UINT32 zero_i = emit_bitcast(c, c->t_i32, const_u32(c, 0)), zero_u = const_u32(c, 0);
+        UINT32 index = emit_bitcast(c, c->t_i32, const_u32(c, word)), zero_u = const_u32(c, 0);
         tptr = alloc_id(c);
         spv_op(&c->sec_body, SpvOpImageTexelPointer, 6);
         spv_put(&c->sec_body, c->t_ptr_img_u32); spv_put(&c->sec_body, tptr);
-        spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, zero_i);
+        spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, index);
         spv_put(&c->sec_body, zero_u);
     }
     {
@@ -4943,6 +4962,62 @@ static void emit_diag_records(struct spv_ctx *c, UINT32 count, const UINT32 *tag
         spv_put(&c->sec_body, scope); spv_put(&c->sec_body, sem);
         spv_put(&c->sec_body, const_u32(c, count));
     }
+    return first;
+}
+
+/* Preserve the actual clip-space exports, including NaNs and signed zero.
+ * The control word is switched on the command stream, never by CPU timing.
+ * Allocate complete records and report overflow rather than wrapping. */
+static void emit_vertex_capture(struct spv_ctx *c)
+{
+    UINT32 ptr = diag_image_ptr(c), img = emit_load(c, c->t_img_buf_uav, ptr);
+    UINT32 index = emit_bitcast(c, c->t_i32, const_u32(c, XS_DIAG_WORDS));
+    UINT32 control = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, index);
+    UINT32 enabled = emit_binop(c, SpvOpINotEqual, c->t_bool,
+            emit_extract(c, c->t_u32, control, 0), const_u32(c, 0));
+    UINT32 active = alloc_id(c), write = alloc_id(c), next = alloc_id(c), end = alloc_id(c);
+    UINT32 slot, valid, base, pos, values[6], i;
+
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, enabled); spv_put(&c->sec_body, active); spv_put(&c->sec_body, end);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, active);
+    slot = diag_reserve(c, ptr, XS_DIAG_WORDS + 1, 1);
+    valid = emit_binop(c, SpvOpULessThan, c->t_bool, slot, const_u32(c, XS_VERTEX_RECORDS));
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, next); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, valid); spv_put(&c->sec_body, write); spv_put(&c->sec_body, next);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, write);
+    base = emit_binop(c, SpvOpIMul, c->t_u32, slot, const_u32(c, 6));
+    pos = emit_bitcast(c, c->t_v4u32, emit_load(c, c->t_v4f32, c->var_gl_position));
+    values[0] = emit_load(c, c->t_u32, c->var_vertex_id);
+    values[1] = emit_load(c, c->t_u32, c->var_instance_id);
+    for (i = 0; i < 4; ++i) values[2+i] = emit_extract(c, c->t_u32, pos, i);
+    for (i = 0; i < ARRAY_SIZE(values); ++i)
+    {
+        UINT32 coord = emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, XS_DIAG_WORDS + 2 + i));
+        UINT32 v = alloc_id(c);
+        spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+        spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v);
+        spv_put(&c->sec_body, values[i]); spv_put(&c->sec_body, values[i]);
+        spv_put(&c->sec_body, values[i]); spv_put(&c->sec_body, values[i]);
+        spv_op(&c->sec_body, SpvOpImageWrite, 4);
+        spv_put(&c->sec_body, img); spv_put(&c->sec_body, coord); spv_put(&c->sec_body, v);
+    }
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, next);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, next);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, end);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, end);
+}
+
+static void emit_diag_records(struct spv_ctx *c, UINT32 count, const UINT32 *tags,
+        const UINT32 *values, UINT32 detail)
+{
+    UINT32 ptr = diag_image_ptr(c), first = diag_reserve(c, ptr, 0, count);
+    UINT32 img, i, k;
+
     img = emit_load(c, c->t_img_buf_uav, ptr);
     for (i = 0; i < count; ++i)
     {
@@ -24946,6 +25021,9 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         emit_ps_quad_mask(c);
         if (c->ms_dynamic_outputs) emit_ms_dynamic_epilogue(c);
         if (c->ms_wave_loop) emit_ms_wave_loop_end(c);
+        if (prog->stage == XS_STAGE_VS && c->var_gl_position && c->var_vertex_id
+                && c->var_instance_id && xs_shader_capture_vertices(c->diag_tag))
+            emit_vertex_capture(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);
 
         free(cfg.image_loads);

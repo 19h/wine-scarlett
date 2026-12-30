@@ -380,6 +380,10 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool cs_ma
     *writes_vgpr_dst = false;
     *vgpr_dst = 0;
 
+    /* A spurious definition here would kill a live-in across a block
+     * boundary, even though the emitter performs no register write. */
+    if (xs_vop1_no_operands(in)) return;
+
     switch (in->enc)
     {
     case GFX10_ENC_SOP1:
@@ -2174,10 +2178,11 @@ static bool inst_may_write_vgpr(const struct xs_gfx10_inst *in, UINT32 reg)
     UINT64 known[4];
     UINT32 base;
 
+    if (xs_vop1_no_operands(in)) return false;
     switch (in->enc)
     {
     case GFX10_ENC_VOP1:
-        if (in->op == 0x00u || in->op == 0x02u) return false; /* v_nop, v_readfirstlane_b32 */
+        if (in->op == 0x02u) return false; /* v_readfirstlane_b32 */
         if ((in->op >= 0x42u && in->op <= 0x48u) || in->op == 0x65u || in->op == 0x68u)
             return true; /* v_movrel*, v_swap_b32, v_swaprel_b32 */
         break;

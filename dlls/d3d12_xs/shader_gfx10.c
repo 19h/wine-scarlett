@@ -111,6 +111,8 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
             inst->op   = (UINT16)((w0 >> 9) & 0xffu);
             inst->dst  = (UINT16)(GFX10_OP_VGPR0 + ((w0 >> 17) & 0xffu));
             inst->src0 = (UINT16)(w0 & 0x1ffu);
+            /* Even a literal or DPP selector in the unused bits is padding. */
+            if (xs_vop1_no_operands(inst)) inst->dst = inst->src0 = GFX10_OP_NULL;
             if (src_needs_extra_word(inst->src0) && pc + 1 < code_dwords)
             {
                 sz = 2;
@@ -295,6 +297,12 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
             break;
         }
         inst->enc = GFX10_ENC_VOP3;
+        if (xs_vop1_no_operands(inst))
+        {
+            inst->src0 = inst->src1 = inst->src2 = inst->dst = GFX10_OP_NULL;
+            sz = 2;
+            break;
+        }
         if (inst->op < 0x100u) /* VOP3-encoded VOPC */
         {
             inst->dst = (UINT16)(w0 & 0x7fu); /* SDST */

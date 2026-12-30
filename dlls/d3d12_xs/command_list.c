@@ -2378,7 +2378,9 @@ static void xs_cl_DrawInstanced_i(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT
     xs_cl_prepare_graphics_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
+        UINT32 event = cl->dev->capture_present ? xs_pass_begin(cl, "draw", NULL, 0, 0, vc, ic, sv) : 0;
         ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, vc, ic, sv, si);
+        if (event) xs_pass_end(cl, event);
         if (cl->dev->dlssg && cl->cur_pso && cl->cur_pso->is_dlssg_hudless_pso)
             xs_dlssg_on_hudless_draw(cl);
     }
@@ -2634,9 +2636,11 @@ static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT i
     {
         D3D12_INDEX_BUFFER_VIEW span;
         bool staged = cl->ib_snapshot_source && xs_stage_draw_indices(cl, ic, si, &span);
+        UINT32 event = cl->dev->capture_present ? xs_pass_begin(cl, "indexed", NULL, 0, 0, ic, inst, si) : 0;
 
         if (staged) ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &span);
         ID3D12GraphicsCommandList6_DrawIndexedInstanced(cl->host_cl, ic, inst, staged ? 0 : si, bv, sinst);
+        if (event) xs_pass_end(cl, event);
         if (staged)
         {
             D3D12_INDEX_BUFFER_VIEW original = cl->cur_ib_view;
@@ -3661,7 +3665,8 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
                 if (XS_GETENV("XS_E0_1X1")) { x = 1; y = 2; z = 1; }
             }
         }
-        if (!xs_cl_emit_compute_batch(cl, x, y, z))
+        if ((cl->dev->capture_present && (XS_GETENV("XS_CAPTURE_WATCH") || xs_pass_selected(cl->cur_pso)))
+                || !xs_cl_emit_compute_batch(cl, x, y, z))
         {
             xs_cl_close_compute_batch(cl);
             if (cl->cmp_roots_clobbered) xs_cl_prepare_compute_roots(cl);
@@ -3669,7 +3674,9 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
                 xs_dlssg_on_mv_dispatch(cl);
             if (cl->bound_host_pso || ensure_host_pso_bound(cl))
             {
+                UINT32 event = cl->dev->capture_present ? xs_pass_begin(cl, "dispatch", NULL, 0, 0, x, y, z) : 0;
                 ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
+                if (event) xs_pass_end(cl, event);
                 if (cl->dev->screen_light.field && cl->cur_pso
                         && (cl->cur_pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE | XS_PASS_HDR_OUTPUT)))
                     xs_cl_screen_light(cl, x, y, z);
@@ -3785,7 +3792,7 @@ static bool xs_rb_alloc_slot(struct xs_device *dev, UINT64 need_bytes, UINT64 al
     }
 }
 
-static bool xs_cl_push_readback(struct xs_cmd_list *cl, const struct xs_readback *rec)
+bool xs_cl_push_readback(struct xs_cmd_list *cl, const struct xs_readback *rec)
 {
     if (cl->rb_count == cl->rb_cap)
     {
@@ -4242,7 +4249,10 @@ void xs_readbacks_ref(const struct xs_readback *records, UINT count)
 {
     UINT i;
     for (i = 0; i < count; ++i)
-        if (records[i].linear) InterlockedIncrement(&records[i].linear->refs);
+    {
+        if (records[i].kind == XS_RB_PASS) xs_pass_copy_ref(records[i].capture);
+        else if (records[i].linear) InterlockedIncrement(&records[i].linear->refs);
+    }
 }
 
 void xs_readbacks_release(const struct xs_readback *records, UINT count)
@@ -4253,6 +4263,11 @@ void xs_readbacks_release(const struct xs_readback *records, UINT count)
         struct xs_linear_copy *c = records[i].linear;
         struct xs_linear_block *block;
         struct xs_linear_pool *pool;
+        if (records[i].kind == XS_RB_PASS)
+        {
+            xs_pass_copy_release(records[i].capture);
+            continue;
+        }
         if (!c || InterlockedDecrement(&c->refs)) continue;
         ID3D12Resource_Release(c->image);
         block = c->block;
@@ -4501,6 +4516,11 @@ void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r)
 {
     const BYTE *src_bytes;
 
+    if (r->kind == XS_RB_PASS)
+    {
+        xs_pass_copy_save(r->capture);
+        return;
+    }
     if (r->linear)
     {
         xs_land_linear_copy(dev, r->linear);
@@ -4615,6 +4635,11 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
     if (d.pResource)
     {
         struct xs_resource *dr = (struct xs_resource *)d.pResource;
+        if (cl->dev->capture_present)
+        {
+            xs_pass_watch(cl, dr, "texture-dest", 0, x, y);
+            xs_pass_watch(cl, (struct xs_resource *)src->pResource, "texture-src", 0, x, y);
+        }
         if (dr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             __atomic_store_n(&dr->gpu_written, true, __ATOMIC_RELEASE);
@@ -4681,6 +4706,11 @@ static void WINAPI xs_cl_CopyResource(struct xs_cmd_list *cl, struct xs_resource
     {
         cl->hud_copies++;
         xs_diag_copy_add(cl, 3, 1);
+        if (cl->dev->capture_present)
+        {
+            xs_pass_watch(cl, dst, "copy-dest", 0, 0, 0);
+            xs_pass_watch(cl, src, "copy-src", 0, 0, 0);
+        }
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
@@ -5168,6 +5198,12 @@ static inline void xs_cl_emit_full_barrier(struct xs_cmd_list *cl)
         D3D12_RESOURCE_BARRIER uav = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
         ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
     }
+}
+
+void xs_pass_barrier(struct xs_cmd_list *cl)
+{
+    xs_cl_emit_full_barrier(cl);
+    xs_cl_flush_deferred_barriers(cl);
 }
 
 static void xs_cl_emit_transition(ID3D12GraphicsCommandList6 *hcl, ID3D12Resource *res,
@@ -6411,7 +6447,7 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
             }
         if (cl->dev->dlssg)
             cl->dlssg_rt0 = num_rt ? new_rts[0] : NULL;
-        if (cl->dev->dump_collect || xs_dump_targets_wanted())
+        if (cl->dev->dump_collect || xs_dump_targets_wanted() || XS_GETENV("XS_CAPTURE_PASSES"))
         {
             if (dr) xs_dump_note_target(cl->dev, dr, 'D', false);
             cl->dump_ds = dr;
@@ -7965,8 +8001,13 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             return;
         }
     }
-    ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, max_cnt, arg->host_res, aoff,
-            cnt ? cnt->host_res : NULL, coff);
+    {
+        UINT32 event = cl->dev->capture_present ? xs_pass_begin(cl, "indirect", arg->host_res, aoff,
+                min((UINT64)stride * max_cnt, 1ull << 20), sig->first_arg_type, max_cnt, stride) : 0;
+        ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, max_cnt, arg->host_res, aoff,
+                cnt ? cnt->host_res : NULL, coff);
+        if (event) xs_pass_end(cl, event);
+    }
 }
 
 static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_sig *sig, UINT max_cnt,

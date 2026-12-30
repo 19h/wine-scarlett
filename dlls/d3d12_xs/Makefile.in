@@ -5,6 +5,7 @@ EXTRAINCL = $(ZLIB_PE_CFLAGS) -I$(top_srcdir)/libs/vkd3d/include -I$(top_srcdir)
 
 SOURCES = \
 	capture.c \
+	capture_pass.c \
 	command_list.c \
 	d3d12_xs.c \
 	descriptor.c \

@@ -6508,6 +6508,7 @@ static void xs_desc_diag_attach(struct xs_device *dev, struct xs_desc_heap *h)
 {
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
     D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    UINT words = XS_DIAG_WORDS + (XS_GETENV("XS_CAPTURE_VERTICES") ? XS_VERTEX_WORDS : 0);
     if (!dev->diag_buf)
     {
         D3D12_HEAP_PROPERTIES hp;
@@ -6518,7 +6519,7 @@ static void xs_desc_diag_attach(struct xs_device *dev, struct xs_desc_heap *h)
         hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
         memset(&rd, 0, sizeof(rd));
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = (UINT64)XS_DIAG_WORDS * 4u;
+        rd.Width = (UINT64)words * 4u;
         rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -6529,12 +6530,34 @@ static void xs_desc_diag_attach(struct xs_device *dev, struct xs_desc_heap *h)
             return;
         }
         if (FAILED(ID3D12Resource_Map(dev->diag_buf, 0, NULL, (void **)&dev->diag_ptr))) dev->diag_ptr = NULL;
-        if (dev->diag_ptr) memset(dev->diag_ptr, 0, (SIZE_T)XS_DIAG_WORDS * 4u);
+        if (dev->diag_ptr) memset(dev->diag_ptr, 0, (SIZE_T)words * 4u);
+        if (words > XS_DIAG_WORDS && dev->diag_ptr)
+        {
+            UINT32 *data;
+            hp = (D3D12_HEAP_PROPERTIES){D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+            rd.Width = 16;
+            rd.Flags = 0;
+            if (SUCCEEDED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, 0, &rd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->capture_switch)))
+            {
+                if (SUCCEEDED(ID3D12Resource_Map(dev->capture_switch, 0, NULL, (void **)&data)))
+                {
+                    data[0] = 1;
+                    data[1] = data[2] = data[3] = 0;
+                    ID3D12Resource_Unmap(dev->capture_switch, 0, NULL);
+                }
+                else
+                {
+                    ID3D12Resource_Release(dev->capture_switch);
+                    dev->capture_switch = NULL;
+                }
+            }
+        }
     }
     memset(&uav, 0, sizeof(uav));
     uav.Format = DXGI_FORMAT_R32_UINT;
     uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uav.Buffer.NumElements = XS_DIAG_WORDS;
+    uav.Buffer.NumElements = words;
     dst.ptr = h->host_cpu_start.ptr + (SIZE_T)XS_DESC_DIAG_SLOT * h->host_inc;
     ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, dev->diag_buf, NULL, &uav, dst);
 }
@@ -7164,7 +7187,8 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         h->raw_metadata_view = dev->create_raw_metadata_view(dev->host_dev0, h->stride_buf, 0,
                 XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), dst);
     }
-    if (h->ring_pt && (XS_GETENV("XS_DIAG_TAGS") || XS_GETENV("XS_NULL_PAGE_PROBE") || xs_rt_stats()))
+    if (h->ring_pt && (XS_GETENV("XS_DIAG_TAGS") || XS_GETENV("XS_NULL_PAGE_PROBE")
+            || XS_GETENV("XS_CAPTURE_VERTICES") || xs_rt_stats()))
         xs_desc_diag_attach(dev, h);
 
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV

@@ -716,6 +716,10 @@ static inline void xs_dev_lock_enter(CRITICAL_SECTION *cs)
 }
 #define XS_DESC_DIAG_SLOT     (XS_DESC_STRIDE_SLOT - 1u) /* debug: R32_UINT UAV diagnostic ring (XS_DIAG_TAGS) */
 #define XS_DIAG_WORDS         (1u << 20)
+/* Optional VS export stream following the regular diagnostics, in uints.
+ * Enable, attempted records, then (vertex, instance, clip x/y/z/w). */
+#define XS_VERTEX_RECORDS    (1u << 20)
+#define XS_VERTEX_WORDS      (2u + XS_VERTEX_RECORDS * 6u)
 #define XS_NULL_PAGE_MARKER   0x4e554c4cu /* "NULL": diagnostic ring record of XS_NULL_PAGE_PROBE */
 
 /* [stage-shared-begin] Types of the staging code in resource.c. The marked parts are also compiled by the native
@@ -986,6 +990,7 @@ struct xs_device
     UINT64                local_raw_pool_bytes; /* CPU-mapped VRAM reserved by the raw SRV pool, under pool_lock */
     ID3D12Resource       *diag_buf;          /* XS_DIAG_TAGS: CPU-readable R32_UINT ring */
     UINT32               *diag_ptr;
+    ID3D12Resource       *capture_switch;
     UINT32                diag_read;
     UINT64                diag_world_frame;
     UINT32                desc_heap_count;
@@ -1028,6 +1033,8 @@ struct xs_device
     /* XS_DUMP_TARGETS (debug): textures used as targets during the frame being collected (queue.c xs_dump_targets) */
     volatile LONG              dump_collect;
     volatile LONG              capture_present;
+    volatile LONG              capture_bytes;
+    volatile LONG              capture_copies;
     SRWLOCK                    dump_present_lock, dump_set_lock;
     struct xs_cmd_queue       *dump_owner;
     struct xs_resource        *dump_set[768];
@@ -2052,13 +2059,18 @@ enum xs_readback_kind
     XS_RB_RAW_VA        = 2,
     XS_RB_TEXTURE       = 3,
     XS_RB_TEX_TO_VA     = 4,
+    XS_RB_PASS          = 5,
 };
 
 /* A GPU copy into title memory: the host copies into the device's read-back ring at rb_off,
  * and the bytes are put at the title's address when the list has run (see xs_apply_readback). */
 struct xs_readback
 {
-    UINT64 title_va;
+    union
+    {
+        UINT64 title_va;
+        struct xs_pass_copy *capture;
+    };
     UINT64 res_cookie;
     UINT32 rb_off;
     UINT32 bytes;
@@ -2068,6 +2080,17 @@ struct xs_readback
     struct xs_linear_copy *linear;
 };
 void xs_readbacks_ref(const struct xs_readback *records, UINT count);
+bool xs_cl_push_readback(struct xs_cmd_list *cl, const struct xs_readback *rec);
+void xs_pass_copy_ref(struct xs_pass_copy *copy);
+void xs_pass_copy_release(struct xs_pass_copy *copy);
+void xs_pass_copy_save(struct xs_pass_copy *copy);
+void xs_pass_barrier(struct xs_cmd_list *cl);
+bool xs_pass_selected(const struct xs_pso *pso);
+void xs_pass_watch(struct xs_cmd_list *cl, const struct xs_resource *r, const char *role,
+        UINT32 tag, UINT table, UINT slot);
+UINT32 xs_pass_begin(struct xs_cmd_list *cl, const char *op, ID3D12Resource *args,
+        UINT64 offset, UINT32 bytes, UINT32 x, UINT32 y, UINT32 z);
+void xs_pass_end(struct xs_cmd_list *cl, UINT32 event);
 void xs_readbacks_release(const struct xs_readback *records, UINT count);
 bool xs_linear_readback_enabled(void);
 struct xs_dwrite_batch

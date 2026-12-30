@@ -5383,31 +5383,52 @@ static bool xs_desc_has_avx2(void)
     return available;
 }
 
-/* Compute exact mismatch bitmasks for a 128-slot (4 KiB) block in one SIMD pass. */
+/* A signed saturating pack preserves exactly the distinction between zero
+ * and nonzero. After two levels, each dword describes one half of a record.
+ * The lower and upper lanes of the vector always cover the same records. */
+static inline __attribute__((target("avx2"))) __m256i xs_desc_diff_four_avx2(
+        const UINT32 (*records)[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)],
+        const UINT32 (*cached)[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)])
+{
+    __m256i a = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)records[0]),
+            _mm256_loadu_si256((const __m256i *)cached[0]));
+    __m256i b = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)records[1]),
+            _mm256_loadu_si256((const __m256i *)cached[1]));
+    __m256i c = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)records[2]),
+            _mm256_loadu_si256((const __m256i *)cached[2]));
+    __m256i d = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)records[3]),
+            _mm256_loadu_si256((const __m256i *)cached[3]));
+
+    return _mm256_packs_epi16(_mm256_packs_epi32(a, b), _mm256_packs_epi32(c, d));
+}
+
 static void __attribute__((target("avx2"))) xs_desc_diff_block_avx2(
         const UINT32 (*records)[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)],
         const UINT32 (*cached)[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)],
         UINT64 diff_out[2])
 {
-    UINT64 m0 = 0, m1 = 0;
-    UINT32 i;
+    unsigned int w, i;
 
-    for (i = 0; i < 64u; ++i)
+    C_ASSERT(XS_DESC_WATCH_SLOTS == 128);
+    C_ASSERT(XS_DESC_INC_CBV_SRV_UAV == sizeof(__m256i));
+    for (w = 0; w < 2; ++w)
     {
-        __m256i a = _mm256_loadu_si256((const __m256i *)records[i]);
-        __m256i b = _mm256_loadu_si256((const __m256i *)cached[i]);
-        __m256i x = _mm256_xor_si256(a, b);
-        if (!_mm256_testz_si256(x, x)) m0 |= 1ull << i;
+        UINT64 mask = 0;
+
+        for (i = 0; i < 64; i += 16)
+        {
+            unsigned int j = 64 * w + i;
+            __m256i a = xs_desc_diff_four_avx2(records + j, cached + j);
+            __m256i b = xs_desc_diff_four_avx2(records + j + 4, cached + j + 4);
+            __m256i c = xs_desc_diff_four_avx2(records + j + 8, cached + j + 8);
+            __m256i d = xs_desc_diff_four_avx2(records + j + 12, cached + j + 12);
+            __m256i halves = _mm256_packs_epi16(_mm256_packs_epi32(a, b), _mm256_packs_epi32(c, d));
+            UINT32 equal = _mm256_movemask_epi8(_mm256_cmpeq_epi8(halves, _mm256_setzero_si256()));
+
+            mask |= (UINT64)(~(equal & (equal >> 16)) & 0xffffu) << i;
+        }
+        diff_out[w] = mask;
     }
-    for (i = 0; i < 64u; ++i)
-    {
-        __m256i a = _mm256_loadu_si256((const __m256i *)records[64u + i]);
-        __m256i b = _mm256_loadu_si256((const __m256i *)cached[64u + i]);
-        __m256i x = _mm256_xor_si256(a, b);
-        if (!_mm256_testz_si256(x, x)) m1 |= 1ull << i;
-    }
-    diff_out[0] = m0;
-    diff_out[1] = m1;
 }
 #endif
 

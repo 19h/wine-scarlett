@@ -483,6 +483,9 @@ static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage
         if (E + 0x450 <= pay_size)
         {
             UINT32 oc = rd_u32(pay, E + 0x188);
+            /* The NGG register block places PA_CL_VS_OUT_CNTL immediately
+             * after SPI_VS_OUT_CONFIG and SPI_SHADER_POS_FORMAT. */
+            out->pa_cl_vs_out_cntl = rd_u32(pay, E + 0x194);
             if (oc > XS_MAX_SIG_ELEMS) oc = XS_MAX_SIG_ELEMS;
             out->vs_output_count = oc;
             for (i = 0; i < oc; ++i)
@@ -795,6 +798,82 @@ bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected
     }
 
     return false;
+}
+
+/* Use a common vector width at both ends of a mesh pipeline. Packed half
+ * pairs occupy hardware parameter slots, not the logical signature rows. */
+UINT32 xs_mesh_output_width(const struct xs_fssm_program *p, UINT32 index)
+{
+    const struct xs_fssm_vs_output *out = &p->vs_outputs[index];
+    UINT32 i, mask = 0;
+
+    /* Usage 7 duplicates the clip planes in a parameter. Only omit this
+     * copy after checking that no PS input consumes its location. */
+    if (out->usage == 7 && (p->pa_cl_vs_out_cntl & 0xffu) && (p->pa_cl_vs_out_cntl & (3u << 22)))
+        return 0;
+    if (out->flags || out->usage != 6 || (out->param & 0x80u)) return 4;
+    for (i = 0; i < p->output_count; ++i)
+        if (p->outputs[i].reg == out->row && !p->outputs[i].system_value)
+            mask |= p->outputs[i].mask;
+    return mask == 3 ? 2 : mask == 7 ? 3 : 4;
+}
+
+UINT32 xs_mesh_input_width(const struct xs_fssm_ps_input *in)
+{
+    if (in->flags & XS_FSSM_PS_INPUT_PACKED_F16) return 4;
+    return in->mask == 3 ? 2 : in->mask == 7 ? 3 : 4;
+}
+
+/* Avoid inflating both programs on ordinary pipeline cache hits. With
+ * <=128 vertices a vec4 per row and position fit in 32 KiB through 15
+ * rows. Allow room for distances and the per-primitive batch index. */
+static bool wide_mesh_signature(const BYTE *data, SIZE_T size)
+{
+    UINT32 total, parts, i;
+
+    if (!data || size < 32 || memcmp(data, "DXBC", 4)) return false;
+    total = rd_u32(data, 24);
+    parts = rd_u32(data, 28);
+    if (total < 32 || total > size || parts > (total - 32) / 4 || parts > 64) return false;
+    for (i = 0; i < parts; ++i)
+    {
+        UINT32 off = rd_u32(data, 32 + 4 * i);
+        if (off <= total - 12 && !memcmp(data + off, "OSG1", 4))
+            return rd_u32(data, off + 4) >= 4 && rd_u32(data, off + 8) >= 14;
+    }
+    return false;
+}
+
+bool xs_dxbc_compact_mesh_io(const void *mesh, SIZE_T mesh_size, const void *pixel, SIZE_T pixel_size)
+{
+    struct xs_fssm_program ms = {0}, ps = {0};
+    UINT32 widths[XS_MAX_SIG_ELEMS] = {0}, i, words, compact;
+    bool ok = false;
+
+    if (!pixel_size || !wide_mesh_signature(mesh, mesh_size)) return false;
+    if (!xs_dxbc_parse_fssm(mesh, mesh_size, XS_STAGE_MS, &ms) || !ms.vs_output_count) goto done;
+    words = 4 + __builtin_popcount(ms.pa_cl_vs_out_cntl & 0xffffu);
+    if ((words + 4 * ms.vs_output_count + 1) * 4 * min(128u, (ms.ms_max_verts + 31u) & ~31u)
+            <= 32768u) goto done;
+    if (!xs_dxbc_parse_fssm(pixel, pixel_size, XS_STAGE_PS, &ps) || ps.is_pc_dxbc || ps.is_raw_spirv) goto done;
+    compact = words;
+    for (i = 0; i < ms.vs_output_count; ++i)
+    {
+        UINT32 loc = ms.vs_outputs[i].row;
+        if (loc >= ARRAY_SIZE(widths) || widths[loc] || (ms.vs_outputs[i].param & 0x80u)) goto done;
+        widths[loc] = xs_mesh_output_width(&ms, i);
+        compact += widths[loc];
+    }
+    for (i = 0; i < ps.ps_input_count; ++i)
+    {
+        UINT32 loc = ps.ps_inputs[i].sig_row;
+        if (loc >= ARRAY_SIZE(widths) || widths[loc] != xs_mesh_input_width(&ps.ps_inputs[i])) goto done;
+    }
+    ok = compact < words + 4 * ms.vs_output_count;
+done:
+    xs_fssm_free(&ps);
+    xs_fssm_free(&ms);
+    return ok;
 }
 
 bool xs_dxbc_parse_input_sig(const void *blob, SIZE_T size,

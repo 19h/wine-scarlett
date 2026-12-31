@@ -208,6 +208,9 @@ bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected
 bool xs_dxbc_parse_input_sig(const void *blob, SIZE_T size,
         struct xs_sig_elem *elems, UINT32 *count_out);
 bool xs_dxbc_is_domain_mesh(const void *blob, SIZE_T size);
+UINT32 xs_mesh_output_width(const struct xs_fssm_program *p, UINT32 index);
+UINT32 xs_mesh_input_width(const struct xs_fssm_ps_input *input);
+bool xs_dxbc_compact_mesh_io(const void *mesh, SIZE_T mesh_size, const void *pixel, SIZE_T pixel_size);
 void xs_fssm_free(struct xs_fssm_program *prog);
 
 /* ============================================================================

@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x585343beu /* Preserve live values across operandless vector instructions. */
+#define SHADER_CACHE_VERSION 0x585343c1u /* Root SSBO dword displacements. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */
@@ -463,7 +463,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     /* Older unoptimized modules could repeat NonUniform on a shared index. */
     if (!xs_spv_feature_on("XS_SPV_OPT")) h1 ^= 0x58534e554e490001ull;
     if ((a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) == XS_SHADER_QUAD_MASK_FLAGS && rs)
-        h1 ^= 0x5853515541440001ull ^ ((UINT64)xs_quad_mask_offset(rs) << 32);
+        h1 ^= 0x5853515541440001ull ^ ((UINT64)xs_quad_mask_offset(rs, a8_rt_mask & XS_SHADER_SSBO_ROOT_FLAGS) << 32);
     if (a8_rt_mask & XS_SHADER_RAW_WINDOW) h1 ^= 0x5853524157520003ull;
     if (a8_rt_mask & XS_SHADER_SSBO_BUF_SRV) h1 ^= 0x58535353424f5352ull;
     if (a8_rt_mask & XS_SHADER_SSBO_ROOT_SRV) h1 ^= 0x5853524f4f545353ull;
@@ -1109,7 +1109,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
             | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
     diagnostic = probe || xs_shader_diag_enabled(xs_cur_shader_tag)
-            || (stage == XS_STAGE_VS && xs_shader_capture_vertices(xs_cur_shader_tag))
+            || ((stage == XS_STAGE_VS || stage == XS_STAGE_MS) && xs_shader_capture_vertices(xs_cur_shader_tag))
             || (stage == XS_STAGE_PS && xs_null_page_probe_enabled());
     reuse = !diagnostic && !xs_shader_report_mode() && !xs_shader_strict_mode();
     if (reuse && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
@@ -1192,7 +1192,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     *spirv_out = res.words;
     *spirv_size_out = (SIZE_T)res.word_count * sizeof(UINT32);
-    if (stage == XS_STAGE_VS && xs_shader_capture_vertices(xs_cur_shader_tag))
+    if ((stage == XS_STAGE_VS || stage == XS_STAGE_MS) && xs_shader_capture_vertices(xs_cur_shader_tag))
     {
         const char *dir = XS_GETENV("XS_CORPUS_DIR");
         char path[MAX_PATH];

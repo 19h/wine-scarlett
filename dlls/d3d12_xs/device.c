@@ -2268,6 +2268,8 @@ static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
 /* A counted draw changes the source of root data, not the shader's arithmetic or exports. */
 static UINT32 xs_pso_stage_flags(const struct xs_pso *p, enum xs_hw_stage stage, UINT32 a8_rt_mask)
 {
+    if (p->compact_mesh_io && (stage == XS_STAGE_MS || stage == XS_STAGE_PS))
+        a8_rt_mask |= XS_SHADER_COMPACT_MESH_IO;
     if (!p->dev->shader_subgroup_vote || !p->dev->shader_subgroup_ballot) a8_rt_mask |= XS_SHADER_CORE_VOTE;
     if (p->dev->shader_subgroup_ballot) a8_rt_mask |= XS_SHADER_KHR_BALLOT;
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
@@ -3058,6 +3060,8 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         if (!sd.Count) sd.Count = 1;
         a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&blend, rtf.RTFormats, rtf.NumRenderTargets);
         a8_rt_mask |= (UINT32)p->quad_pixel_mask << XS_SHADER_QUAD_MASK_SHIFT;
+
+        p->compact_mesh_io = xs_dxbc_compact_mesh_io(p->ms.data, p->ms.size, p->ps.data, p->ps.size);
 
         /* XS_DUMP_MESH_PRIMS=mesh_tag/pixel_tag:base_sgpr,draw_sgpr writes a primitive payload into MRT 1. */
         if (probe_spec && sscanf(probe_spec, "%x/%x:%u,%u%c", &mesh_tag, &pixel_tag,
@@ -4462,7 +4466,7 @@ static BOOL CALLBACK xs_init_quad_root(INIT_ONCE *once, void *param, void **cont
     memcpy(blob, rs->orig_blob, rs->orig_blob_size);
     xs_root_sig_sanitize(blob, rs->orig_blob_size, NULL);
     rs->dev->create_quad_root_sig(rs->host_rs, blob, rs->orig_blob_size,
-            xs_quad_mask_offset(rs), &rs->quad_rs);
+            xs_quad_mask_offset(rs, rs->ssbo_root_srv), &rs->quad_rs);
     HeapFree(GetProcessHeap(), 0, blob);
     return TRUE;
 }
@@ -6455,7 +6459,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             const char *root_ssbo_env = XS_GETENV("XS_SSBO_ROOT_SRV");
             const char *uav_ssbo_env = XS_GETENV("XS_SSBO_BUF_UAV");
             if (!root_ssbo_env || strcmp(root_ssbo_env, "0"))
-                dev->create_ssbo_root_sig = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_ssbo_root_signature");
+                dev->create_ssbo_root_sig = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_biased_ssbo_root_signature");
             if (!uav_ssbo_env || strcmp(uav_ssbo_env, "0"))
                 dev->create_ssbo_uav = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_ssbo_uav");
             if (dev->create_ssbo_uav && !dev->create_ssbo_uav(dev->host_dev0, NULL, 0, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0}))

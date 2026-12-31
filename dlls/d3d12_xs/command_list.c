@@ -6718,9 +6718,12 @@ static HRESULT xs_cl_set_mesh_merge_view(struct xs_cmd_list *cl, const struct xs
 
 static bool xs_cl_can_merge_mesh(const struct xs_cmd_list *cl)
 {
+    /* A capture needs the argument range and exports of each guest draw.
+     * The merged shader uses a separate draw record and has no export tap. */
     return cl->dev->mesh_merge_signature && cl->cur_pso && cl->cur_pso->rs
             && cl->cur_pso->rs == cl->cur_gfx_rs && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT
             && cl->alloc && !cl->indirect_predicated && !cl->disabled_quad_samples
+            && !(cl->dev->capture_present && (XS_GETENV("XS_CAPTURE_WATCH") || xs_pass_selected(cl->cur_pso)))
             && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && !xs_checkpoints_path();
 }
 
@@ -7854,8 +7857,14 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                         WARN("Converting tessellation mesh indirect records on GPU, stride %u count %u.\n",
                                 stride, eff_max);
                 }
-                ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, eff_max,
-                        cl->indirect_scratch, dst_off, cnt ? cnt->host_res : NULL, coff);
+                {
+                    UINT32 event = cl->dev->capture_present ? xs_pass_begin(cl, domain ? "domain" : "indirect",
+                            cl->indirect_scratch, dst_off, min((UINT64)stride * eff_max, 1ull << 20),
+                            sig->first_arg_type, eff_max, stride) : 0;
+                    ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, eff_max,
+                            cl->indirect_scratch, dst_off, cnt ? cnt->host_res : NULL, coff);
+                    if (event) xs_pass_end(cl, event);
+                }
                 if (cl->dbg_bc_buf && cl->dbg_op_count && cl->dbg_op_count <= 1024) /* XS_BREADCRUMB debug */
                 {
                     D3D12_RESOURCE_BARRIER ub;

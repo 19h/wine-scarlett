@@ -4141,6 +4141,7 @@ static struct xs_resource *xs_create_raw_mirror(struct xs_device *dev,
             &IID_ID3D12Resource, (void **)&r)) && r)
     {
         LONG n = InterlockedIncrement(&n_mirrors);
+        __atomic_store_n(&r->is_implicit_raw_va, true, __ATOMIC_RELEASE);
         if (n <= 20 || !(n & (n - 1)))
             WARN("RAW_MIRROR #%ld va=%#I64x window=[%#I64x,%#I64x) (%I64u KiB)\n", (long)n, va, base, end, (end - base) >> 10);
         /* the device keeps the implicit resource alive for the rest of its lifetime */
@@ -9090,6 +9091,9 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
                 ++pending;
                 continue;
             }
+            /* The grouped query below reports the return of a hidden range.
+             * Until then there are no bytes to compare, even on notification. */
+            if (incremental && !range->count) continue;
             /* The cached items name ranges and positions in bufs. A new
              * backing or a storage write through an alias can require a
              * full comparison even if the watched ranges are unchanged. */
@@ -9300,6 +9304,48 @@ static void xs_order_watch_items(struct xs_watch_plan *plan, struct xs_watched_i
     }
 }
 
+/* An allocation can lose only part of its backing while the rest remains
+ * watched. A page returning through another mapping need not carry a dirty
+ * bit. Remember incomplete coverage by resource, independent of watch slot
+ * order. A fully visible buffer needs no allocation. */
+static void xs_uav_track_coverage(struct xs_resource *res, const struct xs_watched_item *items, UINT32 count)
+{
+    UINT64 base = (UINT_PTR)res->cpu_ptr;
+    UINT32 i, old = res->uav_coverage_count;
+    struct gameos_watch_slice *runs = res->uav_coverage;
+
+    if (count == 1 && items->pstart <= base && items->pend >= base + res->desc.Width)
+        count = 0;
+    if (old == count)
+    {
+        for (i = 0; i < count; ++i)
+            if (runs[i].start != items[i].pstart || runs[i].end != items[i].pend
+                    || runs[i].allocation_base != items[i].alloc_base)
+                break;
+        if (i == count) return;
+    }
+
+    if (old)
+    {
+        res->uav_watch_initial = true;
+        xs_uav_invalidate_tiles(res, 0, res->desc.Width);
+    }
+    if (old != count)
+    {
+        if (runs) HeapFree(GetProcessHeap(), 0, runs);
+        res->uav_coverage = runs = count ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)count * sizeof(*runs)) : NULL;
+        if (count && !runs)
+        {
+            res->uav_coverage_count = ~0u;
+            res->uav_watch_initial = true;
+            return;
+        }
+        res->uav_coverage_count = count;
+    }
+    for (i = 0; i < count; ++i)
+        runs[i] = (struct gameos_watch_slice){items[i].pstart, items[i].pend, items[i].alloc_base};
+}
+
 static UINT32 xs_collect_prepared_watch_items(struct xs_watch_plan *plan, struct xs_resource *const *bufs,
         UINT32 first, UINT32 end, struct xs_watched_item *items, UINT32 *pending, UINT32 *pending_count)
 {
@@ -9309,9 +9355,17 @@ static UINT32 xs_collect_prepared_watch_items(struct xs_watch_plan *plan, struct
     for (i = first; i < end; ++i)
     {
         const struct gameos_watch_sliced_range *range = &plan->query->ranges[i];
-        const struct xs_resource *res = bufs[i];
+        struct xs_resource *res = bufs[i];
         UINT32 j;
 
+        if (plan->grouped && !range->count)
+        {
+            /* Removed from the per-submit walk until the VM reports a
+             * layout change. Keep the GPU copy alive across the hole. */
+            if (!res->uav_watch_initial) xs_uav_invalidate_tiles(res, 0, res->desc.Width);
+            res->uav_watch_initial = true;
+            continue;
+        }
         if (!res->uav_watch_active || res->uav_watch_initial || !range->count || range->count == ~0u)
         {
             pending[(*pending_count)++] = i;
@@ -9325,6 +9379,12 @@ static UINT32 xs_collect_prepared_watch_items(struct xs_watch_plan *plan, struct
              * adjacent readable slices within the same allocation. */
             items[item_count++] = (struct xs_watched_item){slice->start, slice->end,
                     slice->allocation_base, i, false};
+        }
+        xs_uav_track_coverage(res, items + item_count - j, j);
+        if (res->uav_watch_initial)
+        {
+            item_count -= j;
+            pending[(*pending_count)++] = i;
         }
     }
     return item_count;
@@ -10142,11 +10202,43 @@ static bool xs_stage_copy_live(struct xs_device *dev, const struct xs_stage_gpu_
     return live;
 }
 
+/* All eligible snapshots are installed before the first consumer in this
+ * submission. Each covers the entire slot, including a zero-filled suffix.
+ * Two copies to the same bytes would race, even in separate vkCmdCopyBuffer
+ * commands. Pick the last publication under stage_lock, before building
+ * regions or splitting at an upload chunk boundary. Do not touch copies
+ * held for another submission. The emission loop frees skipped snapshots. */
+static UINT32 xs_stage_select_copies(struct xs_stage_ent *entries, struct xs_stage_gpu_copy *ready, UINT32 count)
+{
+    UINT32 i, skipped = 0;
+
+    if (count < 2) return 0;
+    for (i = count; i; --i)
+    {
+        struct xs_stage_gpu_copy *copy = &ready[i - 1];
+        struct xs_stage_ent *entry = &entries[copy->ent];
+
+        if (entry->q_gen != copy->q_gen || entry->quarter != copy->quarter
+                || entry->ring_off != copy->dst_off || entry->size != copy->size
+                || entry->spill != copy->spill)
+            continue;
+        if (entry->copy_selected)
+        {
+            copy->size = 0;
+            ++skipped;
+        }
+        entry->copy_selected = true;
+    }
+    for (i = 0; i < count; ++i)
+        entries[ready[i].ent].copy_selected = false;
+    return skipped;
+}
+
 bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording *upload,
         bool *recorded, UINT64 max_stage_seq)
 {
     struct xs_stage_gpu_copy stack_ready[64], *ready = stack_ready;
-    UINT32 ready_count = 0, kept_count = 0, i;
+    UINT32 ready_count = 0, kept_count = 0, skipped = 0, i;
     ID3D12GraphicsCommandList *host_cl = NULL;
     bool any_gpu = false;
 
@@ -10199,6 +10291,7 @@ bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording
                             ? (dev->stage_gpu_copy_batch + 1u) : 1u;
                     __atomic_store_n(&dev->stage_gpu_copy_pending, 0, __ATOMIC_RELEASE);
                 }
+                skipped = xs_stage_select_copies(dev->stage_ents, ready, ready_count);
             }
         }
     }
@@ -10206,6 +10299,10 @@ bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording
 
     if (!ready_count)
         return true;
+
+    if (skipped && (dev->capture_present || XS_GETENV("XS_STAGE_TIMING")))
+        WARN("STAGE_SUPERSEDED f=%I64u ready=%u skipped=%u held=%u\n",
+                dev->dbg_present_count + 1, ready_count, skipped, kept_count);
 
     {
         static int batch_on = -1;
@@ -10249,14 +10346,7 @@ bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording
                         UINT32 k;
                         if (batch_n && batch_src == chunk->buf)
                         {
-                            /* Coalesce contiguous upload + destination ranges first. */
                             VkBufferCopy *last = &batch_regs[batch_n - 1];
-                            if (last->srcOffset + last->size == aligned && last->dstOffset + last->size == c->dst_off)
-                            {
-                                last->size += c->size;
-                                any_gpu = true;
-                                goto free_c;
-                            }
                             for (k = 0; k < batch_n; ++k)
                             {
                                 if (c->dst_off < batch_regs[k].dstOffset + batch_regs[k].size
@@ -10265,6 +10355,13 @@ bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording
                                     overlap = true;
                                     break;
                                 }
+                            }
+                            if (!overlap && last->srcOffset + last->size == aligned
+                                    && last->dstOffset + last->size == c->dst_off)
+                            {
+                                last->size += c->size;
+                                any_gpu = true;
+                                goto free_c;
                             }
                         }
                         if (batch_n && (batch_src != chunk->buf || batch_n == ARRAY_SIZE(batch_regs) || overlap))
@@ -10418,6 +10515,38 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
     LeaveCriticalSection(&dev->lock);
 }
 
+/* Count the current snapshot, not historical high-water marks. Keep player
+ * captures bounded even when thousands of buffers change in one submit. */
+static void xs_capture_buffer_watches(struct xs_resource *const *bufs, UINT32 count,
+        const struct xs_watch_plan *plan, UINT64 frame, D3D12_COMMAND_LIST_TYPE type)
+{
+    UINT64 bytes = 0, implicit_bytes = 0, compared = 0, uploaded = 0, implicit_upload = 0;
+    UINT32 i, implicit = 0, hidden = 0, partial = 0, unclassified = 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_resource *res = bufs[i];
+        const struct gameos_watch_sliced_range *range = plan ? &plan->query->ranges[i] : NULL;
+
+        bytes += res->desc.Width;
+        compared += res->dbg_watch_compared;
+        uploaded += res->dbg_watch_uploaded;
+        if (__atomic_load_n(&res->is_implicit_raw_va, __ATOMIC_ACQUIRE))
+        {
+            ++implicit;
+            implicit_bytes += res->desc.Width;
+            implicit_upload += res->dbg_watch_uploaded;
+        }
+        if (!range || range->count == ~0u) ++unclassified;
+        else if (!range->count) ++hidden;
+        else if (res->uav_coverage_count) ++partial;
+    }
+    WARN("CAPTURE_WATCH f=%I64u qtype=%u placed=%u bytes=%I64u implicit=%u implicit_bytes=%I64u "
+            "hidden=%u partial=%u unclassified=%u compared=%I64u uploaded=%I64u implicit_uploaded=%I64u\n",
+            frame, type, count, bytes, implicit, implicit_bytes, hidden, partial, unclassified,
+            compared, uploaded, implicit_upload);
+}
+
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
         D3D12_COMMAND_LIST_TYPE cl_type, bool sync_watches)
 {
@@ -10457,6 +10586,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     bool queried_slices = false;
     bool batch_active = false;
     bool notified = false;
+    bool log_traffic;
+    UINT64 capture_frame;
     bool profile_scan;
     bool verify_frame;
     BOOL pending;
@@ -10629,7 +10760,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         return gpu_work;
     }
 
-    xs_watch_count_traffic = traffic && nbufs && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
+    capture_frame = nplaced && dev->capture_present ? dev->dbg_present_count + 1 : 0;
+    log_traffic = traffic && nbufs && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
+    xs_watch_count_traffic = log_traffic || capture_frame;
     copies.count = 0;
     copies.commands = copies.regions_recorded = copies.dispatches = copies.blocks = copies.eligible_64b = 0;
     copies.copy_regions = nbufs ? xs_watch_copy_regions_fn() : NULL;
@@ -10789,6 +10922,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 : query_ranges && ranges[index].allocation_base == GAMEOS_WATCH_INACCESSIBLE)
         {
             ++inaccessible;
+            if (!res->uav_watch_initial) xs_uav_invalidate_tiles(res, 0, res->desc.Width);
             res->uav_watch_initial = true;
             continue;
         }
@@ -10811,13 +10945,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
         else
         {
+            UINT32 first = nwatched;
             bool added;
 
-            if (res->uav_watch_initial || verify_frame)
-            {
-                res->uav_watch_initial = false;
-                xs_uav_request_full_scan(&full_scans, dev, upload, res, &dirty_flags[i], &gpu_work, verify_frame);
-            }
             if (layout_range && layout_range->count != ~0u)
             {
                 const struct gameos_watch_slice *layout_slices = watch_plan ? watch_plan->slices : slices;
@@ -10842,8 +10972,17 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 xs_invalidate_watch_items(dev);
                 xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[i], &gpu_work);
             }
-            else if (use_prepared && layout_range && layout_range->count != ~0u && !res->uav_watch_initial)
-                xs_recheck_watch_group(watch_plan, i);
+            else
+            {
+                xs_uav_track_coverage(res, watched + first, nwatched - first);
+                if (res->uav_watch_initial || verify_frame)
+                {
+                    res->uav_watch_initial = false;
+                    xs_uav_request_full_scan(&full_scans, dev, upload, res, &dirty_flags[i], &gpu_work, verify_frame);
+                }
+                if (use_prepared && layout_range && layout_range->count != ~0u && !res->uav_watch_initial)
+                    xs_recheck_watch_group(watch_plan, i);
+            }
         }
     }
     xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
@@ -11411,10 +11550,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                     dev->dbg_present_count, nbufs - nplaced, refreshed, checked, missed, raced);
     }
     if (nwatched) xs_ft_add_upload(XS_FT_UP_WW, ft_sec);
-    if (xs_watch_count_traffic && copies.regions_recorded)
+    if (capture_frame) xs_capture_buffer_watches(bufs, nplaced, watch_plan, capture_frame, cl_type);
+    if (log_traffic && copies.regions_recorded)
         WARN("WATCH_COPY_BATCH f=%I64u qtype=%u regions=%u commands=%u\n", dev->dbg_present_count,
                 cl_type, copies.regions_recorded, copies.commands);
-    if (xs_watch_count_traffic && copies.dispatches)
+    if (log_traffic && copies.dispatches)
         WARN("WATCH_SCATTER f=%I64u qtype=%u dispatches=%u blocks=%u\n",
                 dev->dbg_present_count, cl_type, copies.dispatches, copies.blocks);
     {
@@ -11439,9 +11579,10 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         struct xs_resource *res = bufs[i];
         if (xs_watch_count_traffic && (res->dbg_watch_compared || res->dbg_watch_uploaded))
         {
-            WARN("WATCH_TRAFFIC f=%I64u qtype=%u va=%#I64x width=%I64u watch=%u compared=%I64u uploaded=%I64u copies=%u\n",
-                    dev->dbg_present_count, cl_type, res->xbox_va, res->desc.Width, res->uav_watch_active,
-                    res->dbg_watch_compared, res->dbg_watch_uploaded, res->dbg_watch_copies);
+            if (log_traffic)
+                WARN("WATCH_TRAFFIC f=%I64u qtype=%u va=%#I64x width=%I64u watch=%u compared=%I64u uploaded=%I64u copies=%u\n",
+                        dev->dbg_present_count, cl_type, res->xbox_va, res->desc.Width, res->uav_watch_active,
+                        res->dbg_watch_compared, res->dbg_watch_uploaded, res->dbg_watch_copies);
             res->dbg_watch_compared = res->dbg_watch_uploaded = res->dbg_watch_copies = 0;
         }
         if (i >= nplaced || (!borrowed_placed && !res->is_raw_placed))
@@ -14097,6 +14238,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
             if (pXMemFree) pXMemFree(r->xmem_committed_ptr, 0x00808000ull);
         }
     }
+    if (r->uav_coverage) HeapFree(GetProcessHeap(), 0, r->uav_coverage);
     if (r->uav_tiles) HeapFree(GetProcessHeap(), 0, r->uav_tiles);
     if (r->uav_buf_shadow)
     {

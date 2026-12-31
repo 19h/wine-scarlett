@@ -299,8 +299,12 @@ UINT32 xs_pass_begin(struct xs_cmd_list *cl, const char *op, ID3D12Resource *arg
             cl->dev->dbg_present_count + 1, event, xs_capture_guest_pso(pso), op, primary, fragment, x, y, z, data);
     xs_pass_barrier(cl);
     if (args) capture_resource(cl, event, "args", 0, 0, args, offset, bytes, 0, NULL);
-    capture_tables(cl, event, false);
-    if (!pso->is_compute && !pso->is_mesh && cl->dev->capture_switch && xs_shader_capture_vertices(primary))
+    /* For the many small mesh dispatches the export stream and arguments
+     * alone are useful. Copying all attachments per dispatch exhausts the
+     * frame budget before the consumer is reached. */
+    if (!pso->is_mesh || !xs_shader_capture_vertices(primary))
+        capture_tables(cl, event, false);
+    if (!pso->is_compute && cl->dev->capture_switch && xs_shader_capture_vertices(primary))
         vertex_switch(cl, true);
     xs_pass_barrier(cl);
     return event;
@@ -314,12 +318,17 @@ void xs_pass_end(struct xs_cmd_list *cl, UINT32 event)
     xs_pass_barrier(cl);
     if (!pso->is_compute)
     {
-        if (!pso->is_mesh && cl->dev->capture_switch && xs_shader_capture_vertices(xs_blob_tag(&pso->vs)))
+        if (cl->dev->capture_switch && xs_shader_capture_vertices(xs_blob_tag(pso->is_mesh ? &pso->ms : &pso->vs)))
         {
-            capture_resource(cl, event, "vertices", 0, 0, cl->dev->diag_buf,
-                    4ull * XS_DIAG_WORDS, 4ull * XS_VERTEX_WORDS, 0, NULL);
+            capture_resource(cl, event, pso->is_mesh ? "mesh" : "vertices", 0, 0, cl->dev->diag_buf,
+                    4ull * XS_DIAG_WORDS, 4ull * (pso->is_mesh ? XS_MESH_WORDS : XS_VERTEX_WORDS), 0, NULL);
             xs_pass_barrier(cl);
             vertex_switch(cl, false);
+            if (pso->is_mesh)
+            {
+                xs_pass_barrier(cl);
+                return;
+            }
         }
         if (cl->dump_ds)
             capture_resource(cl, event, "depth", 0, 0, cl->dump_ds->host_res, 0, 0, cl->dump_ds->xbox_va, NULL);

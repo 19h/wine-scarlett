@@ -2148,7 +2148,11 @@ static bool inst_reaches_other_waves(const struct xs_gfx10_inst *in)
     switch (in->enc)
     {
     case GFX10_ENC_DS:
-        return true;
+        /* DS_SWIZZLE_B32 reads a VGPR in the same quad or 32-lane row.
+         * Neither mode touches LDS or changes the source lane's upper
+         * bits. The destination still participates in the thread ID
+         * clobber check below. Keep all other DS operations conservative. */
+        return in->op != 0x35u;
     case GFX10_ENC_MUBUF:
         return !(in->op <= 0x03u || (in->op >= 0x08u && in->op <= 0x0fu) || (in->op >= 0x20u && in->op <= 0x25u)
                 || (in->op >= 0x80u && in->op <= 0x83u));

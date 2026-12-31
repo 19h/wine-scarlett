@@ -720,6 +720,11 @@ static inline void xs_dev_lock_enter(CRITICAL_SECTION *cs)
  * Enable, attempted records, then (vertex, instance, clip x/y/z/w). */
 #define XS_VERTEX_RECORDS    (1u << 20)
 #define XS_VERTEX_WORDS      (2u + XS_VERTEX_RECORDS * 6u)
+/* Mesh exports share the same gated storage. Keep each copy small enough
+ * for multiple dispatches. Each record holds the local invocation (bit 31
+ * for a primitive), group xyz and either clip xyzw or three indices + raw EXP. */
+#define XS_MESH_RECORDS      (1u << 16)
+#define XS_MESH_WORDS        (2u + XS_MESH_RECORDS * 8u)
 #define XS_NULL_PAGE_MARKER   0x4e554c4cu /* "NULL": diagnostic ring record of XS_NULL_PAGE_PROBE */
 
 /* [stage-shared-begin] Types of the staging code in resource.c. The marked parts are also compiled by the native
@@ -764,6 +769,7 @@ struct xs_stage_ent
     UINT32      content_generation; /* advances whenever CPU staging changes the slot */
     UINT32      gpu_copy_batch; /* non-zero when an unflushed GPU CopyBufferRegion targets this slot */
     bool        copy_deferred; /* temporary mark while partitioning pending copies under stage_lock */
+    bool        copy_selected; /* last complete update selected for this flush */
     struct xs_mirror_spill *spill;
 };
 
@@ -1475,6 +1481,8 @@ struct xs_resource
     UINT32                    va_registry_slot; /* one-based index in dev->va_nodes, dev->lock */
     UINT64                    host_bda; /* cached VkDeviceAddress of host_res buffer (0 = unknown/unsupported) */
     struct xs_uav_tile       *uav_tiles; /* per 64 KiB of upload shadow, under upload_lock */
+    struct gameos_watch_slice *uav_coverage; /* readable runs of a partially resident buffer, under upload_lock */
+    UINT32                    uav_coverage_count;
 };
 
 /* A GPU write, a readback merge or a rollback can alter the shadow
@@ -1712,7 +1720,22 @@ static inline UINT32 xs_root_push_bytes(const struct xs_root_sig *rs)
     return rs->num_desc_tables ? rs->desc_table_pc_offset + rs->num_desc_tables * 4u : rs->total_pc_const_bytes;
 }
 
-static inline UINT32 xs_quad_mask_offset(const struct xs_root_sig *rs)
+/* The SSBO root signature appends one displacement per Vulkan root binding.
+ * The ordinary guest layout and physical-address draw records stay unchanged. */
+static inline UINT32 xs_root_view_end(const struct xs_root_sig *rs, bool ssbo)
+{
+    UINT32 i, end = xs_root_push_bytes(rs);
+
+    if (ssbo && rs->params)
+        for (i = 0; i < rs->num_params; ++i)
+            if (rs->params[i].type == D3D12_ROOT_PARAMETER_TYPE_SRV
+                    || rs->params[i].type == D3D12_ROOT_PARAMETER_TYPE_UAV
+                    || rs->params[i].type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+                end += sizeof(UINT32);
+    return end;
+}
+
+static inline UINT32 xs_quad_mask_offset(const struct xs_root_sig *rs, bool ssbo)
 {
     UINT32 i;
 
@@ -1723,7 +1746,7 @@ static inline UINT32 xs_quad_mask_offset(const struct xs_root_sig *rs)
         if (param->type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && param->num_dwords % 4)
             return param->pc_offset + param->num_dwords * 4u;
     }
-    return xs_root_push_bytes(rs);
+    return xs_root_view_end(rs, ssbo);
 }
 
 struct xs_shader_blob
@@ -1745,6 +1768,7 @@ struct xs_shader_blob
 #define XS_SHADER_SSBO_ROOT_UAV (1u << 15)
 #define XS_SHADER_SSBO_BUF_UAV (1u << 16)
 #define XS_SHADER_SSBO_ROOT_SRV (1u << 17)
+#define XS_SHADER_SSBO_ROOT_FLAGS (XS_SHADER_SSBO_ROOT_SRV | XS_SHADER_SSBO_ROOT_UAV)
 #define XS_SHADER_SSBO_BUF_SRV (1u << 18)
 #define XS_SHADER_VECTOR_RAW_METADATA (1u << 19)
 #define XS_SHADER_RAW_WINDOW (1u << 20)
@@ -1754,6 +1778,8 @@ struct xs_shader_blob
 #define XS_SHADER_PACKED_FLOAT16 (1u << 24)
 #define XS_SHADER_WIDE_BUFFER_SRV (1u << 25)
 #define XS_SHADER_IRRADIANCE_EXACT (1u << 26)
+/* Bit 26 is stage-specific. The irradiance variant is compute-only. */
+#define XS_SHADER_COMPACT_MESH_IO (1u << 26)
 #define XS_SHADER_WATER_WAVE_EXACT (1u << 27)
 #define XS_SHADER_IMAGE_ATOMIC64 (1u << 28)
 #define XS_SHADER_PACKED_B5_UAV (1u << 29)
@@ -1803,6 +1829,7 @@ struct xs_pso
     bool                             stream_has_depth_state; /* the creation stream carried a depth-stencil subobject */
     bool                             depth_bounds_enable; /* DEPTH_STENCIL1.DepthBoundsTestEnable */
     bool                             domain_mesh_1d;      /* Opt-in compact indirect argument convention. */
+    bool                             compact_mesh_io;
     volatile LONG                    compile_done;
     volatile LONG                    used_compute_captured;
     bool                             compile_failed;

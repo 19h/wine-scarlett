@@ -1966,6 +1966,27 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
         root_signature->sampled_set_index = i;
         vk_layouts[i++] = device->sampled_layout;
     }
+    if (root_signature->ssbo_root_srv && root_signature->root_descriptor_count)
+    {
+        VkPushConstantRange *range = &root_signature->push_constant_ranges[0];
+        unsigned int limit = vk_info->device_limits.maxPushConstantsSize;
+        unsigned int size = root_signature->root_descriptor_count * sizeof(uint32_t);
+
+        /* Reserve one word per root binding, including holes for CBVs.
+         * Keep guest constants and descriptor table indices at their original offsets.
+         * A counted mesh uses physical addresses and has its own layout. */
+        if (root_signature->push_constant_range_count > 1 || range->offset
+                || (range->size && range->stageFlags != VK_SHADER_STAGE_ALL)
+                || size > limit || range->size > limit - size)
+        {
+            hr = E_NOTIMPL;
+            goto fail;
+        }
+        root_signature->root_bias_offset = range->size;
+        range->size += size;
+        range->stageFlags = VK_SHADER_STAGE_ALL;
+        root_signature->push_constant_range_count = 1;
+    }
     root_signature->quad_mask_offset = quad_offset;
     if (quad_offset)
     {
@@ -2092,7 +2113,7 @@ static HRESULT d3d12_create_scarlett_root_signature(ID3D12Device *iface, const v
     return return_interface(&object->ID3D12RootSignature_iface, &IID_ID3D12RootSignature, iid, out);
 }
 
-HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *iface,
+HRESULT CDECL vkd3d_scarlett_create_biased_ssbo_root_signature(ID3D12Device *iface,
         const void *bytecode, SIZE_T bytecode_length, REFIID iid, void **out)
 {
     return d3d12_create_scarlett_root_signature(iface, bytecode, bytecode_length, true, 0, iid, out);

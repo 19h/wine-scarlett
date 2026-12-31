@@ -491,7 +491,7 @@ VKD3D_API BOOL CDECL vkd3d_scarlett_create_ssbo_srv(ID3D12Device *device, ID3D12
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 VKD3D_API BOOL CDECL vkd3d_scarlett_create_ssbo_uav(ID3D12Device *device, ID3D12Resource *resource,
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
-VKD3D_API HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *device,
+VKD3D_API HRESULT CDECL vkd3d_scarlett_create_biased_ssbo_root_signature(ID3D12Device *device,
         const void *bytecode, SIZE_T bytecode_length, REFIID iid, void **out);
 VKD3D_API HRESULT CDECL vkd3d_scarlett_create_quad_root_signature(ID3D12RootSignature *base,
         const void *bytecode, SIZE_T bytecode_length, UINT offset, ID3D12RootSignature **out);

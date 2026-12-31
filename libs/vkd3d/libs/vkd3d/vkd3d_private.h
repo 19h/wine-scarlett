@@ -1301,6 +1301,7 @@ struct d3d12_root_signature
     bool use_descriptor_arrays;
     bool internal_compute_only;
     bool ssbo_root_srv;
+    unsigned int root_bias_offset;
     VkDescriptorSetLayout mesh_batch_layout;
     unsigned int mesh_batch_set_index;
     unsigned int sampled_set_index;
@@ -1625,6 +1626,7 @@ struct vkd3d_push_descriptor
         {
             VkBuffer vk_buffer;
             VkDeviceSize offset;
+            VkDeviceSize range;
         } cbv;
     } u;
 };
@@ -1651,6 +1653,8 @@ struct vkd3d_pipeline_bindings
     VkBufferView *vk_uav_counter_views;
     size_t vk_uav_counter_views_size;
     bool uav_counters_dirty;
+
+    uint32_t root_bias[D3D12_MAX_ROOT_COST / 2];
 
     /* Needed when VK_KHR_push_descriptor is not available. */
     struct vkd3d_push_descriptor push_descriptors[D3D12_MAX_ROOT_COST / 2];

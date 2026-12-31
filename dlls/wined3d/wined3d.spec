@@ -412,7 +412,7 @@
 @ cdecl vkd3d_scarlett_raw_window_srv(ptr ptr int64 int64 int64)
 @ cdecl vkd3d_scarlett_create_ssbo_srv(ptr ptr int64 int64 int64)
 @ cdecl vkd3d_scarlett_create_ssbo_uav(ptr ptr int64 int64 int64)
-@ cdecl vkd3d_scarlett_create_ssbo_root_signature(ptr ptr long ptr ptr)
+@ cdecl vkd3d_scarlett_create_biased_ssbo_root_signature(ptr ptr long ptr ptr)
 @ cdecl vkd3d_scarlett_create_quad_root_signature(ptr ptr long long ptr)
 @ cdecl vkd3d_scarlett_set_quad_mask(ptr ptr long)
 @ cdecl vkd3d_get_sparse_buffer_memory(ptr long ptr)

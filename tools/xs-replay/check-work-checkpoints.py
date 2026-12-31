@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify the software fixture's normal and evicted command checkpoint logs."""
 import argparse
+import json
 import re
 import runpy
 import struct
@@ -67,10 +68,14 @@ def check(path, evicted):
     return rows
 
 
-def check_lookup(rows):
+def fixture_shader():
     source = (root / "queue-checkpoints.c").read_text()
     body = source.split("static const uint32_t cs[] =", 1)[1].split("};", 1)[0].split("{", 1)[1]
-    code = b"".join(struct.pack("<I", int(word, 0)) for word in body.split(",") if word.strip())
+    return b"".join(struct.pack("<I", int(word, 0)) for word in body.split(",") if word.strip())
+
+
+def check_lookup(rows):
+    code = fixture_shader()
     with tempfile.TemporaryDirectory() as temp:
         cache = Path(temp)
         (cache / "first.spv").write_bytes(code)
@@ -82,6 +87,65 @@ def check_lookup(rows):
         assert shader["size"] == len(code)
         assert [m["name"] for m in shader["matches"]] == ["first.spv", "second.spv"]
         assert all(op["shader"]["matches"] == shader["matches"] for op in row["nearby"])
+
+
+def check_span(path, evicted):
+    reporter = runpy.run_path(str(root / "xs-fault-report.py"))
+    log = path.read_text(errors="replace")
+    assert "Queue checkpoint checks passed." in log
+    assert not re.search("VUID-|SYNC-HAZARD|Validation Error|Unhandled exception", log)
+    with tempfile.TemporaryDirectory() as temp:
+        cache = Path(temp)
+        key = "a" * 32
+        (cache / (key + ".spv")).write_bytes(fixture_shader())
+        manifest = cache / "manifest.jsonl"
+        row = dict(key=key, sha256="d" * 64, stage=1, a8=0, rs="1" * 16, rs_bytes=128)
+        manifest.write_text("".join(json.dumps(r) + "\n" for r in
+                            (row, row, dict(row, key="c" * 32), dict(row, rs="2" * 16))) + '{"partial"')
+        result = reporter["analyze"](path, shader_dir=cache, manifest=manifest)
+        if not evicted:
+            missing = reporter["analyze"](path, shader_dir=cache, manifest=cache / "missing")
+            assert any("manifest unavailable" in s for s in missing["warnings"])
+            assert "device_loss" in missing["signals"]
+    rows = result["queues"]
+    span, = [r["pending_span"] for r in rows if "pending_span" in r]
+    timeouts = [r for r in rows if "timeout_span" in r]
+    assert len(timeouts) == 2
+    for r, count in zip(timeouts, (39, 76)):
+        assert r["reason"] == "timeout" and r["status"] == "CPU history only" and "marker" not in r
+        pending = r["timeout_span"]
+        assert pending["completed"] == 0 and pending["first_sequence"] == pending["first_batch"] == 1
+        assert pending["retained"] == count and pending["complete"]
+    # A previous retirement can predate the retained history.
+    older = log.replace(" sequence=1 index=0", " sequence=2 index=0")
+    assert all(not r["timeout_span"]["complete"] for r in resolver["resolve"](older.splitlines()) if "timeout_span" in r)
+    assert any(r["status"] == "ambiguous replay" and "pending_span" not in r for r in rows)
+    assert span["complete"] == (not evicted)
+    assert span["retained"] == (0 if evicted else 39)
+    assert [s["recording"] >> 24 for s in span["lists"]] == [3, 2, 1]
+    assert [(s["first"], s["last"]) for s in span["lists"]] == [(1, 1), (1, 1), (1, 37)]
+    if evicted:
+        assert all(not s["complete"] and not s["commands"] for s in span["lists"])
+        # Earlier timeout still has inputs, but they must not be assigned to the later loss.
+        assert result["shader_corpus"]["by_cache_file"]
+        assert all("shader" not in op for r in rows if r["reason"] == "loss" for op in resolver["commands"](r))
+        return
+    ops = [op for s in span["lists"] for op in s["commands"]]
+    assert [op["arguments"][0] for op in ops[:6]] == [39, 38, 3, 4, 8, 24]
+    assert all(op["shader"]["matches"][0]["name"] == key + ".spv" for op in ops)
+    linked = result["shader_corpus"]["by_cache_file"]
+    assert list(linked) == [key + ".spv"]
+    assert [r["rs"] for r in linked[key + ".spv"]] == ["1" * 16, "2" * 16]
+    assert any("malformed shader manifest" in w for w in result["warnings"])
+    # A missing middle operation, duplicate, or torn final command must
+    # leave both stage positions readable and coverage marked incomplete.
+    lines = log.splitlines()
+    work = [i for i, line in enumerate(lines) if "QUEUE_WORK " in line and " report=2 " in line]
+    i = work[len(work) // 2]
+    for bad in (lines[:i] + lines[i+1:], lines[:i] + lines[i-1:],
+                lines[:i] + [lines[i].split(" op=")[0]], lines[:work[-1]]):
+        broken, = [r["pending_span"] for r in resolver["resolve"](bad) if "pending_span" in r]
+        assert not broken["complete"]
 
 
 def check_fault(path, fault_only, bindings=False):
@@ -187,6 +251,13 @@ def check_summary():
                                         "oom-kill:task_memcg=/example.scope,pid=42"], 42, "example.scope")
     assert [(e["kind"], e["match"]) for e in events] == [
             ("xid", "pid"), ("xid", "time only"), ("oom", "scope or pid")]
+    data["kernel"] = events
+    summary = reporter["gpu_summary"](data)
+    assert summary[0] == "GPU device lost near frame 51 (Xid 13)."
+    timeout = reporter["collect"](["FRAME_T f=73", "QUEUE_REPORT report=1 device=dev reason=2 mode=list"])
+    timeout["kernel"] = events
+    assert reporter["gpu_summary"](timeout)[0] == "GPU wait timed out near frame 73 (Xid 13)."
+    assert not reporter["gpu_summary"](dict(signals={}))
 
 
 def check_critical_waits():
@@ -252,6 +323,7 @@ if __name__ == "__main__":
     parser.add_argument("--bindings", type=Path)
     parser.add_argument("--bindings-unsupported", type=Path)
     parser.add_argument("--group", nargs=3, metavar=("NORMAL", "SHORT", "EVICTED"), type=Path)
+    parser.add_argument("--span", nargs=2, metavar=("NORMAL", "EVICTED"), type=Path)
     args = parser.parse_args()
     check_lookup(check(args.work, False))
     check(args.evict, True)
@@ -270,4 +342,7 @@ if __name__ == "__main__":
         check_group(args.group[0])
         check_group(args.group[1], short=True)
         check_group(args.group[2], evicted=True)
+    if args.span:
+        check_span(args.span[0], False)
+        check_span(args.span[1], True)
     print("Command checkpoint attribution passed.")

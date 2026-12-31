@@ -1193,7 +1193,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
     const bool changing_count = !strcmp(mode, "--placed-changing-count");
     const bool storage_wrap = !strcmp(mode, "--placed-storage-wrap");
-    const bool storage_residency = storage_wrap || !strcmp(mode, "--placed-storage-residency");
+    const bool storage_partial = !strcmp(mode, "--placed-storage-partial");
+    const bool storage_residency = storage_wrap || storage_partial || !strcmp(mode, "--placed-storage-residency");
     const bool storage_overflow = !strcmp(mode, "--placed-storage-overflow");
     const bool storage = storage_residency || storage_overflow || !strcmp(mode, "--placed-storage");
     const bool churn = !strcmp(mode, "--placed-publish-churn");
@@ -1460,8 +1461,13 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                     BYTE *view = data + ((j + 1) * count / (SAMPLES + 1)) * stride;
                     BOOL visible = i < FIRST || (i & 1);
 
+                    /* Leave a prefix visible in alternating views. The returning
+                     * page must be read even when the dirty bit is already gone. */
+                    UINT32 prefix = storage_partial && (j & 1) ? PAGE : 0;
+
                     if (i >= FIRST)
-                        EXPECT(VirtualProtect(view, stride, visible ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
+                        EXPECT(VirtualProtect(view + prefix, stride - prefix,
+                                visible ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
                     if (!visible) continue;
                     *(UINT32 *)(view + PAGE) = sampled_values[j] = ((j + 1) << 16) | i;
                     if (i >= FIRST) EXPECT(!ResetWriteWatch(view, stride));
@@ -1992,9 +1998,61 @@ static int metadata_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_
     return 0;
 }
 
+/* A raw inline view needs a zero high half. Change just one high bit
+ * per submission so an incorrect record mask cannot be hidden by
+ * synchronising another valid view in the same page. */
+static int watch_mask_parity(struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        struct xs_desc_heap *heap, ID3D12Fence *fence, HANDLE done, UINT64 va)
+{
+    unsigned int pass, slot;
+
+    for (slot = 0; slot < PAGE_SLOTS; ++slot)
+    {
+        UINT64 address = va + 256 * slot;
+        UINT32 words[8] = {(UINT32)address, address >> 32, 256, 1};
+
+        words[4 + slot / 32] = 1u << (slot % 32);
+        memcpy((void *)handle(heap, slot).ptr, words, sizeof(words));
+    }
+    if (submit(queue, list, fence, done, 1)) return 2;
+    for (slot = 0; slot < PAGE_SLOTS; ++slot)
+        EXPECT(heap->entries[slot].kind == XS_DESC_EMPTY);
+
+    for (pass = 0; pass < PAGE_SLOTS; ++pass)
+    {
+        UINT32 *words;
+
+        slot = (pass * 37 + 63) % PAGE_SLOTS;
+        words = (UINT32 *)handle(heap, slot).ptr;
+        words[4 + slot / 32] = 0;
+        if (submit(queue, list, fence, done, pass + 2)) return 2;
+        EXPECT(heap->entries[slot].kind == XS_DESC_CBV);
+        EXPECT(heap->entries[slot].gpu_va == va + 256 * slot);
+    }
+
+    /* Check every low half at once, with the upper words unchanged. */
+    for (slot = 0; slot < PAGE_SLOTS; ++slot)
+    {
+        UINT32 *words = (UINT32 *)handle(heap, slot).ptr;
+        UINT64 address = va + 256 * (PAGE_SLOTS + slot);
+
+        words[0] = (UINT32)address;
+        words[1] = address >> 32;
+    }
+    if (submit(queue, list, fence, done, PAGE_SLOTS + 2)) return 2;
+    for (slot = 0; slot < PAGE_SLOTS; ++slot)
+    {
+        EXPECT(heap->entries[slot].kind == XS_DESC_CBV);
+        EXPECT(heap->entries[slot].gpu_va == va + 256 * (PAGE_SLOTS + slot));
+    }
+    puts("all descriptor mask bits followed single high-half changes and dense low-half replacements");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool api_identity = argc >= 2 && !strcmp(argv[1], "--api-writes-identity");
+    const bool watch_masks = argc == 2 && !strcmp(argv[1], "--watch-masks");
     const bool api_paged = api_identity || (argc >= 2 && !strcmp(argv[1], "--api-writes-paged"));
     const bool api_writes = api_paged || (argc >= 2 && !strcmp(argv[1], "--api-writes"));
     const bool api_distinct = api_writes && argc >= 3 && !strcmp(argv[2], "--distinct");
@@ -2048,6 +2106,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-changing-count")
             || !strcmp(argv[1], "--placed-storage") || !strcmp(argv[1], "--placed-storage-residency")
             || !strcmp(argv[1], "--placed-storage-wrap") || !strcmp(argv[1], "--placed-storage-overflow")
+            || !strcmp(argv[1], "--placed-storage-partial")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")
@@ -2121,8 +2180,8 @@ int main(int argc, char **argv)
     EXPECT(staged_width && staged_width <= STAGED_MAX_WIDTH && page_count && (!sized || page_count <= PAGES));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    EXPECT((argc == 1 || api_writes || timing || placed || placed_zero || overlap || remap || upload || full_scan_batch)
-            && dll && done);
+    EXPECT((argc == 1 || watch_masks || api_writes || timing || placed || placed_zero || overlap || remap
+            || upload || full_scan_batch) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -2172,6 +2231,12 @@ int main(int argc, char **argv)
         METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
     }
     CHECK(METHOD(list, 9, close_fn)(list));
+
+    if (watch_masks)
+    {
+        ret = watch_mask_parity(queue, list, heap, fence, done, va);
+        goto cleanup;
+    }
 
     if (staged_share)
     {

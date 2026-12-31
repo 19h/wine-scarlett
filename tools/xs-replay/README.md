@@ -35,7 +35,116 @@ The trigger arms the next two PresentX source readbacks. It does not retain
 frames from before the key press. The raw images precede the host HUD and
 frame generation. Trigger-only mode keeps indirect batching and normal
 resource sweeps available. Recorder timestamps describe command recording,
-which can precede execution. Check the replay actions to confirm coverage.
+which can precede execution. Check the event and resource IDs to confirm
+coverage. Keep the session private since it can contain GPU memory.
+
+### Native water captures
+
+Use `mod/play-kbm.sh --water` or `KBM_CAPTURE=water` before entering
+the world. The regular hardware RT and DLSS-G settings stay in effect.
+Tap F7 while looking at the water. Use the printed frame index for
+offline analysis. From the workspace root, for the calm dock fixture,
+
+```sh
+python3 -B work/wine/tools/xs-replay/water-draw.py --check-chain --max-height 2 "$session/frame-N.json"
+```
+
+The test reconstructs the middle 64×64 patch of the coarse simulation
+from the 512×512 fine grid, then checks the 158-vertex strips, restart
+vertices and shared edges. A CPU rasterizer compares projected clip-space
+positions to sampled GPU water coverage and reverse-Z depth. The default
+spacing is eight internal pixels. Set `--step 1` for every pixel. The test
+omits near-plane crossings and evaluates depth only on covered samples.
+It requires 99% coverage and a 99th percentile relative depth error of at
+most 1% by default. `--check-chain` requires a grid transfer and the
+corresponding pre-simulation, post-simulation, height extraction and water
+draw in the same recorded frame. It checks resource identity and exact
+contents at four handoffs. Use `--check-grid` for a transfer and a draw
+in different frames. Omit both flags to check just the water draw.
+The height bound is a scene-specific test threshold. Omit it for
+unfamiliar conditions. For single-event tests, pass the
+`pass-N-rt-0-0.bin` grid or `pass-N-vertices-0-0.bin` vertex file with
+its companion files in the same folder. Run `check-water-draw.py` for
+synthetic controls. NumPy is required.
+
+The register liveness regression in `check-vop1-liveness.c` uses the real
+decoder and analyzer. Build from the workspace root with a private
+scratch directory in `$out` and an idle test prefix in `$WINEPREFIX`.
+
+```sh
+make -C work/xs-tools
+x86_64-w64-mingw32-gcc -O2 -Wall -Iwork/wine/dlls/d3d12_xs -Iwork/wine-build/include \
+  -Iwork/wine/include -Iwork/wine/include/msvcrt -Iwork/wine/libs/zlib \
+  -Iwork/wine/libs/vkd3d/include/vulkan -D_UCRT -D__WINESRC__ -DFAR= -DZ_SOLO \
+  -D__WINE_PE_BUILD -Wno-packed-not-aligned -mlong-double-64 -mcx16 -mcmodel=small \
+  -static -o "$out/vop1.exe" work/wine/tools/xs-replay/check-vop1-liveness.c \
+  work/xs-tools/build/shader_gfx10.o work/xs-tools/build/shader_analysis.o -lucrtbase
+work/wine-build/wine "$out/vop1.exe"
+```
+
+The same build command with `check-mesh-swizzle.c` and `mesh.exe` exercises
+mesh wave independence. It covers both DS swizzle modes, a clobbered
+allocation sender and actual LDS dependencies for Wave32 and Wave64.
+
+For mesh plane exports, use a fresh scratch directory in `$out`. The
+synthetic FSSM cases cover low, high, mixed clip and cull vectors, a
+preceding miscellaneous vector and disabled planes. Check both direct
+stores and the deferred output path with the same input.
+
+```sh
+python3 work/wine/tools/xs-replay/check-mesh-distances.py generate "$out/planes"
+for dynamic in 0 1; do
+    XS_MS_DYNAMIC_OUT=$dynamic work/wine-build/wine work/xs-tools/build/xs_shaderc.exe \
+        "Z:$out/planes" "Z:$out/result-$dynamic"
+    python3 work/wine/tools/xs-replay/check-mesh-distances.py check "$out/result-$dynamic"
+done
+```
+
+In mesh and pixel stages flag bit 26 selects matched signature widths on
+wide pipelines. The ordinary and batched compilers share this flag. The
+mesh shader can omit a duplicate parameter for a clip plane only after
+checking that no pixel input uses the location. The plane itself stays
+in the per-vertex built-in block, including in depth-only pipelines.
+
+* `XS_CAPTURE_PASSES` selects comma-separated eight-digit hex stage tags
+  for the native recorder. The launcher supplies the observed simulation,
+  patch generation and rasterization tags. For other scenes match tags to
+  the captured PSO and shader hashes before drawing conclusions.
+  `XS_CAPTURE_VERTICES` selects vertex or mesh stages to instrument. Those modules
+  bypass the shader cache and are saved as `corpus/probe-KEY.spv`.
+  `XS_CAPTURE_WATCH=256x256:2` logs matching texture bindings by size and
+  DXGI format during a capture.
+* To inspect a tessellation domain dispatch, set both `XS_CAPTURE_PASSES`
+  and `XS_CAPTURE_VERTICES` to its mesh tag. The `domain` event contains
+  the converted arguments consumed by ExecuteIndirect. Mesh export mode
+  omits attachment and descriptor copies to conserve the frame budget.
+  The `mesh` payload starts with two little-endian uint32 values for enable
+  and attempted record count. Up to 65,536 records follow. Each has eight
+  uint32 words. The first is the local invocation with bit 31 set for a
+  primitive, then group X, Y, Z and either the four clip-space float bits
+  or three indices and the packed export word. Record order is unspecified.
+  Selected mesh draws stay separate during capture so each export stream
+  has its own argument record. Other frames can still merge those draws.
+  Run `python3 mesh-exports.py /path/to/capture/pass-*-mesh-0-0.bin`
+  for single-record dispatches. The check rejects truncated streams,
+  ambiguous duplicates and triangles with missing or nonfinite positions.
+  Coincident points can be intentional and are counted separately.
+* `passes` in the frame JSON includes recording frame, event, pipeline ID,
+  shader tags, operation, arguments, root user data, recorded copies,
+  unbound slots and incomplete reads. Each `pass-*.bin` has one JSON
+  header line and the binary payload. Respect pitch and format. The
+  command stream copies selected inputs before use, and UAVs, render
+  targets, depth and optional positions after use. The normal submission
+  fence gates publication. For a repeatedly submitted list, only the
+  first publication is retained. The capture window can straddle frames.
+* Limits per armed present are 512 requests, 32 MiB per copy and 256 MiB
+  total, with up to 1,048,576 vertex invocations per draw. Textures cover
+  subresource zero of single-sample 2D resources. The recorder covers
+  ordinary draws, dispatches and the native indirect path. It cannot
+  reconstruct an arbitrary GPU frame. Check for missing events, late
+  readbacks and overflows. Copy barriers and instrumentation affect timing.
+
+### Optional RenderDoc recording
 
 The launcher’s `--replay` mode also loads the matching local RenderDoc
 Vulkan layer from startup. `XS_CAPTURE_LAYER` names its already loaded
@@ -60,8 +169,11 @@ Each session contains the following evidence.
   report UINT32_MAX as its RenderDoc frame. Only for these single-frame
   entries the runner accepts the separately recorded `xs_present` number.
 
-Run `python3 -B tools/xs-replay/capture-index.py "$session"` to rebuild
-indexes after an interruption. The launcher normally does this automatically.
+Run `python3 -B tools/xs-replay/capture-index.py "$session" --shader-dir "$cache"`
+to rebuild indexes after an interruption. The launcher passes the active
+shader cache automatically. To recover missing modules in existing indexes
+without rebuilding them, add `--repair-spv` after the session finishes.
+Use the cache from that run, usually `runtime/kbm-play/rt-sc` with hardware RT.
 From the workspace root, use `mod/replay-kbm.sh "$session/frame-N_capture.rdc" --repeat 3`
 after the game exits. Compare the resulting PNG against the live frame,
 allowing for the HUD and scaling. Check the original log for held queues
@@ -129,8 +241,16 @@ with the first error of each kind, the surrounding present and frame
 generation counters, fault data, queue positions and cache matches.
 
 ```sh
-python3 tools/xs-replay/xs-fault-report.py run.log --shader-dir /path/to/run-cache --output run.fault.json
+python3 tools/xs-replay/xs-fault-report.py run.log --shader-dir /path/to/run-cache \
+    --manifest /path/to/run/corpus/manifest.jsonl --output run.fault.json
 ```
+
+The optional `--manifest` joins cache names to the same run's guest inputs
+in `shader_corpus.by_cache_file`. Each record names the shader blob SHA-256,
+stage, output mask and root signature. Cache aliases remain separate. Use
+the corresponding `corpus/blobs/` and `corpus/rs/` files for offline tests.
+With `--output`, the terminal also prints the device loss summary, including
+only Xids with a matching PID. Without it, stdout remains JSON.
 
 On Linux add `--journal --pid PID --start START --end END` with Unix
 seconds from the current boot to correlate kernel events. Xids without a
@@ -249,6 +369,38 @@ the number of records still present in `nearby`. Check `complete` before
 using this range. A list-end marker has no following group. A stage marker
 alone cannot identify a faulting instruction or prove a shader caused a loss.
 
+On confirmed loss the backend also walks the submission interval between
+the bottom and top markers on each queue. Both recordings must have unique
+positions in the retained queue history. `QUEUE_SPAN` records the inclusive
+command bounds per list, including any partial groups on the ends.
+`QUEUE_WORK` carries matching operation details in submission order. Only
+tracked operations are covered. An empty interval has `first == last + 1`.
+The additional dump is capped per queue at 4,096 commands and 64 nonempty
+list scans. The resolver attaches `pending_span` to the bottom marker,
+with `complete` false for missing command records or a clipped interval.
+The dump can be absent on ambiguous resubmissions, incomplete history or
+allocation failure.
+
+On timeout, Vulkan may still consider the device healthy. Wine keeps the
+last observed retirement timeline value separate from the attempted batch
+number. `QUEUE_PENDING` identifies the retained attempts past that value.
+`timeout_span` covers up to 8,192 operations from 256 nonempty lists per
+queue. Its `complete` field refers to coverage of the CPU history. Completed
+GPU work can still be present, since the cached value can lag the hardware.
+No NV marker query is issued on a timeout. A fence worker checks for a
+confirmed device loss on a separate semaphore counter query before retrying.
+
+For large timeout reports, build the optional host helper once from the
+Wine source tree. Set `build` to the absolute Wine build directory. The
+KBM launcher uses this location automatically. Without the helper the
+resolver uses the Python implementation of the same fingerprint.
+
+```sh
+mkdir -p "$build/tools/xs-replay"
+export XS_CHECKPOINT_HASH_LIB="$build/tools/xs-replay/checkpoint-hash.so"
+cc -O3 -fPIC -shared tools/xs-replay/checkpoint-hash.c -o "$XS_CHECKPOINT_HASH_LIB"
+```
+
 Run `python3 tools/xs-replay/resolve-queue-checkpoints.py run.log --shader-dir /path/to/run-cache`
 after the run. The optional lookup compares byte count and 64-bit FNV-1a
 of each submitted stage with the top-level `*.spv` files. It lists all
@@ -323,14 +475,17 @@ export VKD3D_QUEUE_CHECKPOINTS=1
 "$build/wine" queue-checkpoints.exe --unsupported
 XS_CHECKPOINTS=1 "$build/wine" queue-checkpoints.exe --ops
 export VKD3D_QUEUE_CHECKPOINTS=2
+"$build/wine" queue-checkpoints.exe --probe-loss
 "$build/wine" queue-checkpoints.exe --work >work.log 2>&1
 "$build/wine" queue-checkpoints.exe --evict >evict.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log
 VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group >group.log 2>&1
 VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group-short >short.log 2>&1
 VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group-evict >group-evict.log 2>&1
+VKD3D_CHECKPOINT_STRIDE=32 "$build/wine" queue-checkpoints.exe --span >span.log 2>&1
+VKD3D_CHECKPOINT_STRIDE=32 "$build/wine" queue-checkpoints.exe --span-evict >span-evict.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log \
-    --group group.log short.log group-evict.log
+    --group group.log short.log group-evict.log --span span.log span-evict.log
 ```
 
 The default test injects device loss on a submission without an attached
@@ -338,6 +493,8 @@ signal. With timeline semaphores, `--wait-loss` instead injects loss in the
 fence worker after a successful software wait. Both check that pending and
 new waits on unrelated fences wake and that the device reports removal.
 The watchdog probes before the failure must leave the device healthy.
+With `--probe-loss`, the first injected timeout recovers. The second
+returns device loss through the counter query and must wake blocked waiters.
 
 The test also compares the subgroup vote and ballot features reported by
 CheckFeatureSupport with the extension list passed to vkCreateDevice. Run
@@ -528,8 +685,11 @@ It does not execute the negative cases, which include invalid shader inputs.
 
 Build `compute-loop-arm.c` against the in-tree XS compiler. It checks that
 a branch over a complete compute loop gets a single outer guard. A second
-entry to the loop or a workgroup barrier must prevent grouping. The test
-also checks that a single-entry suffix needs at most one PC comparison.
+entry to the loop or a workgroup barrier must prevent grouping. Run both
+the default compiler and `XS_SPV_STRUCTURED=0`. The structured cases check
+for an actual conditional edge to the outer join. A switch with just a
+default target does not skip the loop. The test also checks that a
+single-entry suffix needs at most one PC comparison.
 The mesh cases check that a wave can skip a single-entry loop before output
 allocation. An alternate entry, a preceding barrier or an earlier allocation
 must prevent grouping. The allocation and its barrier must stay outside the
@@ -692,6 +852,26 @@ check that replacing a raw view with a four-byte stride at the same
 address and record count quadruples the byte range.
 
 ## Transient upload lifetime
+
+Run `root-buffer-view-parity.exe` without arguments for ordinary D3D12.
+On a device with Scarlett storage buffer support, compile
+`glslangValidator -V root-buffer-bias.comp -o root-buffer-bias.comp.spv`
+and pass the resulting SPIR-V path as the single argument for the private
+root layout. It checks all sixteen combinations of input and output dword
+offsets modulo 16 bytes, including aligned rebinds and address reuse.
+It also changes a graphics root binding between compute setup and dispatch
+to check that the compute offset survives.
+Both tests check 576 results. Build wined3d and d3d12_xs together.
+
+On a capture frame, `STAGE_SUPERSEDED` counts whole-slot updates replaced
+by a newer eligible snapshot before the same submission. `XS_STAGE_TIMING=1`
+also logs them outside captures. Held updates stay in submission order.
+
+F7 also records one `CAPTURE_WATCH` line per placed-buffer scan. Compare
+the current population and byte ranges of implicit root buffers with
+the whole placed set. Ranges can overlap. Hidden and partially visible
+buffers keep their GPU backing. The upload counters measure CPU traffic
+in that submission. Use the title log for a trend across captures.
 
 Run `xs-native-srv-parity.exe --root-window` with implicit mirrors enabled.
 Several compute command lists bind different high addresses concurrently.
@@ -1359,6 +1539,11 @@ and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
 
+Run `xs-descriptor-watch --watch-masks` with `XS_COALESCE_MS=0` to check
+all 128 slots in a watched page. Each submission makes one inline buffer
+view valid by clearing a single bit in the upper half of its record. The
+final submission changes only addresses and checks every slot again.
+
 Run `xs-descriptor-watch --paged-staged-share` with `XS_COALESCE_MS=0`
 and `XS_DESC_WATCH_SCAN_UNMAPPED=1`. The unbound heap covers 64 scattered
 pages. Four views at two bases have overlapping prefixes and different
@@ -1454,6 +1639,9 @@ each submit. Events cover 1, 17 or 129 buffers without changing the layout.
 eight disjoint views that alternate between readable and inaccessible. Each
 view must retain its GPU data while hidden and publish the new bytes when
 it reopens, even when the ordinary write watch has already been reset.
+`--placed-storage-partial` leaves the first page readable in alternating
+views. It checks that a returning second page reaches the GPU even as
+the buffer stays in the active watch set.
 `--placed-storage-wrap` repeats this test with 64 complete watch groups
 and a partial group. On alternate submits, it clears the first buffer's
 write watch too and notifies both ends of the array. Fenced readback checks

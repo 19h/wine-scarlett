@@ -166,7 +166,7 @@ def collect(stream):
         elif "QUEUE_" in line or "CHECKPOINT" in line:
             if resolver["EVENT"].search(line):
                 markers.append(line)
-                if "QUEUE_HISTORY " not in line and len(raw) < 128:
+                if "QUEUE_HISTORY " not in line and "QUEUE_WORK " not in line and len(raw) < 128:
                     raw.append(line.strip()[:640])
         elif "FAULT_" in line:
             match = FAULT.search(line)
@@ -217,7 +217,10 @@ def collect(stream):
         if not first:
             before = {k: list(v) for k, v in progress.items()}
         counters[kind] += 1
-        first.setdefault(kind, dict(line=number, text=line.strip()[:512]))
+        if kind not in first:
+            first[kind] = dict(line=number, text=line.strip()[:512])
+            if kind in ("device_loss", "timeout"):
+                first[kind]["last_frame"] = frame_number(last_frame_line)
 
     try:
         queues = list(resolver["resolve"](markers, batch_order=True))
@@ -382,7 +385,88 @@ def dump_exception(stream):
     return result
 
 
-def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None, end=None, pid=None, minidump=None):
+def link_corpus(result, manifest):
+    """Map all matching cache aliases back to guest inputs from this session only."""
+    names = {m["name"] for q in result["queues"] for op in resolver["commands"](q)
+             for stage in ("shader", "ps") for m in op.get(stage, {}).get("matches", [])}
+    if not names:
+        return
+    inputs = {}
+    result["shader_corpus"] = dict(manifest=str(manifest), by_cache_file=inputs)
+    bad = 0
+    with manifest.open(errors="replace") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+                name = row["key"] + ".spv"
+                if name in names:
+                    entry = {key: row[key] for key in ("sha256", "stage", "a8", "rs", "rs_bytes")}
+                    if entry not in inputs.setdefault(name, []):
+                        inputs[name].append(entry)
+            except (KeyError, TypeError, ValueError):
+                bad += 1
+    if bad:
+        result["warnings"].append(f"Skipped {bad} malformed shader manifest records.")
+
+
+def gpu_summary(result):
+    """Keep GPU markers and the CPU's last observation of progress distinct."""
+    loss = "device_loss" in result["signals"]
+    if not loss and "timeout" not in result["signals"]:
+        return []
+    head = "GPU device lost" if loss else "GPU wait timed out"
+    if (frame := result["signals"]["device_loss" if loss else "timeout"].get("last_frame")) is not None:
+        head += f" near frame {frame}"
+    for event in result["kernel"]:
+        if event["kind"] == "xid" and event["match"] == "pid":
+            head += f" (Xid {event['code']})"
+    lines = [head + "."]
+    groups = collections.defaultdict(list)
+    for row in result["queues"]:
+        if row["reason"] == "loss" and int(row.get("marker", "0"), 0):
+            groups[row["report"], row["queue"]].append(row)
+    if not loss:
+        lines.append("No confirmed Vulkan device loss. CPU history can include work that already finished.")
+        for row in result["queues"]:
+            if span := row.get("timeout_span"):
+                status = "complete" if span["complete"] else "incomplete"
+                lines.append(f"{row['queue']} last observed completion {span['completed']}, "
+                             f"history from batch {span['first_batch']}, {span['retained']} commands ({status}).")
+    elif not groups:
+        lines.append("No GPU progress markers were recovered.")
+    for (_, name), rows in groups.items():
+        if (len(rows) == 2 and rows[0]["marker"] == rows[1]["marker"]
+                and all(r.get("boundary") == "end" and "operation" not in r for r in rows)):
+            continue
+        stages = []
+        for row in sorted(rows, key=lambda r: r["stage"] != "0x2000"):
+            stage = row["pipeline_stage"].removesuffix(" of pipe")
+            if row["status"] != "one retained match" or not row["window_complete"]:
+                stages.append(f"{stage} {row['status']}" if row["window_complete"] else f"{stage} incomplete history")
+                continue
+            entry = row["earliest"]
+            detail = f"{stage} batch {entry['batch']} list {entry['index']}"
+            if op := row.get("operation"):
+                detail += f" #{op['ordinal']} {op.get('command', op.get('detail'))}"
+            detail += " " + row["boundary"]
+            if group := row.get("following_group"):
+                detail += f" (next {group['first']}-{group['last']}, {group['retained']} retained)"
+            stages.append(detail)
+        lines.append(f"{name} GPU markers, " + ", ".join(stages) + ".")
+        for row in rows:
+            if span := row.get("pending_span"):
+                status = "complete" if span["complete"] else "incomplete"
+                lines.append(f"{name} retained {span['retained']} commands across the marker interval ({status}).")
+            elif "earliest" in row and "operations" not in row["earliest"]:
+                lines.append("This run recorded list boundaries only.")
+                break
+    if corpus := result.get("shader_corpus"):
+        lines.append(f"Linked {len(corpus['by_cache_file'])} shader cache files to this session's guest inputs.")
+    return lines
+
+
+def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None, end=None, pid=None,
+            minidump=None, manifest=None):
     with log.open(errors="replace") as stream:
         result = collect(stream)
     run = result["run"]
@@ -425,6 +509,12 @@ def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None,
             resolver["match_shaders"](result["queues"], shader_dir)
         except OSError as error:
             result["warnings"].append(f"Cache lookup incomplete ({error}).")
+        if manifest:
+            try:
+                link_corpus(result, manifest)
+            except OSError as error:
+                result["warnings"].append(f"Shader manifest unavailable ({error}).")
+    result["gpu_summary"] = gpu_summary(result)
     return result
 
 
@@ -434,6 +524,7 @@ def main():
     parser.add_argument("--monitor", metavar="SCOPE", help="Sample the named cgroup during play, then exit.")
     parser.add_argument("--output", type=Path, help="Write a new JSON file instead of stdout.")
     parser.add_argument("--shader-dir", type=Path)
+    parser.add_argument("--manifest", type=Path, help="Link cache matches to this run's corpus/manifest.jsonl.")
     parser.add_argument("--minidump", type=Path, help="Read the matching title exception dump.")
     parser.add_argument("--exit-code", type=int)
     parser.add_argument("--journal", action="store_true", help="Read matching kernel events from this boot.")
@@ -445,11 +536,13 @@ def main():
         monitor(args.log, args.monitor)
         return
     result = analyze(args.log, args.exit_code, args.shader_dir, args.journal, args.start, args.end, args.pid,
-                     args.minidump)
+                     args.minidump, args.manifest)
     text = json.dumps(result, indent=2)
     if args.output:
         with args.output.open("x") as stream:
             stream.write(text + "\n")
+        for line in result["gpu_summary"]:
+            print(line)
         print(f"Diagnostics saved in {args.output}")
     else:
         print(text)

@@ -2,7 +2,9 @@
  * The first pass exceeds the allocator's view-cache capacity. The second
  * uses the same allocator and GPU VA with a different source resource.
  * Build with x86_64-w64-mingw32-gcc -O2 root-buffer-view-parity.c
- * -o root-buffer-view-parity.exe -ld3d12 -ld3dcompiler. */
+ * -o root-buffer-view-parity.exe -ld3d12 -ld3dcompiler.
+ * Pass the compiled root-buffer-bias.comp.spv to exercise the private
+ * Scarlett storage buffer layout with independently displaced views. */
 
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS
@@ -25,7 +27,9 @@ static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
 }
 
-int main(void)
+typedef HRESULT (CDECL *create_ssbo_fn)(ID3D12Device *, const void *, SIZE_T, REFIID, void **);
+
+int main(int argc, char **argv)
 {
     enum { STRIDE = 256, VIEWS = 192 };
     static const char code[] = "ByteAddressBuffer src : register(t0); "
@@ -54,7 +58,9 @@ int main(void)
     ID3D12Resource *input = NULL, *output, *result;
     ID3D12Fence *fence;
     ID3D12Device *device;
-    ID3DBlob *blob, *shader;
+    ID3DBlob *blob, *shader = NULL;
+    UINT32 spirv[2048];
+    BOOL ssbo = argc == 2;
     UINT64 va = 0, input_va, output_va;
     UINT32 *values;
     UINT i, pass;
@@ -66,14 +72,32 @@ int main(void)
             &IID_ID3D12CommandAllocator, (void **)&allocator));
     CHECK(ID3D12Device_CreateFence(device, 0, 0, &IID_ID3D12Fence, (void **)&fence));
     CHECK(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
-    CHECK(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob),
-            ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&root));
-    CHECK(D3DCompile(code, sizeof(code), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
+    if (ssbo)
+    {
+        create_ssbo_fn create = (create_ssbo_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"),
+                "vkd3d_scarlett_create_biased_ssbo_root_signature");
+        FILE *file;
+
+        EXPECT(create);
+        CHECK(create(device, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                &IID_ID3D12RootSignature, (void **)&root));
+        EXPECT((file = fopen(argv[1], "rb")));
+        pipeline_desc.CS.BytecodeLength = fread(spirv, 1, sizeof(spirv), file);
+        EXPECT(feof(file) && !ferror(file) && pipeline_desc.CS.BytecodeLength > 20);
+        fclose(file);
+        pipeline_desc.CS.pShaderBytecode = spirv;
+    }
+    else
+    {
+        CHECK(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob),
+                ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&root));
+        CHECK(D3DCompile(code, sizeof(code), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
+        pipeline_desc.CS.pShaderBytecode = ID3D10Blob_GetBufferPointer(shader);
+        pipeline_desc.CS.BytecodeLength = ID3D10Blob_GetBufferSize(shader);
+    }
     pipeline_desc.pRootSignature = root;
-    pipeline_desc.CS.pShaderBytecode = ID3D10Blob_GetBufferPointer(shader);
-    pipeline_desc.CS.BytecodeLength = ID3D10Blob_GetBufferSize(shader);
     CHECK(ID3D12Device_CreateComputePipelineState(device, &pipeline_desc, &IID_ID3D12PipelineState, (void **)&pipeline));
-    ID3D10Blob_Release(shader);
+    if (shader) ID3D10Blob_Release(shader);
     ID3D10Blob_Release(blob);
 
     CHECK(ID3D12Device_CreateCommittedResource(device, &readback, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -97,18 +121,27 @@ int main(void)
             va = input_va;
         }
         CHECK(ID3D12Resource_Map(input, 0, NULL, (void **)&values));
+        memset(values, 0xcd, desc.Width);
         for (i = 0; i < VIEWS; ++i)
-            values[i * STRIDE / sizeof(*values)] = (pass + 1) * 0x10000u + i;
+            values[i * STRIDE / sizeof(*values) + (ssbo ? i % 4 : 0)] = (pass + 1) * 0x10000u + i;
         ID3D12Resource_Unmap(input, 0, NULL);
 
         CHECK(ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 allocator, pipeline, &IID_ID3D12GraphicsCommandList, (void **)&list));
         ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+        if (ssbo) ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
         for (i = 0; i < VIEWS; ++i)
         {
             ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(list, 0, va + i * STRIDE);
-            ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(list, 0, va + i * STRIDE);
-            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 1, output_va + i * STRIDE);
+            ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(list, 0,
+                    va + i * STRIDE + (ssbo ? 4 * (i % 4) : 0));
+            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 1,
+                    output_va + i * STRIDE + (ssbo ? 4 * (i / 4 % 4) : 0));
+            /* Graphics binds can be interleaved with compute setup. They must
+             * not change the root descriptor seen by the next dispatch. */
+            if (ssbo && pass)
+                ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(list, 0,
+                        va + i * STRIDE + 4 * ((i + pass) % 4));
             ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
         }
         transition(list, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -121,7 +154,7 @@ int main(void)
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
         for (i = 0; i < VIEWS; ++i)
-            EXPECT(values[i * STRIDE / sizeof(*values)] == (pass + 1) * 0x10000u + i);
+            EXPECT(values[i * STRIDE / sizeof(*values) + (ssbo ? i / 4 % 4 : 0)] == (pass + 1) * 0x10000u + i);
         ID3D12Resource_Unmap(result, 0, NULL);
         ID3D12GraphicsCommandList_Release(list);
     }

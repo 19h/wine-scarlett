@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import time
 
 from PIL import Image
@@ -24,7 +25,49 @@ def preview(path):
     return output.name
 
 
-def shaders(root, tags, bindings):
+def cache_module(root, cache, key):
+    if not re.fullmatch("[0-9a-f]{32}", key):
+        raise ValueError("Invalid shader cache key")
+    probe = root / "corpus" / f"probe-{key}.spv"
+    if probe.is_file():
+        return "corpus/" + probe.name
+    target = root / "spv" / (key + ".spv")
+    if not target.is_file():
+        source = cache / target.name
+        temp = None
+        try:
+            with source.open("rb") as src, tempfile.NamedTemporaryFile(
+                    dir=target.parent, delete=False) as out:
+                temp = Path(out.name)
+                shutil.copyfileobj(src, out)
+            temp.replace(target)
+        except FileNotFoundError:
+            return None  # A live cache entry can retire while being collected.
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+    return f"spv/{target.name}"
+
+
+def repair_modules(root, cache):
+    """Recover missing SPIR-V links without re-reading a changed log or corpus."""
+    (root / "spv").mkdir(exist_ok=True)
+    for path in sorted(root.glob("frame-*.json")):
+        report = json.loads(path.read_text())
+        recovered = 0
+        for row in report["shader_candidates"]:
+            name = cache_module(root, cache, row["key"])
+            if name and row.get("spv") != name:
+                row["spv"] = name
+                recovered += 1
+        if recovered:
+            with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
+                json.dump(report, out, indent=2)
+            Path(out.name).replace(path)
+        print(f"{path.name} recovered {recovered} shader links")
+
+
+def shaders(root, tags, bindings, cache):
     corpus = root / "corpus"
     manifest = corpus / "manifest.jsonl"
     modules = root / "spv"
@@ -47,20 +90,67 @@ def shaders(root, tags, bindings):
                 tag = source.read(8)[4:8].hex()
             if tag not in tags and row["sha256"] not in bound:
                 continue
-            name = row["key"] + ".spv"
-            cached = root.parent.parent / "sc" / name
-            target = modules / name
-            if cached.exists() and not target.exists():
-                try:
-                    shutil.copyfile(cached, target.with_suffix(".tmp"))
-                    target.with_suffix(".tmp").replace(target)
-                except FileNotFoundError:
-                    pass  # The live cache can retire a module during collection.
-            rows.append(dict(row, tag=tag, spv=f"spv/{name}" if target.exists() else None))
+            rows.append(dict(row, tag=tag, spv=cache_module(root, cache, row["key"])))
     return rows
 
 
-def save(root, first, lines, scenes):
+def passes(root, lines, wait=False):
+    events = {}
+    pending = {}
+    for line in lines:
+        match = re.search(r"CAPTURE_(PASS|COPY|INCOMPLETE|UNBOUND) (.*)", line)
+        if not match:
+            continue
+        fields = dict(re.findall(r"(\w+)=([^\s]+)", match[2]))
+        if not fields.get("event", "").isdigit():
+            continue
+        event = int(fields["event"])
+        if match[1] == "PASS":
+            events[event] = dict(event=event, frame=int(fields["f"]), id=int(fields["id"]),
+                                 op=fields["op"], shaders=fields["sh"].split("/"),
+                                 arguments=list(map(int, fields["xyz"].split(","))),
+                                 user_data=fields["ud"], copies=[], incomplete=[], unbound=[])
+        elif event in events:
+            if match[1] == "INCOMPLETE":
+                events[event]["incomplete"].append(match[2])
+            elif match[1] == "UNBOUND":
+                events[event]["unbound"].append(dict(role=fields["role"], table=int(fields["table"]),
+                                                     slot=int(fields["slot"]), kind=int(fields["kind"])))
+            elif (re.fullmatch(r"[a-z]+", fields["role"]) and fields["table"].isdigit()
+                  and fields["slot"].isdigit()):
+                path = root / "pass-{}-{}-{}-{}.bin".format(
+                    event, fields["role"], fields["table"], fields["slot"])
+                pending[path] = event, fields
+    # A pass may be published after the second present. Never block the
+    # launcher or silently declare partial readbacks complete.
+    deadline = time.monotonic() + (3 if wait else 0)
+    while pending:
+        for path, (event, fields) in list(pending.items()):
+            try:
+                with path.open("rb") as stream:
+                    line = stream.readline(1024)
+                    meta = json.loads(line)
+                if (meta["version"] != 1 or meta["event"] != event or meta["role"] != fields["role"]
+                        or meta["table"] != int(fields["table"]) or meta["slot"] != int(fields["slot"])
+                        or meta["size"] != int(fields["size"]) or not line.endswith(b"\n")
+                        or path.stat().st_size != len(line) + meta["size"]):
+                    raise ValueError()
+            except FileNotFoundError:
+                continue
+            except (ValueError, KeyError, TypeError, OSError):
+                events[event]["incomplete"].append("Invalid " + path.name)
+            else:
+                events[event]["copies"].append(dict(meta, file=path.name))
+            del pending[path]
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    for path, (event, _) in pending.items():
+        events[event]["incomplete"].append("Missing " + path.name)
+    return list(events.values())
+
+
+def save(root, first, lines, scenes, cache):
     stem = f"frame-{first}"
     (root / f"{stem}.log").write_text("".join(lines))
     tags = {tag for line in lines for pair in re.findall(r"sh=([0-9a-f]{8})/([0-9a-f]{8})", line)
@@ -88,18 +178,33 @@ def save(root, first, lines, scenes):
             for line in stream:
                 if line.endswith("\n") and (row := json.loads(line))["id"] in ids:
                     bindings.append(row)
-    rows = shaders(root, tags, bindings)
+    rows = shaders(root, tags, bindings, cache)
     dropped = sorted(set(line.split("CAPTURE_DROP ", 1)[1].strip()
                          for line in lines if "CAPTURE_DROP " in line))
-    report = dict(frame=first, images=images, rdc=rdc, shader_candidates=rows,
+    snapshots = passes(root, lines, wait=not (root / "finished").exists())
+    report = dict(frame=first, images=images, rdc=rdc, shader_candidates=rows, passes=snapshots,
                   bindings=bindings, skipped=dropped,
                   unmatched_tags=sorted(tags - {row["tag"] for row in rows}))
-    (root / f"{stem}.json").write_text(json.dumps(report, indent=2))
+    temp = root / f"{stem}.json.tmp"
+    temp.write_text(json.dumps(report, indent=2))
+    temp.replace(root / f"{stem}.json")
+    copied = sum(len(p["copies"]) for p in snapshots)
+    missed = sum(len(p["incomplete"]) for p in snapshots)
+    mode = (root / "mode").read_text().strip() if (root / "mode").is_file() else ""
+    if snapshots:
+        summary = f"{len(snapshots)} native passes, {copied} readbacks, {missed} incomplete"
+    elif mode == "water":
+        summary = "no selected water passes observed"
+    elif mode == "replay":
+        summary = rdc or "no confirmed RenderDoc capture"
+    else:
+        summary = rdc or "frames and shaders"
     print(f"F7 {root}/{stem}.json — {len(images)} previews, {len(rows)} shader candidates, "
-          f"{rdc or 'no confirmed GPU capture'}", flush=True)
+          f"{summary}", flush=True)
 
 
-def index(root, parent):
+def index(root, parent, cache=None):
+    cache = cache or root.parent.parent / "sc"
     scenes = {}
     first = None
     lines = []
@@ -119,22 +224,30 @@ def index(root, parent):
             pending = ""
             if "DUMP_TRIGGER at frame " in line and (match := re.search(r"DUMP_TRIGGER at frame (\d+)", line)):
                 if first is not None:
-                    save(root, first, lines, scenes)
+                    save(root, first, lines, scenes, cache)
                 first, lines = int(match[1]), []
             if first is None:
                 continue
             if any(key in line for key in ("CAPTURE", "DUMP_", "FRAME_T ", "err:", "PSO_", "HELD_TOO_LONG")):
                 lines.append(line)
             if f"DUMP_TARGETS f={first + 1}:" in line:
-                save(root, first, lines, scenes)
+                save(root, first, lines, scenes, cache)
                 first, lines = None, []
         if first is not None:
-            save(root, first, lines, scenes)
+            save(root, first, lines, scenes, cache)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path)
-    parser.add_argument("--follow", type=int, metavar="LAUNCHER_PID")
+    parser.add_argument("--shader-dir", type=Path, help="Shader cache used by the captured process")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--follow", type=int, metavar="LAUNCHER_PID")
+    mode.add_argument("--repair-spv", action="store_true", help="Backfill a finished session's modules")
     args = parser.parse_args()
-    index(args.session.resolve(), args.follow)
+    if args.repair_spv:
+        if not args.shader_dir or not args.shader_dir.is_dir() or not (args.session / "finished").is_file():
+            parser.error("Repair requires --shader-dir and a finished session")
+        repair_modules(args.session.resolve(), args.shader_dir)
+    else:
+        index(args.session.resolve(), args.follow, args.shader_dir)

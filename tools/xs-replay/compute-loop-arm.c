@@ -41,14 +41,16 @@ static const UINT32 suffix[] =
     0xbefe031c,                         /* restore EXEC */
 };
 
-/* The compute direct latch has its own entry test. Mesh keeps its PC
- * checks inside the loop. Only a single-entry arm without synchronization
- * may add an outer selection across the loop. */
+/* A legacy compute latch can have its own entry test. The structured
+ * emitter can wrap an alternate entry in a switch with only a default
+ * target. Only a conditional branch to the join can skip the whole arm. */
 static bool check_module(const struct xs_spirv_result *result, bool grouped, bool sync, bool single_suffix, bool mesh)
 {
     const UINT32 *w = result->words;
     UINT32 i, n, joins[16], depth = 0, loops = 0, barriers = 0, writes = 0;
     UINT32 equalities = 0, allocations = 0;
+    bool structured = !mesh && !sync && xs_spv_feature_on("XS_SPV_STRUCTURED");
+    bool outer_guard = false;
 
     for (i = 5; i < result->word_count; i += n)
     {
@@ -58,21 +60,31 @@ static bool check_module(const struct xs_spirv_result *result, bool grouped, boo
         {
         case SpvOpSelectionMerge:
             if (n < 3 || depth == ARRAY_SIZE(joins)) return false;
+            if (!depth) outer_guard = false;
             joins[depth++] = w[i + 1];
+            break;
+        case SpvOpBranchConditional:
+            if (n < 4) return false;
+            if (depth == 1 && (w[i + 2] == joins[0] || w[i + 3] == joins[0]))
+                outer_guard = true;
             break;
         case SpvOpLabel:
             if (n < 2) return false;
             if (depth && w[i + 1] == joins[depth - 1]) --depth;
             break;
         case SpvOpLoopMerge:
-            if ((depth > (mesh ? 0u : 1u)) != grouped) return false;
+            if (structured)
+            {
+                if (depth > 1 || (depth && outer_guard) != grouped) return false;
+            }
+            else if ((depth > (mesh ? 0u : 1u)) != grouped) return false;
             ++loops;
             break;
         case SpvOpIEqual:
             ++equalities;
             break;
         case SpvOpControlBarrier:
-            if (mesh && depth) return false;
+            if (depth) return false;
             ++barriers;
             break;
         case SpvOpSetMeshOutputsEXT:
@@ -87,7 +99,8 @@ static bool check_module(const struct xs_spirv_result *result, bool grouped, boo
     if (mesh) return loops == 1 && barriers && allocations == 1;
     /* Both the suffix and the scheduled pre-test loop use only less-than
      * comparisons. Allow a PC test on entry, even with the loop cap. */
-    return loops == 1 && !!barriers == sync && writes == 4 && (!single_suffix || equalities <= 1);
+    return loops == 1 && !!barriers == sync && writes == 4
+            && (!(single_suffix || structured) || equalities <= 1);
 }
 
 static bool check_mesh_arms(void)

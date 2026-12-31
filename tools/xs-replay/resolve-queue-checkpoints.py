@@ -2,12 +2,14 @@
 """Join NV recording and command boundaries with physical queue attempts from one process."""
 import argparse
 import collections
+import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
-EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|CHECKPOINT_NEAR|CHECKPOINT) (.*)")
+EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|QUEUE_PENDING|QUEUE_SPAN|QUEUE_WORK|CHECKPOINT_NEAR|CHECKPOINT) (.*)")
 FIELD = re.compile(r"(\w+)=([\w-]+)")
 
 
@@ -31,6 +33,26 @@ def read_reports(lines, batch_order=False):
         queue = queues[report, data["queue"]]
         if kind == "QUEUE_WINDOW":
             queue["first"], queue["count"] = int(data["first"]), int(data["count"])
+        elif kind == "QUEUE_PENDING":
+            try:
+                queue["pending"] = {k: int(data[k]) for k in ("completed", "first", "last", "sequence", "index")}
+            except (ValueError, KeyError):
+                queue["bad_span"] = True
+        elif kind in ("QUEUE_SPAN", "QUEUE_WORK"):
+            # A log can stop in the middle of the extra command dump. Keep
+            # the original stage markers usable even with a torn last line.
+            try:
+                pos = int(data["pos"])
+                if kind == "QUEUE_SPAN":
+                    spans = queue.setdefault("spans", {})
+                    if pos in spans:
+                        queue["bad_span"] = True
+                    spans[pos] = dict(recording=int(data["recording"], 0), first=int(data["first"]),
+                                      last=int(data["last"]), limit=int(data["limit"]))
+                else:
+                    queue.setdefault("work", {}).setdefault(pos, []).append(operation(data))
+            except (ValueError, KeyError):
+                queue["bad_span"] = True
         elif kind == "CHECKPOINT_NEAR":
             key = data["stage"], int(data["marker"], 0)
             queue.setdefault("near", {}).setdefault(key, []).append(operation(data))
@@ -85,6 +107,47 @@ def operation(data):
     return work
 
 
+def pending_span(queue, first):
+    """Keep the stage interval in submission order, even across Reset and interleaved recorders."""
+    entries = queue["entries"]
+    tops = [int(m["marker"], 0) & ~0xffffff for m in queue["markers"] if int(m["stage"], 0) == 1]
+    if len(tops) != 1 or not tops[0]:
+        return None
+    ends = [pos for pos, entry in entries.items() if entry["begin"] == tops[0]]
+    if len(ends) != 1 or ends[0] < first:
+        return None
+    return command_span(queue, first, ends[0])
+
+
+def command_span(queue, first, last):
+    entries = queue["entries"]
+    spans, work = queue.get("spans", {}), queue.get("work", {})
+    complete = (not queue.get("bad_span") and set(spans) == set(range(first, last + 1))
+                and work.keys() <= spans.keys())
+    lists = []
+    for pos in sorted(spans):
+        bounds = spans[pos]
+        entry = entries.get(pos, {})
+        lo, hi, limit = bounds["first"], bounds["last"], bounds["limit"]
+        if (not first <= pos <= last or bounds["recording"] != entry.get("begin")
+                or not 1 <= lo <= hi + 1 <= entry.get("operations", -1) + 1
+                or not 0 <= limit <= hi + 1 - lo):
+            complete = False
+            continue
+        commands = sorted(work.get(pos, []), key=lambda op: op["ordinal"])
+        if (len(commands) > limit or len({op["ordinal"] for op in commands}) != len(commands)
+                or any(op["recording"] != bounds["recording"] or not lo <= op["ordinal"] < lo + limit
+                       for op in commands)):
+            complete = False
+            continue
+        intact = len(commands) == hi + 1 - lo
+        complete &= intact
+        lists.append(dict(pos=pos, batch=entry["batch"], index=entry["index"], **bounds,
+                          commands=commands, complete=intact))
+    return dict(first_pos=first, last_pos=last, lists=lists, complete=complete,
+                retained=sum(len(item["commands"]) for item in lists))
+
+
 def resolve(lines, batch_order=False):
     reports, queues = read_reports(lines, batch_order)
     for number, report in sorted(reports.items()):
@@ -108,6 +171,18 @@ def resolve(lines, batch_order=False):
                            retained=len(entries), last_attempt=entries.get(max(entries, default=-1)))
             orders = recording_orders(queue) if batch_order and complete else {}
             if not queue["markers"]:
+                pending = queue.get("pending")
+                if reason == "timeout" and pending and complete:
+                    start, end = pending["first"], pending["last"]
+                    if (start in entries and start <= end == first + count - 1
+                            and pending["sequence"] > pending["completed"]
+                            and pending["index"] == int(entries[start]["index"])):
+                        span = command_span(queue, start, end)
+                        span.update(completed=pending["completed"], first_sequence=pending["sequence"],
+                                    first_batch=entries[start]["batch"])
+                        if pending["sequence"] != pending["completed"] + 1 or pending["index"]:
+                            span["complete"] = False
+                        context["timeout_span"] = span
                 yield dict(context, status="CPU history only" if reason == "timeout" else "no marker")
             for data in queue["markers"]:
                 marker = int(data["marker"], 0)
@@ -151,6 +226,10 @@ def resolve(lines, batch_order=False):
                 else:
                     pos = matches[0]
                     batch = entries[pos]["batch"]
+                    if (reason == "loss" and complete and int(data["stage"], 0) == 0x2000
+                            and ("spans" in queue or "bad_span" in queue)):
+                        if span := pending_span(queue, pos):
+                            result["pending_span"] = span
                     if batch_order and batch in orders:
                         same = [b for b, ranks in orders.items() if ranks == orders[batch]]
                         i = same.index(batch)
@@ -161,27 +240,58 @@ def resolve(lines, batch_order=False):
                                following=entries.get(pos + 1))
 
 
+def commands(row):
+    if "operation" in row:
+        yield row["operation"]
+    yield from row.get("nearby", [])
+    for key in ("pending_span", "timeout_span"):
+        for item in row.get(key, {}).get("lists", []):
+            yield from item["commands"]
+
+
+def shader_hash(code):
+    value = 14695981039346656037
+    for byte in code:
+        value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return value
+
+
+def shader_hasher():
+    # A timeout can reference thousands of distinct sizes across a cold
+    # cache. The helper is an optional host build, independent of Wine.
+    path = os.environ.get("XS_CHECKPOINT_HASH_LIB")
+    if path and os.path.isabs(path):
+        try:
+            fn = ctypes.CDLL(path).xs_checkpoint_hash
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            fn.restype = ctypes.c_uint64
+            probe = bytes(range(256))
+            if fn(probe, len(probe)) == shader_hash(probe):
+                return lambda code: fn(code, len(code))
+        except (OSError, AttributeError):
+            pass
+    return shader_hash
+
+
 def match_shaders(results, directory):
     """Keep all matching cache names, including aliases. A stage need not be cached."""
-    wanted = collections.defaultdict(list)
+    wanted = collections.defaultdict(dict)
     for row in results:
-        for op in [row.get("operation", {})] + row.get("nearby", []):
+        for op in commands(row):
             for key in ("shader", "ps"):
                 if stage := op.get(key):
-                    stage["matches"] = []
-                    wanted[stage["size"]].append(stage)
+                    stage["matches"] = wanted[stage["size"]].setdefault(stage["fnv64"], [])
     if not wanted:
         return
+    hash_code = shader_hasher()
     for path in sorted(directory.glob("*.spv")):
         if path.stat().st_size not in wanted:
             continue
         code = path.read_bytes()
-        value = 14695981039346656037
-        for byte in code:
-            value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
-        for stage in wanted.get(len(code), []):
-            if stage["fnv64"] == f"{value:016x}":
-                stage["matches"].append(dict(name=path.name, sha256=hashlib.sha256(code).hexdigest()))
+        value = hash_code(code)
+        matches = wanted.get(len(code), {}).get(f"{value:016x}")
+        if matches is not None:
+            matches.append(dict(name=path.name, sha256=hashlib.sha256(code).hexdigest()))
 
 
 if __name__ == "__main__":

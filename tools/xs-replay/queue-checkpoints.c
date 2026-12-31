@@ -25,8 +25,11 @@ static PFN_vkCreateBufferView create_view;
 static BOOL view_loss, fail_view;
 static unsigned int view_failures;
 static PFN_vkWaitSemaphoresKHR wait_semaphores;
+static PFN_vkGetSemaphoreCounterValueKHR get_counter;
+static VkSemaphore timed_out;
+static unsigned int probes;
 static LONG fail_wait;
-static BOOL wait_loss;
+static BOOL wait_loss, probe_loss;
 static PFN_vkQueueWaitIdle wait_idle;
 static PFN_vkGetPhysicalDeviceProperties get_properties;
 static uintptr_t markers[12];
@@ -34,7 +37,7 @@ static unsigned int marker_count, queries, faults, errors, extension_requests;
 static unsigned int vote_requests, ballot_requests;
 static unsigned int queried_queues;
 static BOOL fail_submit, extra_queue, operations, wrap, unsupported;
-static BOOL work, evict, flooding, grouped, short_group;
+static BOOL work, evict, flooding, grouped, short_group, span;
 static unsigned int dispatch_count, indirect_count;
 static PFN_vkGetPhysicalDeviceFeatures2KHR get_features;
 static BOOL fault_info, fault_only;
@@ -292,9 +295,10 @@ static void WINAPI checkpoint(VkCommandBuffer buffer, const void *value)
 
 static void WINAPI record_dispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint32_t z)
 {
-    unsigned int expected = grouped ? 1 + (dispatch_count + indirect_count) / 16 : 2 + 2 * dispatch_count;
+    unsigned int expected = grouped ? 1 + (dispatch_count + indirect_count) / (span ? 32 : 16) : 2 + 2 * dispatch_count;
 
     if (flooding) return;
+    if (span && dispatch_count >= 35) expected = 4 + 2 * (dispatch_count - 35);
     if (work && (marker_count != expected || x != 3 + dispatch_count || y != 2 || z != 1))
         ++errors;
     ++dispatch_count;
@@ -311,15 +315,24 @@ static void WINAPI record_indirect(VkCommandBuffer buffer, VkBuffer args, VkDevi
 
 static void WINAPI read_checkpoints(VkQueue queue, uint32_t *count, VkCheckpointDataNV *data)
 {
+    unsigned int n = span && queue != (VkQueue)&second_queue ? 2 : 1;
+
     if (!faults || !queue) ++errors;
-    if (!data) { *count = 1; return; }
-    if (*count != 1 || data[0].sType != VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV || data[0].pNext) ++errors;
+    if (!data) { *count = n; return; }
+    if (*count != n || data[0].sType != VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV || data[0].pNext) ++errors;
     ++queries;
     queried_queues |= queue == (VkQueue)&second_queue ? 2 : 1;
     data[0].stage = queue == (VkQueue)&second_queue ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     data[0].pCheckpointMarker = (void *)(queue == (VkQueue)&second_queue ? 0
+            : span ? markers[5]
             : grouped ? markers[short_group ? extra_queue : 1 + extra_queue]
             : markers[fault_info ? (extra_queue ? 9 : 0) : work ? (extra_queue ? 8 : 3) : operations ? 0 : 1]);
+    if (n == 2)
+    {
+        if (data[1].sType != VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV || data[1].pNext) ++errors;
+        data[1].stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        data[1].pCheckpointMarker = (void *)markers[1];
+    }
 }
 
 static VkResult WINAPI queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence)
@@ -341,10 +354,30 @@ static VkResult WINAPI wait_timeline(VkDevice device, const VkSemaphoreWaitInfoK
     /* Finish the real software work, then fail only the worker's observation. */
     if (vr == VK_SUCCESS && InterlockedExchange(&fail_wait, 0))
     {
+        if (probe_loss)
+        {
+            timed_out = info->pSemaphores[0];
+            return VK_TIMEOUT;
+        }
         ++faults;
         return VK_ERROR_DEVICE_LOST;
     }
     return vr;
+}
+
+static VkResult WINAPI read_counter(VkDevice device, VkSemaphore semaphore, uint64_t *value)
+{
+    if (timed_out && semaphore == timed_out)
+    {
+        timed_out = VK_NULL_HANDLE;
+        /* First wait must recover. Only the second query reports loss. */
+        if (++probes == 2)
+        {
+            ++faults;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+    return get_counter(device, semaphore, value);
 }
 
 static VkResult WINAPI create_buffer_view(VkDevice device, const VkBufferViewCreateInfo *info,
@@ -372,6 +405,11 @@ static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
         return (PFN_vkVoidFunction)bind_placed;
     }
     if (fault_info && !strcmp(name, "vkGetDeviceFaultInfoEXT")) return (PFN_vkVoidFunction)read_fault;
+    if (probe_loss && orig && (!strcmp(name, "vkGetSemaphoreCounterValueKHR") || !strcmp(name, "vkGetSemaphoreCounterValue")))
+    {
+        get_counter = (void *)orig;
+        return (PFN_vkVoidFunction)read_counter;
+    }
     if (wait_loss && orig && (!strcmp(name, "vkWaitSemaphoresKHR") || !strcmp(name, "vkWaitSemaphores")))
     {
         wait_semaphores = (void *)orig;
@@ -608,15 +646,45 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
     for (i = 0; i < count; ++i) lists[i] = (ID3D12CommandList *)list;
+    if (span)
+    {
+        /* Submit in reverse recording order. Repeat the top endpoint on
+         * the second device to exercise ambiguous submission detection. */
+        for (i = 0; i < 2; ++i)
+        {
+            ID3D12GraphicsCommandList *other;
+
+            CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator, pipeline,
+                    &IID_ID3D12GraphicsCommandList, (void **)&other)));
+            ID3D12GraphicsCommandList_SetComputeRootSignature(other, root);
+            ID3D12GraphicsCommandList_Dispatch(other, 38 + i, 2, 1);
+            CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(other)));
+            lists[1 - i] = (ID3D12CommandList *)other;
+        }
+        lists[2] = lists[3] = (ID3D12CommandList *)list;
+        count += 2;
+    }
     ID3D12CommandQueue_ExecuteCommandLists(queue, count, lists);
     CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, 0, &IID_ID3D12Fence, (void **)&fence)));
     CHECK((event = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    if (probe_loss)
+    {
+        probes = 0;
+        InterlockedExchange(&fail_wait, 1);
+    }
     CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 1)));
     CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, event)));
     CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    if (probe_loss) CHECK(probes == 1 && !faults && ID3D12Device_GetDeviceRemovedReason(device) == S_OK);
     CHECK(SUCCEEDED(ID3D12Device_SetPrivateData(device, &watchdog, 0, NULL)));
     CHECK(SUCCEEDED(ID3D12Device_SetPrivateData(device, &watchdog, 0, NULL)));
     CHECK(!queries && !fault_queries && !errors);
+    if (span)
+    {
+        ID3D12CommandList_Release(lists[0]);
+        ID3D12CommandList_Release(lists[1]);
+        lists[0] = (ID3D12CommandList *)list;
+    }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(list, allocator, NULL)));
     if (evict)
     {
@@ -630,19 +698,21 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
         flooding = FALSE;
     }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
-    CHECK(marker_count == (grouped ? (short_group ? 4 : 6) : work ? 12 : enabled ? 4 : operations ? 1 : 0));
+    CHECK(marker_count == (span ? 9 : grouped ? (short_group ? 4 : 6) : work ? 12 : enabled ? 4 : operations ? 1 : 0));
     if (operations) CHECK(markers[0] == marker);
     if (work)
     {
         unsigned int next = marker_count - 2;
 
-        CHECK(markers[0] && markers[0] != markers[next] && markers[next - 1] == markers[0] + 1
+        CHECK(markers[0] && markers[0] != markers[next] && markers[span ? 2 : next - 1] == markers[0] + 1
                 && markers[next + 1] == markers[next] + 1);
         if (!grouped)
         {
             CHECK(markers[1] != markers[3] && markers[2] == markers[1]+1 && markers[4] == markers[3]+1);
             CHECK(markers[5] != markers[7] && markers[6] == markers[5]+1 && markers[8] == markers[7]+1);
         }
+        else if (span)
+            CHECK(markers[1] == markers[0] + 2 * 32 + 1 && markers[4] == markers[3] + 1 && markers[6] == markers[5] + 1);
         else if (!short_group)
             CHECK(markers[1] == markers[0] + 2 * 16 + 1 && markers[2] == markers[0] + 2 * 32 + 1);
         ID3D12CommandSignature_Release(signature);
@@ -681,6 +751,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     }
     CHECK(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(idle_event, 1000) == WAIT_OBJECT_0);
+    if (probe_loss) CHECK(probes == 2);
     printf("extra=%d requested=%u markers=%u faults=%u queries=%u errors=%u\n",
             extra_queue, extension_requests, marker_count, faults, queries, errors);
     CHECK(faults == (view_loss ? 0 : wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
@@ -716,15 +787,17 @@ int main(int argc, char **argv)
     unsupported = argc == 2 && !strcmp(argv[1], "--unsupported");
     wrap = argc == 2 && !strcmp(argv[1], "--wrap");
     short_group = argc == 2 && !strcmp(argv[1], "--group-short");
-    grouped = short_group || (argc == 2 && (!strcmp(argv[1], "--group") || !strcmp(argv[1], "--group-evict")));
-    evict = argc == 2 && (!strcmp(argv[1], "--evict") || !strcmp(argv[1], "--group-evict"));
+    span = argc == 2 && (!strcmp(argv[1], "--span") || !strcmp(argv[1], "--span-evict"));
+    grouped = span || short_group || (argc == 2 && (!strcmp(argv[1], "--group") || !strcmp(argv[1], "--group-evict")));
+    evict = argc == 2 && (!strcmp(argv[1], "--evict") || !strcmp(argv[1], "--group-evict") || !strcmp(argv[1], "--span-evict"));
     fault_only = argc == 2 && !strcmp(argv[1], "--fault-only");
     no_binding_feature = argc == 2 && !strcmp(argv[1], "--bindings-unsupported");
     bindings = no_binding_feature || (argc == 2 && !strcmp(argv[1], "--bindings"));
     fault_info = bindings || fault_only || (argc == 2 && !strcmp(argv[1], "--fault"));
     work = grouped || evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
-    enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
-    wait_loss = argc == 2 && !strcmp(argv[1], "--wait-loss");
+    probe_loss = argc == 2 && !strcmp(argv[1], "--probe-loss");
+    enabled = wrap || work || probe_loss || (argc == 2 && !strcmp(argv[1], "--enabled"));
+    wait_loss = probe_loss || (argc == 2 && !strcmp(argv[1], "--wait-loss"));
     view_loss = argc == 2 && !strcmp(argv[1], "--view-loss");
     CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || view_loss || fault_only);
 

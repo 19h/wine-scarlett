@@ -468,6 +468,17 @@ void gameos_init(void)
         ensure_reg_dword( "\\Registry\\Machine\\Software\\Wine\\LicenseInformation",
                           "Kernel-ProductInfo", PRODUCT_XBOX_GAMEOS, TRUE );
     }
+    else
+    {
+        /* Wine's desktop can initialize the graphics driver before or after the
+         * title. Sharing a directory lets the desktop take the title's locked
+         * NVIDIA cache file. Select the helper directory before loading a
+         * display driver, leaving the title's environment alone. */
+        const char *path = getenv( "WINE_GAMEOS_HELPER_NV_CACHE" );
+
+        if (path && path[0] == '/' && setenv( "__GL_SHADER_DISK_CACHE_PATH", path, 1 ))
+            WARN( "Could not set the helper shader cache directory %s\n", debugstr_a(path) );
+    }
 
     free( game_unix_dir );
     free( config_nt_path );

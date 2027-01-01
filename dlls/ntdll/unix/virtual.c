@@ -37,6 +37,9 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#if defined(__linux__) && defined(__x86_64__)
+# include <immintrin.h>
+#endif
 #ifdef HAVE_SYS_SYSINFO_H
 # include <sys/sysinfo.h>
 #endif
@@ -10012,6 +10015,36 @@ static BOOL gameos_private_watch_view( const struct file_view *view )
     return is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM) && !view->has_phys_frames;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+/* A batch of completed images can replace many MiB of guest memory under
+ * the VM lock. Stream complete cache lines without fetching their old
+ * contents, and finish the stores before publishing the write watches. */
+static void __attribute__((target("avx2"))) stream_readback( BYTE *dst, const BYTE *src, SIZE_T size )
+{
+    SIZE_T i;
+
+    for (i = 0; i < size; i += 128)
+    {
+        __m256i a, b, c, d;
+
+        if (size - i > 2048)
+        {
+            _mm_prefetch( (const char *)src + i + 2048, _MM_HINT_T0 );
+            _mm_prefetch( (const char *)src + i + 2112, _MM_HINT_T0 );
+        }
+        a = _mm256_loadu_si256( (const __m256i *)(src + i) );
+        b = _mm256_loadu_si256( (const __m256i *)(src + i + 32) );
+        c = _mm256_loadu_si256( (const __m256i *)(src + i + 64) );
+        d = _mm256_loadu_si256( (const __m256i *)(src + i + 96) );
+        _mm256_stream_si256( (__m256i *)(dst + i), a );
+        _mm256_stream_si256( (__m256i *)(dst + i + 32), b );
+        _mm256_stream_si256( (__m256i *)(dst + i + 64), c );
+        _mm256_stream_si256( (__m256i *)(dst + i + 96), d );
+    }
+    _mm_sfence();
+}
+#endif
+
 /* Checking a generation in the graphics worker and then writing through
  * the VA leaves a window for a decommit or a same-address replacement.
  * Recompute the stamp from the destination under the VM lock. Never read
@@ -10046,7 +10079,17 @@ NTSTATUS gameos_publish_readback( const struct gameos_readback *copy )
     else if ((view = find_view( dst, size )) && gameos_private_watch_view( view )
             && !(view->protect & VPROT_PHYSICAL) && !(status = check_write_access( dst, size, &watched )))
     {
-        if (c.pitch == c.row_bytes) memcpy( dst, src, size );
+        if (c.pitch == c.row_bytes)
+        {
+#if defined(__linux__) && defined(__x86_64__)
+            if (size >= 32768 && !(size & 127) && !(c.address & 63)
+                    && user_shared_data->ProcessorFeatures[PF_AVX2_INSTRUCTIONS_AVAILABLE]
+                    && (user_shared_data->XState.EnabledFeatures & XSTATE_MASK_AVX))
+                stream_readback( dst, src, size );
+            else
+#endif
+                memcpy( dst, src, size );
+        }
         else
             for (offset = 0; offset < size; offset += c.pitch)
                 memcpy( (char *)dst + offset, (const char *)src + offset, c.row_bytes );

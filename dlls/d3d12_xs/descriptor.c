@@ -1468,7 +1468,7 @@ static inline UINT32 xs_desc_host_pool_gen(const struct xs_desc_heap *h, UINT32 
     {
         UINT32 pp = host_idx >> XS_DESC_PAGE_SHIFT;
         if (pp >= XS_DESC_RING_PAGE0 && pp < XS_DESC_RING_PAGE0 + XS_DESC_POOL_PAGES)
-            return h->pool_gen[pp - XS_DESC_RING_PAGE0];
+            return __atomic_load_n(&h->pool_gen[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE);
         return 0u;
     }
     return 1u;
@@ -1706,15 +1706,40 @@ static UINT32 xs_desc_evict_age(void)
     return (UINT32)age;
 }
 
-static void xs_desc_touch_page_locked(struct xs_desc_heap *h, UINT32 page)
+static inline bool xs_desc_page_current(const struct xs_desc_heap *h, UINT32 page)
 {
     UINT32 index = page - XS_DESC_RING_PAGE0;
-    /* Stamp submit_epoch + 1u: a page touched during recording or pre-submit refresh
-     * belongs to a submission whose epoch has not yet been reserved, so it must never
-     * look older than safe_epoch before its command list finishes on the GPU. */
-    UINT64 touch_epoch = (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_ACQUIRE) + 1u;
-    __atomic_store_n(&h->pool_touch[index], (UINT32)h->dev->dbg_present_count, __ATOMIC_RELEASE);
-    __atomic_store_n(&h->pool_touch_epoch[index], touch_epoch, __ATOMIC_RELEASE);
+
+    return __atomic_load_n(&h->pool_touch[index], __ATOMIC_ACQUIRE) == (UINT32)h->dev->dbg_present_count
+            && __atomic_load_n(&h->pool_touch_epoch[index], __ATOMIC_ACQUIRE)
+            >= (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_ACQUIRE) + 1u;
+}
+
+static void xs_desc_touch_page_locked(struct xs_desc_heap *h, UINT32 page)
+{
+    UINT32 index = page - XS_DESC_RING_PAGE0, prev_frame, frame;
+    UINT64 prev_epoch, epoch;
+
+    /* page_lock keeps the owner stable, but other readers can advance both
+     * stamps. Resample the frame on contention so its low word can wrap. */
+    prev_frame = __atomic_load_n(&h->pool_touch[index], __ATOMIC_RELAXED);
+    while (prev_frame != (frame = (UINT32)h->dev->dbg_present_count))
+    {
+        if (__atomic_compare_exchange_n(&h->pool_touch[index], &prev_frame, frame,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
+    }
+
+    /* Recording and pre-submit refresh precede reservation of the next
+     * epoch. A delayed reader must never shorten the page's GPU lifetime. */
+    epoch = (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_ACQUIRE) + 1u;
+    prev_epoch = __atomic_load_n(&h->pool_touch_epoch[index], __ATOMIC_RELAXED);
+    while (prev_epoch < epoch)
+    {
+        if (__atomic_compare_exchange_n(&h->pool_touch_epoch[index], &prev_epoch, epoch,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
+    }
 }
 
 static void xs_desc_unlink_pending_page(struct xs_desc_heap *h, struct xs_desc_pending_page *page)
@@ -1856,7 +1881,7 @@ static UINT32 xs_desc_choose_pool_page(struct xs_desc_heap *h, UINT32 frame, UIN
 
 static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
 {
-    UINT32 frame, i, best, best_age, pp;
+    UINT32 frame, i, best, best_age, pp, generation;
     UINT64 safe_epoch;
     bool waited = false;
 
@@ -1997,7 +2022,8 @@ retry:
     }
     h->pool_owner[best] = (UINT16)(xpage + 1u);
     xs_desc_touch_page_locked(h, pp);
-    if (++h->pool_gen[best] == 0) h->pool_gen[best] = 1u;
+    generation = h->pool_gen[best] + 1u;
+    __atomic_store_n(&h->pool_gen[best], generation ? generation : 1u, __ATOMIC_RELEASE);
     h->stride_ptr[XS_DESC_STRIDE_SLOT + xpage] = pp;
     h->stride_ptr[XS_DESC_REV_BASE + best] = xpage;
     xs_stride_mark_dirty(h, XS_DESC_STRIDE_SLOT + xpage);
@@ -2527,10 +2553,7 @@ UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
          * update. Recheck ownership after reading the physical page's stamps:
          * eviction can transfer that page, and its stamps, to another owner. */
         pp = __atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE);
-        if (pp && __atomic_load_n(&h->pool_touch[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE)
-                    == (UINT32)h->dev->dbg_present_count
-                && __atomic_load_n(&h->pool_touch_epoch[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE)
-                    >= (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_ACQUIRE) + 1u
+        if (pp && xs_desc_page_current(h, pp)
                 && pp == __atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE))
             return (pp << XS_DESC_PAGE_SHIFT) | (xbox_idx & ((1u << XS_DESC_PAGE_SHIFT) - 1u));
         /* Shared lock protects ring_pt[xpage] from concurrent eviction while allowing
@@ -5217,18 +5240,15 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
     if (xpage >= XS_DESC_MAX_XBOX_PAGES) return 0;
     if (!pin)
     {
-        /* Lock-free optimistic read: ring_pt[xpage] and pool_gen are updated only
-         * on map/evict under exclusive page_lock. Verifying ring_pt[xpage] matches
-         * after loading pool_gen guarantees a consistent (host_page, gen) pair. */
+        /* Only observe a mapping optimistically. If it needs a new stamp,
+         * re-read it under page_lock before writing to its physical page. */
         UINT32 p0 = __atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE);
-        if (p0)
+        if (p0 && (!touch || xs_desc_page_current(h, p0)))
         {
-            UINT32 g0 = (h->pool_gen && p0 >= XS_DESC_RING_PAGE0 && p0 < XS_DESC_RING_PAGE0 + XS_DESC_POOL_PAGES)
-                    ? __atomic_load_n(&h->pool_gen[p0 - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE) : 1u;
+            UINT32 g0 = xs_desc_host_pool_gen(h, p0 << XS_DESC_PAGE_SHIFT);
             if (__atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE) == p0)
             {
                 *generation = g0;
-                if (touch) xs_desc_touch_page_locked(h, p0);
                 return p0;
             }
         }
@@ -5547,6 +5567,28 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         for (w = 0; w < 2u; ++w)
         {
             UINT64 todo = diff[w] | ~page->accepted[w];
+            UINT64 skip = 0, pending = todo;
+
+            /* Classify the immutable snapshot first so loads from the larger
+             * host entries can overlap. Keep all slot updates in order below. */
+            while (pending)
+            {
+                UINT32 bit_idx = __builtin_ctzll(pending);
+                UINT32 slot = w * 64u + bit_idx;
+                const UINT32 *dw = records[slot];
+                const struct xs_desc_entry *entry = &h->entries[first + slot];
+
+                pending &= pending - 1;
+                if (dw[0] != XS_DESC_TOKEN_MAGIC && !xs_is_cbv(dw) && !xs_is_buffer_srv(dw)
+                        && !xs_is_raw_inline_vbuf(dw)
+                        && (dw[0] | dw[1] | dw[2] | dw[3] | dw[4] | dw[5] | dw[6] | dw[7]))
+                    skip |= 1ull << bit_idx;
+                else
+                {
+                    __builtin_prefetch(&entry->needs_population);
+                    __builtin_prefetch(&entry->explicit_owner);
+                }
+            }
 
             while (todo)
             {
@@ -5568,17 +5610,12 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                     else if (!(dw[0]|dw[1]|dw[2]|dw[3]|dw[4]|dw[5]|dw[6]|dw[7])) ++st->kind_zero;
                     else ++st->kind_other;
                 }
+                if (skip & bit)
                 {
-                    const UINT32 *dw = records[slot];
-                    if (dw[0] != XS_DESC_TOKEN_MAGIC && !xs_is_cbv(dw) && !xs_is_buffer_srv(dw)
-                            && !xs_is_raw_inline_vbuf(dw)
-                            && (dw[0] | dw[1] | dw[2] | dw[3] | dw[4] | dw[5] | dw[6] | dw[7]))
-                    {
-                        memcpy(page->records[slot], dw, sizeof(records[0]));
-                        page->accepted[w] |= bit;
-                        page->mapped[w] &= ~bit;
-                        continue;
-                    }
+                    memcpy(page->records[slot], records[slot], sizeof(records[0]));
+                    page->accepted[w] |= bit;
+                    page->mapped[w] &= ~bit;
+                    continue;
                 }
                 scan->idx = first + slot;
                 state = xs_desc_scan_slot_locked(dev, h, first + slot, records[slot], generation,

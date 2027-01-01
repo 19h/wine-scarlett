@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x585343c1u /* Root SSBO dword displacements. */
+#define SHADER_CACHE_VERSION 0x585343c5u /* Initialize allocated mesh clip and cull distances. */
 /* Keep the query translator's revision separate from instrumentation and
  * the base compiler. The previous RT keys also named experimental optimized
  * queries without the finite-ray and forward-progress checks. */
@@ -502,6 +502,11 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_SPECULATE_PURE_ARMS", "XS_SPV_UNCAPPED_ALL",
             "XS_MS_DIRECT_ALLOC", "XS_MS_WAVE_LOOP",
             "XS_SPV_STRUCTURED", "XS_SPV_DEMAND", "XS_SPV_OWN_BITS", "XS_SPV_SOFT_CAP",
+            "XS_SPV_MEMORY_STATES", "XS_SPV_GUEST_ORDER",
+            "XS_SPV_WATERFALLS", "XS_SPV_SHARED_READS", "XS_SPV_RAY_QUERY",
+            "XS_SPV_FULL_MASKS", "XS_SPV_LATE_DEMAND", "XS_SPV_ONE_CLASS",
+            "XS_SPV_GROUP_BRANCHES", "XS_SPV_STORE_RUNS", "XS_SPV_LOOP_LOADS",
+            "XS_SPV_JOIN_BALLOTS", "XS_SPV_PASS_LOADS",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)
@@ -725,93 +730,124 @@ done:
     LeaveCriticalSection(&report_cs);
 }
 
-static void write_file_once(const char *path, const void *data, SIZE_T size)
+static bool write_file_once(const char *path, const void *data, SIZE_T size)
 {
-    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    HANDLE f;
     DWORD written;
-    if (f == INVALID_HANDLE_VALUE) return; /* already captured (or unwritable) */
-    WriteFile(f, data, (DWORD)size, &written, NULL);
+    bool ok;
+
+    if (size > MAXDWORD) return false;
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_EXISTS;
+    ok = WriteFile(f, data, size, &written, NULL) && written == size;
     CloseHandle(f);
+    if (!ok) DeleteFileA(path);
+    return ok;
 }
 
-static void capture_one_blob(const char *dir, const void *data, SIZE_T size, char hex[65])
+static bool capture_one_blob(const char *dir, const void *data, SIZE_T size, char hex[65])
 {
     char path[MAX_PATH];
 
     hex[0] = 0;
-    if (!data || !size) return;
+    if (!data || !size) return true;
     xs_sha256_hex(data, size, hex);
     snprintf(path, sizeof(path), "%s\\blobs\\%s.bin", dir, hex);
-    write_file_once(path, data, size);
+    return write_file_once(path, data, size);
 }
 
-static void capture_append_line(const char *path, const char *line, int len)
+static bool capture_append_line(const char *path, const char *line, int len)
 {
     HANDLE f;
     DWORD written;
+    bool ok;
 
     f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE)
     {
         WARN("Could not open capture manifest %s.\n", debugstr_a(path));
-        return;
+        return false;
     }
-    if (!WriteFile(f, line, len, &written, NULL) || written != (DWORD)len)
-        WARN("Could not write capture record to %s.\n", debugstr_a(path));
+    ok = WriteFile(f, line, len, &written, NULL) && written == (DWORD)len;
+    if (!ok) WARN("Could not write capture record to %s.\n", debugstr_a(path));
     CloseHandle(f);
+    return ok;
 }
 
+/* Called under report_cs. A session uses the same corpus for materialization
+ * and every captured frame. Retry directory creation after a setup failure. */
 static void capture_prepare_dirs(const char *dir)
+{
+    static const char *const names[] = {"blobs", "rs", "state"};
+    static char prepared[MAX_PATH];
+    char path[MAX_PATH];
+    unsigned int i;
+
+    if (!strcmp(prepared, dir)) return;
+    if (!CreateDirectoryA(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return;
+    for (i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        snprintf(path, sizeof(path), "%s\\%s", dir, names[i]);
+        if (!CreateDirectoryA(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return;
+    }
+    strcpy(prepared, dir);
+}
+
+static bool capture_root(const char *dir, const struct xs_root_sig *rs)
 {
     char path[MAX_PATH];
 
-    CreateDirectoryA(dir, NULL);
-    snprintf(path, sizeof(path), "%s\\blobs", dir);
-    CreateDirectoryA(path, NULL);
-    snprintf(path, sizeof(path), "%s\\rs", dir);
-    CreateDirectoryA(path, NULL);
-    snprintf(path, sizeof(path), "%s\\state", dir);
-    CreateDirectoryA(path, NULL);
+    if (!rs || !rs->orig_blob || !rs->orig_blob_size) return true;
+    snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
+    return write_file_once(path, rs->orig_blob, rs->orig_blob_size);
 }
 
-/* The compiler corpus cannot describe a stage that was never compiled. Keep
- * the original inputs at first captured bind, including excluded pipelines.
- * The session ID is stable across repeated shots and independent of VA reuse. */
-LONG xs_capture_guest_pso(struct xs_pso *p)
+/* Caller holds report_cs and has captured the root. Reuse only digests
+ * computed for these exact immutable stage blobs on this materialization.
+ * Publish the session ID after the complete mapping is visible on disk. */
+static LONG capture_binding_locked(const char *dir, struct xs_pso *p,
+        const char *cs, const char *ms, const char *ps)
 {
     static LONG next_id;
     const struct xs_shader_blob *stages[] = {&p->vs, &p->ps, &p->hs, &p->ds, &p->gs, &p->cs, &p->ms, &p->as};
-    static const char *names[] = {"vs", "ps", "hs", "ds", "gs", "cs", "ms", "as"};
-    const char *dir = XS_GETENV("XS_CORPUS_DIR");
-    const struct xs_root_sig *rs = p->rs;
+    static const char *const names[] = {"vs", "ps", "hs", "ds", "gs", "cs", "ms", "as"};
+    const char *known[] = {NULL, ps, NULL, NULL, NULL, cs, ms, NULL};
     char path[MAX_PATH], hex[65], line[768];
     LONG id;
     unsigned int i;
     int len;
 
-    if (!dir || !*dir || strlen(dir) + 80 >= MAX_PATH) return 0;
+    if (p->capture_id) return p->capture_id;
+    id = ++next_id;
+    len = snprintf(line, sizeof(line), "{\"id\":%ld,\"rs\":\"%016I64x\"", id, p->rs ? p->rs->blob_hash : 0ull);
+    for (i = 0; i < ARRAY_SIZE(stages); ++i)
+    {
+        if (!stages[i]->size || !stages[i]->data) continue;
+        if (!known[i] && !capture_one_blob(dir, stages[i]->data, stages[i]->size, hex)) return 0;
+        len += snprintf(line + len, sizeof(line) - len, ",\"%s\":\"%s\"", names[i], known[i] ? known[i] : hex);
+    }
+    len += snprintf(line + len, sizeof(line) - len, "}\n");
+    snprintf(path, sizeof(path), "%s\\bindings.jsonl", dir);
+    if (!capture_append_line(path, line, len)) return 0;
+    InterlockedExchange(&p->capture_id, id);
+    return id;
+}
+
+/* A pipeline may be excluded from compilation, first used during play,
+ * or bound before its compile worker runs. Preserve those inputs too. */
+LONG xs_capture_guest_pso(struct xs_pso *p)
+{
+    const char *dir;
+    LONG id;
+
     if ((id = InterlockedCompareExchange(&p->capture_id, 0, 0))) return id;
+    dir = XS_GETENV("XS_CORPUS_DIR");
+    if (!dir || !*dir || strlen(dir) + 80 >= MAX_PATH) return 0;
     EnterCriticalSection(&report_cs);
     if (!(id = p->capture_id))
     {
-        id = ++next_id;
         capture_prepare_dirs(dir);
-        if (rs && rs->orig_blob && rs->orig_blob_size)
-        {
-            snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
-            write_file_once(path, rs->orig_blob, rs->orig_blob_size);
-        }
-        len = snprintf(line, sizeof(line), "{\"id\":%ld,\"rs\":\"%016I64x\"", id, rs ? rs->blob_hash : 0ull);
-        for (i = 0; i < ARRAY_SIZE(stages); ++i)
-        {
-            if (!stages[i]->size || !stages[i]->data) continue;
-            capture_one_blob(dir, stages[i]->data, stages[i]->size, hex);
-            len += snprintf(line + len, sizeof(line) - len, ",\"%s\":\"%s\"", names[i], hex);
-        }
-        len += snprintf(line + len, sizeof(line) - len, "}\n");
-        snprintf(path, sizeof(path), "%s\\bindings.jsonl", dir);
-        capture_append_line(path, line, len);
-        InterlockedExchange(&p->capture_id, id);
+        if (capture_root(dir, p->rs)) id = capture_binding_locked(dir, p, NULL, NULL, NULL);
     }
     LeaveCriticalSection(&report_cs);
     return id;
@@ -847,10 +883,16 @@ void xs_capture_observed_pso(struct xs_pso *p)
     const char *dir;
     UINT64 frame;
     LONG world;
+    bool captured;
     int len;
 
     if (!p || !p->dev || !p->dev->capture_used_compute) return;
-    if (!p->is_compute && !p->is_mesh) return;
+    if (!p->is_compute && !p->is_mesh)
+    {
+        if (ReadAcquire(&p->dev->in_3d_world) < 2 && XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
+            xs_capture_guest_pso(p);
+        return;
+    }
     dir = XS_GETENV("XS_CORPUS_DIR");
     if (!dir || !*dir || strlen(dir) + 80 >= sizeof(path)) return;
     if (p->is_compute && (!p->cs.data || !p->cs.size)) return;
@@ -864,14 +906,10 @@ void xs_capture_observed_pso(struct xs_pso *p)
     rs = p->rs;
     EnterCriticalSection(&report_cs);
     capture_prepare_dirs(dir);
-    if (rs && rs->orig_blob && rs->orig_blob_size)
-    {
-        snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
-        write_file_once(path, rs->orig_blob, rs->orig_blob_size);
-    }
+    captured = capture_root(dir, rs);
     if (p->is_compute)
     {
-        capture_one_blob(dir, p->cs.data, p->cs.size, cs_hex);
+        captured &= capture_one_blob(dir, p->cs.data, p->cs.size, cs_hex);
         len = snprintf(line, sizeof(line),
                 "{\"sha256\":\"%s\",\"rs\":\"%016I64x\",\"node_mask\":%u,\"flags\":%u,\"has_root\":%s}\n",
                 cs_hex, rs ? rs->blob_hash : 0ull, p->cmp_desc.NodeMask, (UINT)p->cmp_desc.Flags,
@@ -890,8 +928,8 @@ void xs_capture_observed_pso(struct xs_pso *p)
     else
     {
         BOOL replay = p->num_input_elems == 0;
-        capture_one_blob(dir, p->ms.data, p->ms.size, ms_hex);
-        capture_one_blob(dir, p->ps.data, p->ps.size, ps_hex);
+        captured &= capture_one_blob(dir, p->ms.data, p->ms.size, ms_hex);
+        captured &= capture_one_blob(dir, p->ps.data, p->ps.size, ps_hex);
         xs_observed_gfx_state_init(&state, p);
         xs_sha256_hex(&state, sizeof(state), state_hex);
         snprintf(path, sizeof(path), "%s\\state\\%s.bin", dir, state_hex);
@@ -908,6 +946,11 @@ void xs_capture_observed_pso(struct xs_pso *p)
         snprintf(path, sizeof(path), "%s\\used-pso.jsonl", dir);
         capture_append_line(path, line, len);
     }
+    /* Front-load the binding index only while loading. In the world, a
+     * streamed PSO pays for its mapping only when a capture needs it. */
+    if (captured && world < 2 && XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
+        capture_binding_locked(dir, p, p->is_compute ? cs_hex : NULL,
+                p->is_compute ? NULL : ms_hex, p->is_compute ? NULL : ps_hex);
     LeaveCriticalSection(&report_cs);
 }
 
@@ -916,16 +959,18 @@ void xs_capture_used_compute(struct xs_pso *p)
     xs_capture_observed_pso(p);
 }
 
-/* XS_CORPUS_DIR=<dir>: capture every distinct (shader blob, stage, a8 mask, root signature) so the
- * translator can be re-run offline: <dir>/blobs/<sha256>.bin, <dir>/rs/<blob_hash>.bin, <dir>/manifest.jsonl */
+/* Batched stages can share all guest inputs with an ordinary stage. Keep the
+ * host record layout with the cache key, including on disk cache hits. */
 static void corpus_capture(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
-        const struct xs_root_sig *rs, UINT32 a8_rt_mask, UINT64 h0, UINT64 h1)
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, UINT64 h0, UINT64 h1,
+        const bool *compute_batch_xyz, const struct xs_mesh_batch_shader *mesh_batch,
+        const struct xs_spirv_result *uncached)
 {
     struct entry { UINT64 h0, h1; struct entry *next; };
     static struct entry **seen;
     struct entry *item;
     const char *dir = XS_GETENV("XS_CORPUS_DIR");
-    char hex[65], path[MAX_PATH + 96], line[512];
+    char hex[65], path[MAX_PATH + 96], line[512], variant[256];
     UINT32 slot;
     int len;
 
@@ -942,6 +987,13 @@ static void corpus_capture(const void *bytecode, SIZE_T size, enum xs_hw_stage s
     slot = (h0 ^ h1) & 0xffff;
     for (item = seen[slot]; item; item = item->next)
         if (item->h0 == h0 && item->h1 == h1) goto done;
+    /* A batch can bypass the disk cache. Publish its exact host module
+     * before the manifest so a live capture can resolve this variant. */
+    if (uncached)
+    {
+        snprintf(path, sizeof(path), "%s\\probe-%016I64x%016I64x.spv", dir, h0, h1);
+        if (!write_file_once(path, uncached->words, (SIZE_T)uncached->word_count * sizeof(UINT32))) goto done;
+    }
     if (!(item = HeapAlloc(GetProcessHeap(), 0, sizeof(*item)))) goto done;
     item->h0 = h0;
     item->h1 = h1;
@@ -956,10 +1008,23 @@ static void corpus_capture(const void *bytecode, SIZE_T size, enum xs_hw_stage s
         snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
         write_file_once(path, rs->orig_blob, rs->orig_blob_size);
     }
+    if (compute_batch_xyz)
+        snprintf(variant, sizeof(variant), "{\"kind\":\"compute_batch\",\"record_dwords\":%u,"
+                "\"cbv\":%s,\"xyz\":%s}", rs->compute_batch_dwords, rs->compute_batch_cbv ? "true" : "false",
+                *compute_batch_xyz ? "true" : "false");
+    else if (mesh_batch)
+        snprintf(variant, sizeof(variant), "{\"kind\":\"mesh_batch\",\"descriptor_set\":%u,"
+                "\"index_location\":%u,\"record_dwords\":%u,\"shared_root_view\":%s,\"addresses\":%s,"
+                "\"address_offset\":%u}", mesh_batch->descriptor_set, mesh_batch->index_location,
+                mesh_batch->record_dwords, mesh_batch->shared_root_view ? "true" : "false",
+                mesh_batch->addresses ? "true" : "false", mesh_batch->address_offset);
+    else
+        strcpy(variant, "{\"kind\":\"ordinary\"}");
     len = snprintf(line, sizeof(line),
-            "{\"sha256\":\"%s\",\"key\":\"%016I64x%016I64x\",\"stage\":%u,\"a8\":%u,\"rs\":\"%016I64x\",\"rs_bytes\":%Iu}\n",
+            "{\"sha256\":\"%s\",\"key\":\"%016I64x%016I64x\",\"stage\":%u,\"a8\":%u,\"rs\":\"%016I64x\","
+            "\"rs_bytes\":%Iu,\"variant\":%s}\n",
             hex, h0, h1, (UINT)stage, a8_rt_mask, rs ? rs->blob_hash : 0ull,
-            rs ? rs->orig_blob_size : (SIZE_T)0);
+            rs ? rs->orig_blob_size : (SIZE_T)0, variant);
     if (len > 0 && len < (int)sizeof(line))
     {
         HANDLE f;
@@ -1041,7 +1106,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);
-    corpus_capture(bytecode, size, stage, rs, a8_rt_mask, h0, h1);
+    corpus_capture(bytecode, size, stage, rs, a8_rt_mask, h0, h1, NULL, NULL, NULL);
 
     if (getenv("XS_DUMP_H0") && (stage == XS_STAGE_CS || stage == XS_STAGE_PS || stage == XS_STAGE_MS) && size >= 20)
     {
@@ -1226,7 +1291,7 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     struct xs_spirv_result result = {0};
     struct xs_fssm_program program;
     UINT64 h0, h1;
-    bool reuse, ok, xyz;
+    bool reuse, capture, ok, xyz;
 
     *spirv_out = NULL;
     *spirv_size_out = 0;
@@ -1241,7 +1306,8 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     /* A file open can cost more than translating a small batch shader. */
     reuse = size >= 2048 && !xs_shader_report_mode() && !xs_shader_strict_mode()
             && !getenv("XS_CUT") && !getenv("XS_LOOP_LIMIT") && !getenv("XS_SDWA_GENERIC");
-    if (reuse)
+    capture = !reuse && XS_GETENV("XS_CORPUS_DIR");
+    if (reuse || capture)
     {
         ensure_cache_init();
         compute_shader_key(bytecode, size, XS_STAGE_CS, rs, flags, &h0, &h1);
@@ -1249,8 +1315,8 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
         h1 ^= 0x5853434241544300ull | rs->compute_batch_dwords;
         if (rs->compute_batch_cbv) h1 ^= 0xad642ee886ae1a7bull;
         if (xyz) h1 ^= 0xb60c3392e17a453full;
-        corpus_capture(bytecode, size, XS_STAGE_CS, rs, flags, h0, h1);
-        if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
+        if (reuse) corpus_capture(bytecode, size, XS_STAGE_CS, rs, flags, h0, h1, &xyz, NULL, NULL);
+        if (reuse && cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
         {
             __atomic_fetch_add(&xs_shader_stat_disk_hits, 1, __ATOMIC_RELAXED);
             __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)*spirv_size_out, __ATOMIC_RELAXED);
@@ -1273,6 +1339,7 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     __atomic_fetch_add(&xs_shader_stat_translated, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)*spirv_size_out, __ATOMIC_RELAXED);
     if (reuse) cache_disk_store(h0, h1, *spirv_out, *spirv_size_out);
+    if (capture) corpus_capture(bytecode, size, XS_STAGE_CS, rs, flags, h0, h1, &xyz, NULL, &result);
     return true;
 }
 
@@ -1284,7 +1351,7 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
     struct xs_fssm_program program;
     UINT64 h0, h1;
     SIZE_T bytes;
-    bool reuse, ok;
+    bool reuse, capture, ok;
 
     *spirv_out = NULL;
     *spirv_size_out = 0;
@@ -1297,7 +1364,8 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
             && !getenv("XS_MS_W64_VOTE") && !getenv("XS_MS_NOPRIM_TAGS") && !getenv("XS_MS_SANITIZE_POS")
             && !getenv("XS_MS_DENSE_LOC") && !getenv("XS_MS_EMPTY_TAGS")
             && !(stage == XS_STAGE_PS && xs_null_page_probe_enabled());
-    if (reuse)
+    capture = !reuse && XS_GETENV("XS_CORPUS_DIR");
+    if (reuse || capture)
     {
         const UINT32 layout[] = {batch->descriptor_set, batch->index_location, batch->record_dwords,
             batch->shared_root_view, batch->addresses, batch->address_offset};
@@ -1312,8 +1380,8 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
             h0 = (h0 ^ layout[i]) * 1099511628211ull;
             h1 ^= (UINT64)layout[i] + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
         }
-        corpus_capture(bytecode, size, stage, rs, flags, h0, h1);
-        if (cache_disk_lookup(h0, h1, &cached, &bytes))
+        if (reuse) corpus_capture(bytecode, size, stage, rs, flags, h0, h1, NULL, batch, NULL);
+        if (reuse && cache_disk_lookup(h0, h1, &cached, &bytes))
         {
             if (((const UINT32 *)cached)[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
                     && xs_indirect_stage_read_only(cached, bytes, batch->addresses ? XS_INDIRECT_ADDRESS : XS_INDIRECT_TEXEL))
@@ -1349,6 +1417,7 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
         TRACE("Compiled mesh batch shader %016I64x%016I64x (stage %u, addresses %u, %Iu B)\n",
                 h0, h1, stage, batch->addresses, bytes);
     }
+    if (capture) corpus_capture(bytecode, size, stage, rs, flags, h0, h1, NULL, batch, &result);
     *spirv_out = result.words;
     *spirv_size_out = bytes;
     return true;

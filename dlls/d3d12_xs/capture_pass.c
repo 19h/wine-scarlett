@@ -89,11 +89,25 @@ static bool pass_matches(const char *p, UINT32 primary, UINT32 fragment)
     return false;
 }
 
+enum pass_capture_mode
+{
+    CAPTURE_NONE,
+    CAPTURE_ARGUMENTS,
+    CAPTURE_ALL,
+};
+
+static enum pass_capture_mode pass_mode(UINT32 primary, UINT32 fragment)
+{
+    if (pass_matches(XS_GETENV("XS_CAPTURE_PASSES"), primary, fragment)) return CAPTURE_ALL;
+    if (pass_matches(XS_GETENV("XS_CAPTURE_ARGS"), primary, fragment)) return CAPTURE_ARGUMENTS;
+    return CAPTURE_NONE;
+}
+
 bool xs_pass_selected(const struct xs_pso *pso)
 {
-    return pso && pass_matches(XS_GETENV("XS_CAPTURE_PASSES"),
-            xs_blob_tag(pso->is_compute ? &pso->cs : pso->is_mesh ? &pso->ms : &pso->vs),
-            xs_blob_tag(&pso->ps));
+    /* Keep selected draws separate even when only their arguments are requested. */
+    return pso && pass_mode(xs_blob_tag(pso->is_compute ? &pso->cs : pso->is_mesh ? &pso->ms : &pso->vs),
+            xs_blob_tag(&pso->ps)) != CAPTURE_NONE;
 }
 
 static void capture_resource(struct xs_cmd_list *cl, UINT32 event, const char *role,
@@ -276,6 +290,7 @@ UINT32 xs_pass_begin(struct xs_cmd_list *cl, const char *op, ID3D12Resource *arg
 {
     static LONG seq;
     struct xs_pso *pso = cl->cur_pso;
+    enum pass_capture_mode mode;
     const UINT32 *ud;
     UINT32 primary, fragment, event, i;
     char data[64 * 8 + 1];
@@ -291,7 +306,8 @@ UINT32 xs_pass_begin(struct xs_cmd_list *cl, const char *op, ID3D12Resource *arg
             for (i = 0; i < cl->dump_nrt; ++i)
                 xs_pass_watch(cl, cl->dump_rt[i], "rt", fragment, 0, i);
     }
-    if (!xs_pass_selected(pso)) return 0;
+    mode = pass_mode(primary, fragment);
+    if (mode == CAPTURE_NONE || (mode == CAPTURE_ARGUMENTS && !args)) return 0;
     event = InterlockedIncrement(&seq);
     ud = pso->is_compute ? cl->cmp_user_data : cl->gfx_user_data;
     for (i = 0; i < 64; ++i) snprintf(data + i * 8, 9, "%08x", ud[i]);
@@ -299,6 +315,14 @@ UINT32 xs_pass_begin(struct xs_cmd_list *cl, const char *op, ID3D12Resource *arg
             cl->dev->dbg_present_count + 1, event, xs_capture_guest_pso(pso), op, primary, fragment, x, y, z, data);
     xs_pass_barrier(cl);
     if (args) capture_resource(cl, event, "args", 0, 0, args, offset, bytes, 0, NULL);
+    /* A small indirect argument record can share a pass with hundreds of
+     * megabytes of attachments. Keep the pre-execution copy and its normal
+     * fence, and return no event for post-draw capture in this mode. */
+    if (mode == CAPTURE_ARGUMENTS)
+    {
+        xs_pass_barrier(cl);
+        return 0;
+    }
     /* For the many small mesh dispatches the export stream and arguments
      * alone are useful. Copying all attachments per dispatch exhausts the
      * frame budget before the consumer is reached. */

@@ -1907,19 +1907,13 @@ void xs_sparse_destroy(struct xs_device *dev)
 bool xs_sparse_finish(struct xs_device *dev)
 {
     ID3D12Fence *fence;
-    HANDLE event;
-    bool complete = false, registered;
+    bool complete = false;
 
     if (!dev->sparse || !dev->sparse->banks) return true;
     if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, 0, &IID_ID3D12Fence, (void **)&fence)))
     {
-        if ((event = CreateEventW(NULL, FALSE, FALSE, NULL)))
-        {
-            registered = SUCCEEDED(ID3D12CommandQueue_Signal(dev->shared_host_queue, fence, 1))
-                    && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, event));
-            complete = registered && WaitForSingleObject(event, 3000) == WAIT_OBJECT_0;
-            if (!registered || complete) CloseHandle(event);
-        }
+        complete = SUCCEEDED(ID3D12CommandQueue_Signal(dev->shared_host_queue, fence, 1))
+                && xs_wait_fence(fence, 1, 3000) == WAIT_OBJECT_0;
         ID3D12Fence_Release(fence);
     }
     if (!complete) WARN("Retaining sparse backing after the queue failed to retire.\n");

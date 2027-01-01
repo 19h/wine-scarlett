@@ -2443,6 +2443,12 @@ bool xs_indirect_batch_enabled(void)
     return !option || strcmp(option, "0") || xs_mesh_merge_mode();
 }
 
+bool xs_domain_batch_enabled(void)
+{
+    const char *option = XS_GETENV("XS_EI_DOMAIN_BATCH");
+    return option && !strcmp(option, "1") && xs_indirect_batch_enabled() && !xs_mesh_merge_mode();
+}
+
 static void xs_device_init_mesh_merge(struct xs_device *dev)
 {
     const D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
@@ -2947,8 +2953,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
     if (!p) return NULL;
     /* Dump the guest bytes before the host compile, including a compile the
      * draw gives up on. Only pipelines that reach this worker are recorded. */
-    if (p->is_compute || p->is_mesh)
-        xs_capture_observed_pso(p);
+    xs_capture_observed_pso(p);
     if (p->host_pso) return p->host_pso;
     lk = xs_pso_lock_for(p);
     EnterCriticalSection(lk);
@@ -3186,6 +3191,10 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         {
             enum xs_indirect_access access = p->rs && p->rs->mesh_merge.addresses && !p->as.size
                     ? XS_INDIRECT_SSBO : XS_INDIRECT_TEXEL;
+
+            if (p->domain_mesh_1d && !p->as.size && !p->ps.size && !p->unsafe && !probed
+                    && !p->dump_indirect_record && ms_spv && ms_sz && xs_domain_batch_enabled())
+                access = XS_INDIRECT_DOMAIN;
 
             p->indirect_read_only = xs_indirect_stage_read_only(ms_spv ? ms_spv : p->ms.data, ms_spv ? ms_sz : p->ms.size, access)
                     && xs_indirect_stage_read_only(ps_spv ? ps_spv : p->ps.data, ps_spv ? ps_sz : p->ps.size, access)

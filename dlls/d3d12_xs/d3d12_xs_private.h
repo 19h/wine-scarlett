@@ -42,6 +42,7 @@
 #include "wine/gameos_memory.h"
 #include "screen_light.h"
 #include "pso_queue.h"
+#include "queue_sync.h"
 
 /* The environment does not change while the title runs, and getenv() compares every variable of the block on
  * each call, which draws, binds and submissions paid for every debug switch they test. Each call site reads it
@@ -1053,16 +1054,7 @@ struct xs_device
     ID3D12CommandQueue        *async_compute_host_queue; /* 2nd Direct-family host queue for q1..q4 async compute */
     ID3D12Fence               *gfx_sync_fence;       /* signalled after every shared_host_queue submission */
     ID3D12Fence               *cmp_sync_fence;       /* signalled after every async_compute_host_queue submission */
-    UINT64                     gfx_sync_val;
-    UINT64                     cmp_sync_val;
-    UINT64                     gfx_dw_val;           /* last gfx_sync_val carrying deferred label writes */
-    UINT64                     cmp_dw_val;           /* last cmp_sync_val carrying deferred label writes */
-    UINT64                     upload_sync_val;      /* sync val of latest upload_cl */
-    bool                       upload_on_cmp;        /* whether latest upload_cl ran on async_compute_host_queue */
-    UINT64                     gfx_waited_cmp_dw;
-    UINT64                     cmp_waited_gfx_dw;
-    UINT64                     gfx_waited_upload;
-    UINT64                     cmp_waited_upload;
+    struct xs_queue_sync       gfx_sync, cmp_sync;
     struct xs_dw_queue        *shared_dw;
     struct xs_dw_queue        *async_cmp_dw;
     HANDLE                     sched_thread, sched_event;
@@ -1286,6 +1278,7 @@ struct xs_device
     BOOL (CDECL *supports_static_upload_srv_range)(ID3D12Device *, UINT64, UINT64);
     struct xs_resource *static_upload_watch_views;
     UINT32 static_upload_count;
+    UINT32 wbuf_private_count; /* cached private views immediately after wbuf_count, under dev->lock */
     struct xs_resource **static_upload_cache;
     UINT32 static_upload_cache_capacity, static_upload_cache_count;
     bool static_upload_snapshot_active; /* dev->lock, serialized by the collector */
@@ -1403,6 +1396,7 @@ struct xs_resource
     bool                      uav_watch_initial;
     UINT8                     uav_watch_retry;     /* submissions since the last attempt to (re)arm the write watch */
     bool                      uav_shadow_on_heap;
+    bool                      uav_shadow_pristine; /* zero CPU shadow until first write, under upload_lock */
     bool                      uav_watch_notified;  /* storage or mapping event, under dev->lock */
     UINT64                    dbg_watch_compared, dbg_watch_uploaded;
     UINT32                    dbg_watch_copies;
@@ -1498,6 +1492,14 @@ static inline void xs_uav_invalidate_tiles(struct xs_resource *res, UINT64 offse
         res->uav_tiles[i].confirmed = false;
         res->uav_tiles[i].epoch.sequence = 0;
     }
+}
+
+/* Call before changing shadow bytes outside the upload diff. A mapping
+ * change by itself invalidates tile coverage but leaves the bytes alone. */
+static inline void xs_uav_invalidate_shadow(struct xs_resource *res, UINT64 offset, UINT64 size)
+{
+    res->uav_shadow_pristine = false;
+    xs_uav_invalidate_tiles(res, offset, size);
 }
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)
@@ -2342,8 +2344,8 @@ struct xs_cmd_list
     UINT32                      eip_count, eip_cap, eip_done;
     struct xs_eiprobe_pre      *eipp;
     UINT32                      eipp_count, eipp_cap;
-    /* Redundant back-to-back UAV/memory barrier tracking (XS_BARRIER_COALESCE, cleared on any GPU work) */
-    bool                        uav_barrier_clean;
+    /* A legacy UAV barrier and a scoped UAV dependency have different coverage. */
+    bool                        legacy_uav_barrier;
     UINT32                      uav_barrier_sb;
     UINT32                      uav_barrier_sa;
     /* Deferred cross-call enhanced barrier coalescing (XS_DEFER_BARRIERS) */
@@ -2422,7 +2424,6 @@ struct xs_cmd_queue
     bool                     capture_active;
     UINT64                   capture_notice_until;
     const char              *capture_notice;
-    HANDLE                   present_event;
     UINT64                   present_count;
     /* Pre-submit XMem placed texture/buffer upload state (per-queue ring: zero cross-queue fence deadlocks!) */
 #define XS_UPLOAD_SLOTS 64
@@ -2436,10 +2437,8 @@ struct xs_cmd_queue
     UINT64                     upload_fence_val;
     ID3D12Resource            *detile_scratch;
     bool                       detile_failed_recording;
-    HANDLE                     upload_event;
     ID3D12Fence               *sync_fence;
     UINT64                     sync_fence_val;
-    HANDLE                     sync_event;
     UINT64                     upload_epoch_val;
     UINT64                     upload_epoch_slots; /* slots retired by epoch_fence instead of upload_fence */
     /* XS_PSO_OVERLAY: one mapped upload buffer per present slot (sc_lock), and the drops of the last frame */
@@ -2451,6 +2450,8 @@ struct xs_cmd_queue
     struct xs_hud_state       *hud;
     ID3D12Resource            *hud_buffers[3];
     BYTE                      *hud_data[3];
+    struct xs_dump_writer     *dump_writer; /* trigger readbacks, owned by this queue */
+    UINT64                     dump_pair_end;
 };
 C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
 
@@ -2722,6 +2723,7 @@ void xs_device_present_keepalive(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
 bool xs_device_ensure_indirect_initializer(struct xs_device *dev);
 bool xs_indirect_batch_enabled(void);
+bool xs_domain_batch_enabled(void);
 bool xs_device_ensure_detile(struct xs_device *dev);
 ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,
         DXGI_FORMAT dsv_fmt, ID3D12RootSignature **rs_out);
@@ -2855,6 +2857,7 @@ void xs_desc_audit_heap_usage(struct xs_device *dev);
 bool xs_desc_has_dirty_stride(struct xs_device *dev);
 bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording *upload, bool *recorded);
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev);
+DWORD xs_wait_fence(ID3D12Fence *fence, UINT64 val, DWORD timeout);
 bool xs_device_wait_safe_epoch(struct xs_device *dev, UINT64 target, DWORD timeout_ms);
 UINT64 xs_vram_budget(void);
 

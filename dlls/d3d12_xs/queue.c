@@ -19,7 +19,7 @@
  */
 
 #include "d3d12_xs_private.h"
-#include "vkd3d.h"
+#include "fence_wait.h"
 #include "wine/exception.h"
 #include "wine/unixlib.h"
 
@@ -118,19 +118,46 @@ static void xs_ft_take(enum xs_ft_kind kind, LONG64 *ticks, LONG *calls)
         }
 }
 
-static bool wait_queue_fence(ID3D12Fence *fence, UINT64 val, HANDLE ev)
+static PFN_vkd3d_fence_set_completion_callback xs_set_fence_callback;
+
+static BOOL CALLBACK xs_load_fence_callback(INIT_ONCE *once, void *param, void **context)
 {
-    if (!val || (fence && ID3D12Fence_GetCompletedValue(fence) >= val)) return true;
-    if (fence && ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, val, ev)))
-    {
-        LONG64 ft0 = xs_ft_now();
-        DWORD wr = WaitForSingleObject(ev, 5000);
-        xs_ft_add(XS_FT_FENCE_WAIT, ft0);
-        if (wr != WAIT_OBJECT_0)
-            WARN("wait_queue_fence timeout wr=%lu cur=%I64u want=%I64u\n",
-                    (unsigned long)wr, ID3D12Fence_GetCompletedValue(fence), val);
-    }
-    return fence && ID3D12Fence_GetCompletedValue(fence) >= val;
+    xs_set_fence_callback = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
+            "vkd3d_fence_set_completion_callback");
+    return TRUE;
+}
+
+static PFN_vkd3d_fence_set_completion_callback xs_get_fence_callback(void)
+{
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+
+    InitOnceExecuteOnce(&init, xs_load_fence_callback, NULL, NULL);
+    return xs_set_fence_callback;
+}
+
+DWORD xs_wait_fence(ID3D12Fence *fence, UINT64 val, DWORD timeout)
+{
+    return xs_wait_timed_fence(fence, val, timeout, xs_get_fence_callback());
+}
+
+static bool wait_queue_fence(ID3D12Fence *fence, UINT64 val)
+{
+    UINT64 completed;
+    LONG64 ft0;
+    DWORD wr;
+
+    if (!val) return true;
+    if (!fence) return false;
+    completed = ID3D12Fence_GetCompletedValue(fence);
+    if (completed >= val) return completed != ~(UINT64)0;
+
+    ft0 = xs_ft_now();
+    wr = xs_wait_fence(fence, val, 5000);
+    xs_ft_add(XS_FT_FENCE_WAIT, ft0);
+    if (wr == WAIT_TIMEOUT)
+        WARN("wait_queue_fence timeout wr=%lu cur=%I64u want=%I64u\n",
+                (unsigned long)wr, ID3D12Fence_GetCompletedValue(fence), val);
+    return wr == WAIT_OBJECT_0;
 }
 
 static void destroy_swapchain_locked(struct xs_cmd_queue *q)
@@ -173,13 +200,12 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
                 &IID_ID3D12Fence, (void **)&q->present_fence);
         if (FAILED(hr)) return false;
     }
-    if (!q->present_event && !(q->present_event = CreateEventW(NULL, FALSE, FALSE, NULL))) return false;
 
     if (q->swapchain && q->sc_hwnd == hwnd && q->sc_width == width
             && q->sc_height == height && q->sc_format == sc_fmt)
         return true;
 
-    if (!wait_queue_fence(q->present_fence, q->present_fence_val, q->present_event)) return false;
+    if (!wait_queue_fence(q->present_fence, q->present_fence_val)) return false;
     destroy_swapchain_locked(q);
 
     hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory);
@@ -254,7 +280,7 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
 
 static bool begin_present_copy_locked(struct xs_cmd_queue *q, struct xs_present_slot *slot)
 {
-    if (!wait_queue_fence(q->present_fence, slot->fence_value, q->present_event)) return false;
+    if (!wait_queue_fence(q->present_fence, slot->fence_value)) return false;
     if (slot->source)
     {
         IUnknown_Release((IUnknown *)slot->source);
@@ -283,7 +309,7 @@ static void xs_capture_boundary(struct xs_cmd_queue *q, bool signalled)
 {
     HRESULT (WINAPI *wait_present)(IDXGISwapChain3 *);
     UINT64 frame = q->capture_active ? 0 : q->capture_frame;
-    bool complete = signalled && wait_queue_fence(q->present_fence, q->present_fence_val, q->present_event);
+    bool complete = signalled && wait_queue_fence(q->present_fence, q->present_fence_val);
     bool ok;
 
     wait_present = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIWaitForPresentSubmission");
@@ -444,8 +470,6 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
     if (!q->upload_fence && FAILED(ID3D12Device2_CreateFence(q->dev->host_dev, 0,
             D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&q->upload_fence)))
         return NULL;
-    if (!q->upload_event)
-        q->upload_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!q->upload_alloc[slot] && FAILED(ID3D12Device2_CreateCommandAllocator(q->dev->host_dev, upload->type,
             &IID_ID3D12CommandAllocator, (void **)&q->upload_alloc[slot])))
         return NULL;
@@ -462,7 +486,7 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
         }
     }
 
-    if ((wait && !wait_queue_fence(epoch ? q->epoch_fence : q->upload_fence, pending, q->upload_event))
+    if ((wait && !wait_queue_fence(epoch ? q->epoch_fence : q->upload_fence, pending))
             || FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc[slot]))
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
         return NULL;
@@ -822,6 +846,7 @@ static void xs_dump_release_targets(struct xs_device *dev)
 
 static void xs_sched_release_queue(struct xs_cmd_queue *q);
 static void xs_dw_queue_stop(struct xs_dw_queue *dw);
+static void xs_dump_writer_destroy(struct xs_dump_writer *writer);
 
 static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
 {
@@ -839,8 +864,9 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         }
         if (q->dev->present_queue == q) q->dev->present_queue = NULL;
         ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
+        xs_dump_writer_destroy(q->dump_writer);
         EnterCriticalSection(&q->sc_lock);
-        if (wait_queue_fence(q->present_fence, q->present_fence_val, q->present_event))
+        if (wait_queue_fence(q->present_fence, q->present_fence_val))
         {
             destroy_swapchain_locked(q);
             if (q->present_cl) ID3D12GraphicsCommandList_Release(q->present_cl);
@@ -851,12 +877,11 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
             }
             xs_hud_destroy_locked(q);
             if (q->present_fence) ID3D12Fence_Release(q->present_fence);
-            if (q->present_event) CloseHandle(q->present_event);
             if (q->present_done_event) CloseHandle(q->present_done_event);
         }
         else WARN("Retaining presentation resources after the queue failed to retire.\n");
-        wait_queue_fence(q->upload_fence, q->upload_fence_val, q->upload_event);
-        wait_queue_fence(q->epoch_fence, q->upload_epoch_val, q->upload_event);
+        wait_queue_fence(q->upload_fence, q->upload_fence_val);
+        wait_queue_fence(q->epoch_fence, q->upload_epoch_val);
         LeaveCriticalSection(&q->sc_lock);
 
         if (q->held_texs) HeapFree(GetProcessHeap(), 0, q->held_texs);
@@ -867,7 +892,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         }
         if (q->detile_scratch) ID3D12Resource_Release(q->detile_scratch);
         if (q->upload_fence) ID3D12Fence_Release(q->upload_fence);
-        if (q->upload_event) CloseHandle(q->upload_event);
+        if (q->sync_fence) ID3D12Fence_Release(q->sync_fence);
         if (q->epoch_fence)
         {
             EnterCriticalSection(&q->dev->sched_lock);
@@ -913,24 +938,8 @@ static void WINAPI xs_cq_CopyTileMappings(struct xs_cmd_queue *q, struct xs_reso
         D3D12_TILE_MAPPING_FLAGS fl) {}
 
 
-/* XS_OP_TIMING (debug): print the slowest ops of a synchronously executed command list. */
-/* All title queues run on the host DIRECT queue family, one serial stream in the order the title submits.
- * The console runs its queues side by side and orders them only where a list waits for a memory value
- * (Wait32/64BitValueX); the title's compute-queue lighting waits that way for the graphics queue's depth pass.
- * Separate host queues with those waits unimplemented ran such passes at once, against half-drawn targets. In one
- * stream, submission order satisfies the waits whose producer was submitted first (the usual case).
- * XS_MULTI_QUEUE=1: separate host queues, as before. */
-static bool xs_async_compute_q_enabled(void)
-{
-    static int on = -1;
-    if (on < 0)
-    {
-        const char *e = XS_GETENV("XS_ASYNC_COMPUTE_Q");
-        on = !(e && e[0] == '0' && !e[1]) ? 1 : 0;
-    }
-    return on != 0;
-}
-
+/* The scheduler cuts both graphics and compute lists at guest waits. Both
+ * use DIRECT command buffers. XS_MULTI_QUEUE bypasses this mapping. */
 bool xs_single_queue_mode(void)
 {
     static int mode = -1;
@@ -1052,7 +1061,6 @@ static int xs_gpu_prof_enabled(void)
 static DWORD WINAPI xs_gp_worker_proc(void *arg)
 {
     struct xs_cmd_queue *q = arg;
-    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (;;)
     {
         struct xs_gp_rec r;
@@ -1068,10 +1076,7 @@ static DWORD WINAPI xs_gp_worker_proc(void *arg)
         q->gp_head++;
         LeaveCriticalSection(&q->gp_lock);
         if (ID3D12Fence_GetCompletedValue(q->epoch_fence) < r.epoch)
-        {
-            if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->epoch_fence, r.epoch, ev)))
-                WaitForSingleObject(ev, 30000);
-        }
+            xs_wait_fence(q->epoch_fence, r.epoch, 30000);
         now = xs_ft_now();
         start = r.t_submit > q->gp_last_done ? r.t_submit : q->gp_last_done;
         if (now > start)
@@ -2535,16 +2540,10 @@ bool xs_device_wait_safe_epoch(struct xs_device *dev, UINT64 target, DWORD timeo
                 ID3D12Fence_Release(fence);
                 return false;
             }
+            if (xs_wait_fence(fence, wait_val, rem) != WAIT_OBJECT_0)
             {
-                HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-                if (ev)
-                {
-                    if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, wait_val, ev)))
-                        WaitForSingleObject(ev, rem);
-                    CloseHandle(ev);
-                }
-                else
-                    Sleep(1);
+                ID3D12Fence_Release(fence);
+                return false;
             }
         }
         ID3D12Fence_Release(fence);
@@ -4058,7 +4057,7 @@ static int xs_waits_met(struct xs_device *dev, const struct xs_cmd_queue *waiter
 /* Send host lists to the host queue: the sync of title memory that must be in front of them (unless !sync: one
  * made for the same batch of lists precedes them already), the lists, the epoch, and the completion record that
  * lands what they write. A successful submission without transient retirement can share its watch scan.
- * dev->sched_lock is held. */
+ * The caller holds dev->submit_lock while sched_lock may be dropped. */
 static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync,
         UINT chunk_size, struct vkd3d_queue_fence_signal *guest, UINT64 max_stage_seq)
 {
@@ -4133,145 +4132,42 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             rb_total += u[i].rb_count;
         }
         fold_guest = s_fold_dw_sig ? !rb_total : (!dw_total && !rb_total);
-        if (two_q)
+        if (upload_cl)
         {
-            ID3D12Fence *this_f = is_cmp ? dev->cmp_sync_fence : dev->gfx_sync_fence;
-            ID3D12Fence *other_f = is_cmp ? dev->gfx_sync_fence : dev->cmp_sync_fence;
-            UINT64 *this_v = is_cmp ? &dev->cmp_sync_val : &dev->gfx_sync_val;
-            UINT64 other_v = is_cmp ? dev->gfx_sync_val : dev->cmp_sync_val;
-            UINT64 other_dw = is_cmp ? dev->gfx_dw_val : dev->cmp_dw_val;
-            UINT64 *waited_dw = is_cmp ? &dev->cmp_waited_gfx_dw : &dev->gfx_waited_cmp_dw;
-            UINT64 *waited_up = is_cmp ? &dev->cmp_waited_upload : &dev->gfx_waited_upload;
+            host_cls[k++] = upload_cl;
+            if (adj_chunk && !two_q) adj_chunk++;
+        }
+        for (i = 0; i < n; ++i)
+            if (u[i].recording)
+                host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
 
-            UINT64 need_other = 0;
+        if (k)
+        {
+            LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
 
-            if (upload_cl)
-                host_cls[k++] = upload_cl;
-            for (i = 0; i < n; ++i)
-                if (u[i].recording)
-                    host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
-
-            if (upload_cl && k > 1)
+            if (two_q)
             {
-                /* Merge [upload_cl, host_cls...] into ONE host vkQueueSubmit to halve
-                 * kernel/driver submit overhead (~66 -> ~33 submits/frame) while preserving
-                 * exact cross-queue fence ordering. */
-                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-                bool need_up_wait = (other_v != 0) && (!s_async_up_nowait || sync || dev->sparse || has_volatile_clears);
-                struct vkd3d_queue_fence_signal main_wait, main_sig;
+                struct xs_queue_sync *queue = is_cmp ? &dev->cmp_sync : &dev->gfx_sync;
+                const struct xs_queue_sync *peer = is_cmp ? &dev->gfx_sync : &dev->cmp_sync;
+                bool order_upload = !s_async_up_nowait || sync || dev->sparse || has_volatile_clears;
+                struct vkd3d_queue_fence_signal wait, signal;
 
-                if (need_up_wait)
-                {
-                    need_other = other_v;
-                    if (other_dw > *waited_dw) *waited_dw = other_dw;
-                }
-                else if (has_waits && other_dw > *waited_dw)
-                {
-                    need_other = max(need_other, other_dw);
-                    *waited_dw = other_dw;
-                }
-                main_wait = (struct vkd3d_queue_fence_signal){other_f, need_other};
-                ++(*this_v);
-                main_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
-                xs_wc_fence();
-                epoch = xs_cq_execute_with_epoch_sync(q, need_other ? 1 : 0, &main_wait,
-                        k, host_cls, adj_chunk, gp_t0, &main_sig, fold_guest ? guest : NULL, &transient_used);
-                dev->upload_on_cmp = is_cmp;
-                dev->upload_sync_val = *this_v;
-                *waited_up = *this_v;
-                if (dw_total)
-                {
-                    if (is_cmp) dev->cmp_dw_val = *this_v;
-                    else dev->gfx_dw_val = *this_v;
-                }
-                if (ep_t0)
-                {
-                    __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
-                    InterlockedIncrement(&g_exec_prof.vk_exec_n);
-                }
-            }
-            else if (upload_cl)
-            {
-                PFN_vkd3d_queue_execute_sync exec_sync = xs_backend_execute_sync();
-                bool need_up_wait = (other_v != 0) && (!s_async_up_nowait || sync || dev->sparse || has_volatile_clears);
-                struct vkd3d_queue_fence_signal up_wait = {other_f, other_v};
-                struct vkd3d_queue_fence_signal up_sig;
-
-                ++(*this_v);
-                up_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
-                xs_wc_fence();
-                if (!exec_sync || FAILED(exec_sync(q->host_queue, need_up_wait ? 1 : 0, &up_wait,
-                        1, &upload_cl, 1, &up_sig)))
-                {
-                    if (need_up_wait)
-                        ID3D12CommandQueue_Wait(q->host_queue, other_f, other_v);
-                    ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
-                    ID3D12CommandQueue_Signal(q->host_queue, this_f, *this_v);
-                }
-                dev->upload_on_cmp = is_cmp;
-                dev->upload_sync_val = *this_v;
-                *waited_up = *this_v;
-                if (need_up_wait && other_dw > *waited_dw) *waited_dw = other_dw;
-            }
-            else if (k)
-            {
-                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-                struct vkd3d_queue_fence_signal main_wait, main_sig;
-
-                if (dev->upload_on_cmp != is_cmp && dev->upload_sync_val > *waited_up)
-                {
-                    need_other = max(need_other, dev->upload_sync_val);
-                    *waited_up = dev->upload_sync_val;
-                }
-                if (has_waits && other_dw > *waited_dw)
-                {
-                    need_other = max(need_other, other_dw);
-                    *waited_dw = other_dw;
-                }
-                main_wait = (struct vkd3d_queue_fence_signal){other_f, need_other};
-                ++(*this_v);
-                main_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
-                epoch = xs_cq_execute_with_epoch_sync(q, need_other ? 1 : 0, &main_wait,
-                        k, host_cls, adj_chunk, gp_t0, &main_sig, fold_guest ? guest : NULL, &transient_used);
-                if (dw_total)
-                {
-                    if (is_cmp) dev->cmp_dw_val = *this_v;
-                    else dev->gfx_dw_val = *this_v;
-                }
-                if (ep_t0)
-                {
-                    __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
-                    InterlockedIncrement(&g_exec_prof.vk_exec_n);
-                }
+                wait.fence = is_cmp ? dev->gfx_sync_fence : dev->cmp_sync_fence;
+                wait.value = xs_queue_sync_wait(queue, peer, !!upload_cl, order_upload, has_waits);
+                signal.fence = is_cmp ? dev->cmp_sync_fence : dev->gfx_sync_fence;
+                signal.value = queue->submitted + 1;
+                epoch = xs_cq_execute_with_epoch_sync(q, wait.value ? 1 : 0, &wait, k, host_cls,
+                        adj_chunk, gp_t0, &signal, fold_guest ? guest : NULL, &transient_used);
+                xs_queue_sync_submit(queue, wait.value, !!upload_cl, !!dw_total);
             }
             else
-            {
-                if (need_other)
-                    ID3D12CommandQueue_Wait(q->host_queue, other_f, need_other);
-                if (upload_cl)
-                    epoch = xs_cq_signal_epoch(q, gp_t0);
-            }
-        }
-        else
-        {
-            if (upload_cl)
-            {
-                host_cls[k++] = upload_cl;
-                if (adj_chunk) adj_chunk++;
-            }
-            for (i = 0; i < n; ++i)
-                if (u[i].recording)
-                    host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
-            if (k)
-            {
-                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
                 epoch = xs_cq_execute_with_epoch(q, k, host_cls, adj_chunk,
                         gp_t0, fold_guest ? guest : NULL, &transient_used);
-                if (ep_t0)
-                {
-                    __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
-                    InterlockedIncrement(&g_exec_prof.vk_exec_n);
-                }
+
+            if (ep_t0)
+            {
+                __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+                InterlockedIncrement(&g_exec_prof.vk_exec_n);
             }
         }
         for (i = 0; i < n; ++i)
@@ -4324,14 +4220,6 @@ static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
     InterlockedIncrement(&q->dev->sched_held);
 }
 
-static PFN_vkd3d_fence_set_completion_callback xs_set_fence_callback;
-
-static BOOL CALLBACK xs_load_fence_callback(INIT_ONCE *once, void *param, void **context)
-{
-    xs_set_fence_callback = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
-            "vkd3d_fence_set_completion_callback");
-    return TRUE;
-}
 
 static HRESULT xs_sched_fence_completed(HANDLE cookie)
 {
@@ -4344,11 +4232,10 @@ static HRESULT xs_sched_fence_completed(HANDLE cookie)
 
 static bool xs_sched_fence_ready(struct xs_device *dev, struct xs_held *h)
 {
-    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     HRESULT hr;
 
     if (h->fence_event) return ReadAcquire(&h->fence_reached) != 0;
-    if (dev->sched_event && InitOnceExecuteOnce(&init, xs_load_fence_callback, NULL, NULL) && xs_set_fence_callback)
+    if (dev->sched_event && xs_get_fence_callback())
     {
         h->fence_event = dev->sched_event;
         hr = xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, TRUE);
@@ -5080,7 +4967,6 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
             {
                 ID3D12Device2_CreateFence(q->dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
                         &IID_ID3D12Fence, (void **)&q->sync_fence);
-                q->sync_event = CreateEventW(NULL, FALSE, FALSE, NULL);
             }
             if (XS_GETENV("XS_SUBMIT_LOG"))
             {
@@ -5108,7 +4994,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                 one = (ID3D12CommandList *)lists[i]->host_cl;
                 xs_wc_fence();
                 ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
-                if (q->sync_fence && q->sync_event)
+                if (q->sync_fence)
                 {
                     UINT64 v = ++q->sync_fence_val;
                     ID3D12CommandQueue_Signal(q->host_queue, q->sync_fence, v);
@@ -5116,8 +5002,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                     {
                         ULONGLONG t0 = GetTickCount64(), dt;
                         LONG64 ft0 = xs_ft_now();
-                        ID3D12Fence_SetEventOnCompletion(q->sync_fence, v, q->sync_event);
-                        wr = WaitForSingleObject(q->sync_event, 4000);
+                        wr = xs_wait_fence(q->sync_fence, v, 4000);
                         xs_ft_add(XS_FT_SYNC_WAIT, ft0);
                         dt = GetTickCount64() - t0;
                         if (wr == WAIT_OBJECT_0 && lists[i]->dbg_ts_count && lists[i]->dbg_ts_buf)
@@ -5251,7 +5136,8 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
             InterlockedIncrement(&g_exec_prof.sched_wait_n);
         }
     }
-    plain = !q->held_head && !q->submitting && !defer;
+    /* The immediate single-queue path carries no cross-queue fences. */
+    plain = !q->held_head && !q->submitting && !defer && !dev->async_compute_host_queue;
     for (i = 0; i < count; ++i)
     {
         if (!lists[i]) continue;
@@ -5707,6 +5593,243 @@ static HRESULT WINAPI xs_cq_ClearPageMappingsX(struct xs_cmd_queue *q, UINT64 d,
  * rt_<frame>_<order>_<kind>_<width>x<height>_f<host format>_p<row pitch>_s<title state>.raw
  * (kind R/D/U, P = the presented image; order = first use in the frame). runtime/tools/rtdump_png.py turns a
  * directory of these into pictures. */
+struct xs_dump_item
+{
+    ID3D12Resource *buf;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT rows;
+    UINT64 total, buf_off, va;
+    struct xs_resource *res;
+    char kind;
+    bool is_buf, reusable;
+    UINT32 seq;
+    D3D12_RESOURCE_STATES st;
+};
+
+struct xs_dump_job
+{
+    ID3D12CommandAllocator *alloc;
+    ID3D12GraphicsCommandList *list;
+    ID3D12Fence *fence;
+    struct xs_dump_item *items;
+    UINT64 frame;
+    LONG count, requested;
+    bool pair_end;
+};
+
+struct xs_dump_writer
+{
+    SRWLOCK lock;
+    PTP_WORK work;
+    struct xs_dump_job jobs[4]; /* two trigger pairs, in submission order */
+    struct
+    {
+        ID3D12Resource *buf;
+        UINT64 bytes;
+    } idle[2];
+    unsigned int head, pending;
+    bool failed;
+    LONG result;
+    LONG64 close_deadline;
+};
+
+/* Private to this queue and device. An idle buffer is in COPY_DEST, with
+ * both the GPU copy and the worker's CPU read finished. Never hand off
+ * padding from an earlier image or retain more than one pair of spares. */
+static ID3D12Resource *xs_dump_take_buffer(struct xs_dump_writer *writer, UINT64 bytes)
+{
+    ID3D12Resource *buf = NULL;
+    unsigned int i;
+
+    if (!writer) return NULL;
+    AcquireSRWLockExclusive(&writer->lock);
+    for (i = 0; i < ARRAY_SIZE(writer->idle); ++i)
+        if (writer->idle[i].buf && writer->idle[i].bytes == bytes)
+        {
+            buf = writer->idle[i].buf;
+            writer->idle[i].buf = NULL;
+            break;
+        }
+    ReleaseSRWLockExclusive(&writer->lock);
+    return buf;
+}
+
+static void xs_dump_return_buffer(struct xs_dump_writer *writer, struct xs_dump_item *item)
+{
+    unsigned int i;
+
+    AcquireSRWLockExclusive(&writer->lock);
+    for (i = 0; i < ARRAY_SIZE(writer->idle); ++i)
+        if (!writer->idle[i].buf || writer->idle[i].bytes != item->total)
+        {
+            ID3D12Resource *old = writer->idle[i].buf;
+
+            writer->idle[i].buf = item->buf;
+            writer->idle[i].bytes = item->total;
+            item->buf = old;
+            break;
+        }
+    ReleaseSRWLockExclusive(&writer->lock);
+}
+
+static void xs_dump_job_release(struct xs_dump_job *job)
+{
+    LONG i;
+
+    for (i = 0; i < job->count; ++i)
+    {
+        if (job->items[i].buf) ID3D12Resource_Release(job->items[i].buf);
+        IUnknown_Release((IUnknown *)job->items[i].res);
+    }
+    ID3D12Fence_Release(job->fence);
+    ID3D12GraphicsCommandList_Release(job->list);
+    ID3D12CommandAllocator_Release(job->alloc);
+    HeapFree(GetProcessHeap(), 0, job->items);
+}
+
+static bool xs_dump_complete(struct xs_dump_job *job, struct xs_dump_writer *writer)
+{
+    const char *dir = XS_GETENV("XS_DUMP_DIR");
+    ULONGLONG start = GetTickCount64();
+    LONG i, written = 0;
+    UINT64 completed;
+
+    /* Only the readback worker polls for player captures. No outstanding
+     * fence event can outlive a timed-out wait and be reused for another job. */
+    while (!(completed = ID3D12Fence_GetCompletedValue(job->fence)))
+    {
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG deadline = writer ? ReadAcquire64(&writer->close_deadline) : start + 180000;
+
+        if (deadline && now >= deadline) break;
+        Sleep(now - start < 5000 ? 2 : 100);
+    }
+    if (completed == 1)
+    {
+        for (i = 0; i < job->count; ++i)
+        {
+            struct xs_dump_item *t = &job->items[i];
+            char path[MAX_PATH];
+            void *p = NULL;
+            HANDLE f;
+            DWORD done;
+            if (t->is_buf)
+                snprintf(path, sizeof(path), "%s%sbuf_%05I64u_%04u_%I64x_%I64u.raw", dir ? dir : "", dir ? "\\" : "",
+                        job->frame, t->seq, t->va, t->total);
+            else
+                snprintf(path, sizeof(path), "%s%srt_%05I64u_%04u_%c_%ux%u_f%u_p%u_s%x.raw", dir ? dir : "", dir ? "\\" : "",
+                        job->frame, t->seq, t->kind, t->fp.Footprint.Width, t->fp.Footprint.Height,
+                        (UINT)t->fp.Footprint.Format, t->fp.Footprint.RowPitch, (UINT)t->st);
+            WARN("DUMP_FILE f=%I64u order=%04u kind=%c res=%p va=%#I64x %I64ux%u fmt=%u flags=%#x state=%#x depth=%u\n", job->frame,
+                    t->seq, t->kind, t->res, t->va, t->res->desc.Width, t->res->desc.Height, (UINT)t->res->desc.Format,
+                    (UINT)t->res->desc.Flags, (UINT)t->st, t->is_buf ? 0u : (UINT)t->fp.Footprint.Depth);
+            if (FAILED(ID3D12Resource_Map(t->buf, 0, NULL, &p)) || !p) continue;
+            f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE)
+            {
+                bool saved;
+                if (t->is_buf) saved = t->total <= MAXDWORD && WriteFile(f, p, (DWORD)t->total, &done, NULL)
+                        && done == t->total;
+                else
+                {
+                    /* a volume is written whole, slice after slice (rows x pitch bytes each, see "depth=" of its
+                     * DUMP_FILE line): tools that only know 2D read the first slice as before */
+                    UINT64 bytes = (UINT64)t->fp.Footprint.RowPitch * t->rows;
+                    if (t->fp.Footprint.Depth > 1)
+                    {
+                        bytes *= t->fp.Footprint.Depth;
+                        if (bytes > t->total) bytes = t->total;
+                    }
+                    saved = bytes <= MAXDWORD && WriteFile(f, (const BYTE *)p + t->fp.Offset, (DWORD)bytes, &done, NULL)
+                            && done == bytes;
+                }
+                CloseHandle(f);
+                if (saved) ++written;
+            }
+            ID3D12Resource_Unmap(t->buf, 0, NULL);
+            if (writer && t->reusable) xs_dump_return_buffer(writer, t);
+        }
+    }
+    else
+        WARN("Readback for frame %I64u did not complete, fence %#I64x.\n", job->frame, completed);
+    WARN("DUMP_TARGETS f=%I64u: %ld of %ld textures written to %s\n", job->frame,
+            (long)written, (long)job->requested, dir ? dir : ".");
+    /* A stalled queue may still access every resource in the batch.
+     * As with the swapchain, never recycle it without retirement evidence. */
+    if (completed) xs_dump_job_release(job);
+    return written == job->requested;
+}
+
+/* The presenter is the only producer. A single worker owns the head
+ * until its file is closed, including across two rapid F7 presses. */
+static void CALLBACK xs_dump_worker(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_dump_writer *writer = context;
+    bool saved;
+
+    for (;;)
+    {
+        saved = xs_dump_complete(&writer->jobs[writer->head], writer);
+        AcquireSRWLockExclusive(&writer->lock);
+        writer->failed |= !saved;
+        if (writer->jobs[writer->head].pair_end)
+        {
+            InterlockedExchange(&writer->result, writer->failed ? -1 : 1);
+            writer->failed = false;
+        }
+        writer->head = (writer->head + 1) % ARRAY_SIZE(writer->jobs);
+        if (!--writer->pending)
+        {
+            ReleaseSRWLockExclusive(&writer->lock);
+            break;
+        }
+        ReleaseSRWLockExclusive(&writer->lock);
+    }
+}
+
+static void xs_dump_writer_destroy(struct xs_dump_writer *writer)
+{
+    unsigned int i;
+
+    if (!writer) return;
+    WriteRelease64(&writer->close_deadline, GetTickCount64() + 5000);
+    WaitForThreadpoolWorkCallbacks(writer->work, FALSE);
+    CloseThreadpoolWork(writer->work);
+    for (i = 0; i < ARRAY_SIZE(writer->idle); ++i)
+        if (writer->idle[i].buf) ID3D12Resource_Release(writer->idle[i].buf);
+    free(writer);
+}
+
+static bool xs_dump_enqueue(struct xs_cmd_queue *q, const struct xs_dump_job *job)
+{
+    struct xs_dump_writer *writer = q->dump_writer;
+    bool start;
+
+    if (!writer)
+    {
+        if (!(writer = calloc(1, sizeof(*writer)))) return false;
+        if (!(writer->work = CreateThreadpoolWork(xs_dump_worker, writer, NULL)))
+        {
+            free(writer);
+            return false;
+        }
+        q->dump_writer = writer;
+    }
+    AcquireSRWLockExclusive(&writer->lock);
+    if (writer->pending == ARRAY_SIZE(writer->jobs))
+    {
+        ReleaseSRWLockExclusive(&writer->lock);
+        return false;
+    }
+    start = !writer->pending;
+    writer->jobs[(writer->head + writer->pending) % ARRAY_SIZE(writer->jobs)] = *job;
+    ++writer->pending;
+    WARN("DUMP_QUEUED f=%I64u\n", job->frame);
+    ReleaseSRWLockExclusive(&writer->lock);
+    if (start) SubmitThreadpoolWork(writer->work);
+    return true;
+}
+
 /* A number with a leading '+' counts frames from the first frame of the 3D world (which starts at a different frame
  * in every run): XS_DUMP_TARGETS=+3,+60,1900. */
 static bool xs_dump_frame_wanted(struct xs_cmd_queue *q, UINT64 frame)
@@ -5740,25 +5863,32 @@ static bool xs_dump_frame_wanted(struct xs_cmd_queue *q, UINT64 frame)
          * frames come in runs of 6-8 frames (about one second). */
         static WCHAR trigger[MAX_PATH];
         static int have_trigger = -1;
-        static UINT64 second;
 
         if (have_trigger < 0)
         {
             const char *e = XS_GETENV("XS_DUMP_TRIGGER");
             have_trigger = e && MultiByteToWideChar(CP_ACP, 0, e, -1, trigger, ARRAY_SIZE(trigger)) > 0;
         }
-        if (second && frame == second)
+        if (q->dump_pair_end && frame == q->dump_pair_end) return true;
+        if (!have_trigger || GetFileAttributesW(trigger) == INVALID_FILE_ATTRIBUTES) return false;
+        /* Leave a new request on disk until both images fit. */
+        if (q->dump_writer)
         {
-            second = 0;
-            return true;
+            struct xs_dump_writer *writer = q->dump_writer;
+            bool full;
+
+            AcquireSRWLockShared(&writer->lock);
+            full = writer->pending > ARRAY_SIZE(writer->jobs) - 2;
+            ReleaseSRWLockShared(&writer->lock);
+            if (full) return false;
         }
-        if (have_trigger && GetFileAttributesW(trigger) != INVALID_FILE_ATTRIBUTES && DeleteFileW(trigger))
+        if (DeleteFileW(trigger))
         {
             if (XS_GETENV("XS_CAPTURE_LAYER") && !q->capture_frame) q->capture_frame = frame;
             q->capture_notice = "CAPTURING";
             q->capture_notice_until = GetTickCount64() + 5000;
             WARN("DUMP_TRIGGER at frame %I64u\n", frame);
-            second = frame + 1;
+            q->dump_pair_end = frame + 1;
             return true;
         }
     }
@@ -5792,24 +5922,27 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
     ReleaseSRWLockExclusive(&dev->dump_set_lock);
 }
 
-static bool xs_dump_targets(struct xs_cmd_queue *q)
+static bool xs_dump_targets(struct xs_cmd_queue *q, bool *queued)
 {
     struct xs_device *dev = q->dev;
-    struct item { ID3D12Resource *buf; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp; UINT rows; UINT64 total, buf_off, va;
-            struct xs_resource *res; char kind; bool is_buf; UINT32 seq; D3D12_RESOURCE_STATES st; } *it;
+    struct xs_dump_item *it;
     ID3D12CommandAllocator *alloc = NULL;
     ID3D12GraphicsCommandList *cl = NULL;
     ID3D12Fence *fence = NULL;
-    HANDLE ev;
-    const char *dir = XS_GETENV("XS_DUMP_DIR");
+    const char *async = XS_GETENV("XS_CAPTURE_ASYNC");
     const char *region = XS_GETENV("XS_DUMP_RT_BOX");
     const char *present_region = XS_GETENV("XS_DUMP_PRESENT_BOX");
     bool color_taps = !!XS_GETENV("XS_DUMP_COLOR_TAPS");
     D3D12_BOX box = {0}, present_box = {0};
-    LONG i, n = dev->dump_count, k = 0, written = 0;
+    LONG i, n = dev->dump_count, k = 0;
+    bool player, reused = false;
+    LONG64 buffer_ticks = 0;
     char trailing;
 
     if (n <= 0 || !q->host_queue) return false;
+    player = n == 1 && dev->dump_kind[0] == 'P' && q->present_count <= q->dump_pair_end
+            && XS_GETENV("XS_CAPTURE_PRESENT_ONLY") && !XS_GETENV("XS_CAPTURE_LAYER")
+            && (!async || strcmp(async, "0"));
     if (present_region)
     {
         if (sscanf(present_region, "%u,%u,%u,%u%c", &present_box.left, &present_box.top,
@@ -5841,7 +5974,7 @@ static bool xs_dump_targets(struct xs_cmd_queue *q)
         D3D12_RESOURCE_DESC hd, bd;
         D3D12_TEXTURE_COPY_LOCATION dloc, sloc;
         D3D12_RESOURCE_BARRIER b;
-        struct item *t = &it[k];
+        struct xs_dump_item *t = &it[k];
         UINT64 rowsize = 0;
         D3D12_BOX center;
         const D3D12_BOX *crop = dev->dump_kind[i] == 'P' && present_region ? &present_box : region ? &box : NULL;
@@ -5923,8 +6056,18 @@ static bool xs_dump_targets(struct xs_cmd_queue *q)
         bd.Width = t->total;
         bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
-                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&t->buf)) || !t->buf) continue;
+        if (player)
+        {
+            buffer_ticks = xs_ft_now();
+            t->reusable = !t->is_buf && !t->fp.Offset && t->fp.Footprint.Depth == 1
+                    && t->fp.Footprint.RowPitch == rowsize && t->total == rowsize * t->rows
+                    && t->total <= (64ull << 20);
+            if (t->reusable) t->buf = xs_dump_take_buffer(q->dump_writer, t->total);
+            reused = !!t->buf;
+        }
+        if (!t->buf && (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&t->buf)) || !t->buf)) continue;
+        if (player) buffer_ticks = xs_ft_now() - buffer_ticks;
         t->res = res;
         t->kind = dev->dump_kind[i];
         t->seq = dev->dump_seq[i];
@@ -5960,66 +6103,40 @@ static bool xs_dump_targets(struct xs_cmd_queue *q)
     if (SUCCEEDED(ID3D12GraphicsCommandList_Close(cl)) && k)
     {
         ID3D12CommandList *one = (ID3D12CommandList *)cl;
+        struct xs_dump_job job = {alloc, cl, fence, it, q->present_count, k, n,
+                q->present_count == q->dump_pair_end};
+        HRESULT hr;
+
+        /* Keep the source allocation alive even if the title releases it
+         * immediately after PresentX. The job owns all of the host objects. */
+        for (i = 0; i < k; ++i) IUnknown_AddRef((IUnknown *)it[i].res);
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
-        ID3D12CommandQueue_Signal(q->host_queue, fence, 1);
+        hr = ID3D12CommandQueue_Signal(q->host_queue, fence, 1);
         LeaveCriticalSection(&dev->submit_lock);
-        if ((ev = CreateEventW(NULL, FALSE, FALSE, NULL)))
+        if (FAILED(hr))
         {
-            if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, ev))) WaitForSingleObject(ev, 180000);
-            CloseHandle(ev);
+            WARN("Failed to signal frame %I64u readback, hr %#lx.\n", job.frame, (long)hr);
+            if (FAILED(ID3D12Device2_GetDeviceRemovedReason(dev->host_dev))) xs_dump_job_release(&job);
+            return false;
         }
-        for (i = 0; i < k && ID3D12Fence_GetCompletedValue(fence) >= 1; ++i)
+        if (player)
+            WARN("DUMP_BUFFER f=%I64u bytes=%I64u reused=%u ticks=%I64d\n",
+                    job.frame, it->total, reused, buffer_ticks);
+        if (player && xs_dump_enqueue(q, &job))
         {
-            struct item *t = &it[i];
-            char path[MAX_PATH];
-            void *p = NULL;
-            HANDLE f;
-            DWORD done;
-            if (t->is_buf)
-                snprintf(path, sizeof(path), "%s%sbuf_%05I64u_%04u_%I64x_%I64u.raw", dir ? dir : "", dir ? "\\" : "",
-                        q->present_count, t->seq, t->va, t->total);
-            else
-                snprintf(path, sizeof(path), "%s%srt_%05I64u_%04u_%c_%ux%u_f%u_p%u_s%x.raw", dir ? dir : "", dir ? "\\" : "",
-                        q->present_count, t->seq, t->kind, t->fp.Footprint.Width, t->fp.Footprint.Height,
-                        (UINT)t->fp.Footprint.Format, t->fp.Footprint.RowPitch, (UINT)t->st);
-            WARN("DUMP_FILE f=%I64u order=%04u kind=%c res=%p va=%#I64x %I64ux%u fmt=%u flags=%#x state=%#x depth=%u\n", q->present_count,
-                    t->seq, t->kind, t->res, t->va, t->res->desc.Width, t->res->desc.Height, (UINT)t->res->desc.Format,
-                    (UINT)t->res->desc.Flags, (UINT)t->st, t->is_buf ? 0u : (UINT)t->fp.Footprint.Depth);
-            if (FAILED(ID3D12Resource_Map(t->buf, 0, NULL, &p)) || !p) continue;
-            f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-            if (f != INVALID_HANDLE_VALUE)
-            {
-                bool saved;
-                if (t->is_buf) saved = t->total <= MAXDWORD && WriteFile(f, p, (DWORD)t->total, &done, NULL)
-                        && done == t->total;
-                else
-                {
-                    /* a volume is written whole, slice after slice (rows x pitch bytes each, see "depth=" of its
-                     * DUMP_FILE line): tools that only know 2D read the first slice as before */
-                    UINT64 bytes = (UINT64)t->fp.Footprint.RowPitch * t->rows;
-                    if (t->fp.Footprint.Depth > 1)
-                    {
-                        bytes *= t->fp.Footprint.Depth;
-                        if (bytes > t->total) bytes = t->total;
-                    }
-                    saved = bytes <= MAXDWORD && WriteFile(f, (const BYTE *)p + t->fp.Offset, (DWORD)bytes, &done, NULL)
-                            && done == bytes;
-                }
-                CloseHandle(f);
-                if (saved) ++written;
-            }
-            ID3D12Resource_Unmap(t->buf, 0, NULL);
+            *queued = true;
+            return true;
         }
+        return xs_dump_complete(&job, NULL);
     }
-    else LeaveCriticalSection(&dev->submit_lock);
-    WARN("DUMP_TARGETS f=%I64u: %ld of %ld textures written to %s\n", q->present_count, (long)written, (long)n, dir ? dir : ".");
+    LeaveCriticalSection(&dev->submit_lock);
 done:
     for (i = 0; i < k; ++i) if (it[i].buf) ID3D12Resource_Release(it[i].buf);
     if (fence) ID3D12Fence_Release(fence);
     if (cl) ID3D12GraphicsCommandList_Release(cl);
     if (alloc) ID3D12CommandAllocator_Release(alloc);
     HeapFree(GetProcessHeap(), 0, it);
-    return written == n;
+    return false;
 }
 
 /* ---- XS_PSO_OVERLAY=1 (debug) -----------------------------------------------------------------------------------
@@ -6384,8 +6501,8 @@ static void xs_cq_exec_present_from_sched(struct xs_cmd_queue *q, struct xs_held
     struct xs_present_slot *slot;
     ID3D12Resource *bb;
 
-    if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync_val && q->host_queue)
-        ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync_val);
+    if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync.submitted && q->host_queue)
+        ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync.submitted);
 
     EnterCriticalSection(&q->sc_lock);
     if (q->swapchain && src && src->host_res && q->sc_width == h->present_w
@@ -6449,8 +6566,18 @@ static void xs_cq_wait_async_present(struct xs_cmd_queue *q, LONG64 target_seq)
     if (waited) xs_ft_add(XS_FT_PRESENT_PUMP, ft0);
 }
 
+/* Keep the synchronous PresentX sections on the queue timestamp clock.
+ * Emit one record after releasing both locks. An absent section stays zero. */
+struct xs_present_timing
+{
+    LONG64 pump_start, acquired, pump_end;
+    LONG64 swap_start, swap_end;
+    LONG64 limit_start, limit_end;
+};
+
 static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
-        const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
+        const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params,
+        struct xs_present_timing *timing)
 {
     struct xs_resource *src = NULL;
     struct xs_present_slot *slot;
@@ -6539,7 +6666,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
             xs_cq_wait_async_present(q, q->present_enq_seq);
         pfv = __atomic_load_n(&q->present_fence_val, __ATOMIC_ACQUIRE);
         if (max_inflight && pfv > max_inflight)
-            wait_queue_fence(q->present_fence, pfv - max_inflight, q->present_event);
+            wait_queue_fence(q->present_fence, pfv - max_inflight);
 
         ph = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ph));
         if (ph)
@@ -6587,27 +6714,42 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         /* the frame is over: flush deferred lists on all queues and drain this queue in ONE shared sync */
         InterlockedIncrement(&q->dev->present_waiting);
         EnterCriticalSection(&q->dev->submit_lock);
+        if (timing) timing->acquired = xs_ft_now();
         InterlockedDecrement(&q->dev->present_waiting);
         xs_sched_pump(q->dev, 0, q, xs_coalesce_ms() != 0);
-        if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync_val && q->host_queue)
-            ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync_val);
+        if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync.submitted && q->host_queue)
+            ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync.submitted);
         LeaveCriticalSection(&q->dev->submit_lock);
+        if (timing)
+        {
+            timing->pump_start = pump_t0;
+            timing->pump_end = xs_ft_now();
+        }
         xs_ft_add(XS_FT_PRESENT_PUMP, pump_t0);
     }
     if (q->dev && (q->dev->dump_collect || XS_GETENV("XS_DUMP_TARGETS")))
     {
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
+        if (q->dump_writer && q->present_count > q->dump_pair_end && ReadAcquire(&q->dump_writer->result))
+        {
+            LONG result = InterlockedExchange(&q->dump_writer->result, 0);
+
+            q->capture_notice = result > 0 ? "FRAME SAVED" : "FRAME FAILED";
+            q->capture_notice_until = GetTickCount64() + 5000;
+        }
         if (q->dev->dump_owner == q)
         {
+            bool queued = false;
+
             if (plane_count && planes && planes[0].ResourceCount && planes[0].ppResources)
                 xs_dump_note_target(q->dev, planes[0].ppResources[0], 'P', true);
             xs_dump_end_collection(q->dev);
-            if (!xs_dump_targets(q))
+            if (!xs_dump_targets(q, &queued))
             {
                 q->capture_notice = "FRAME FAILED";
                 q->capture_notice_until = GetTickCount64() + 5000;
             }
-            else if (!XS_GETENV("XS_CAPTURE_LAYER") && XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
+            else if (!queued && !XS_GETENV("XS_CAPTURE_LAYER") && XS_GETENV("XS_CAPTURE_PRESENT_ONLY"))
             {
                 q->capture_notice = "FRAME SAVED";
                 q->capture_notice_until = GetTickCount64() + 5000;
@@ -6682,7 +6824,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if (direct_present && plane_count == 1 && planes[0].ResourceCount == 1
             && (present_source = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIPresentSource")))
     {
-        if (!wait_queue_fence(q->present_fence, slot->fence_value, q->present_event)) goto done;
+        if (!wait_queue_fence(q->present_fence, slot->fence_value)) goto done;
         if (SUCCEEDED(hr = present_source(q->swapchain, sync_interval, src->host_res, src->current_state)))
         {
             mark_present_source_locked(q, slot, src);
@@ -6710,6 +6852,11 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
         mark_present_source_locked(q, slot, src);
         xs_dlssg_post_present(q);
+        if (timing)
+        {
+            timing->swap_start = swap_t0;
+            timing->swap_end = xs_ft_now();
+        }
         xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
         presented_val = slot->fence_value;
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
@@ -6721,7 +6868,11 @@ done:
     {
         UINT max_inflight = xs_max_inflight();
         if (max_inflight && presented_val > max_inflight)
-            wait_queue_fence(q->present_fence, presented_val - max_inflight, q->present_event);
+        {
+            if (timing) timing->limit_start = xs_ft_now();
+            wait_queue_fence(q->present_fence, presented_val - max_inflight);
+            if (timing) timing->limit_end = xs_ft_now();
+        }
     }
     LeaveCriticalSection(&q->sc_lock);
 
@@ -6735,6 +6886,8 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
 {
     LONG64 ft0 = xs_ft_now();
+    struct xs_present_timing timing = {0};
+    bool trace = xs_upload_intervals_enabled();
     HRESULT hr;
 
     if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
@@ -6742,7 +6895,7 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         xs_device_poison_fences_on_removal(q->dev);
         return DXGI_ERROR_DEVICE_REMOVED;
     }
-    hr = xs_cq_present_inner(q, plane_count, planes, params);
+    hr = xs_cq_present_inner(q, plane_count, planes, params, trace ? &timing : NULL);
     if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
     {
         xs_device_poison_fences_on_removal(q->dev);
@@ -6750,6 +6903,10 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     }
     if (q->dev) xs_desc_publish_pending_textures(q->dev);
     xs_ft_add(XS_FT_PRESENT, ft0);
+    if (trace)
+        WARN("PRESENT_QPC f=%I64u begin=%I64d pump=%I64d,%I64d,%I64d swap=%I64d,%I64d limit=%I64d,%I64d end=%I64d\n",
+                q->present_count, ft0, timing.pump_start, timing.acquired, timing.pump_end,
+                timing.swap_start, timing.swap_end, timing.limit_start, timing.limit_end, xs_ft_now());
     xs_frame_stat(q);
     if (q->dev)
     {
@@ -6946,7 +7103,9 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
 
     if (xs_single_queue_mode() && host_desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
     {
-        bool want_async_cmp = (desc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) && xs_async_compute_q_enabled();
+        const char *mode = XS_GETENV("XS_ASYNC_COMPUTE_Q");
+        bool want_async_cmp = desc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+                && (!mode || strcmp(mode, "0")) && xs_waits_enabled();
         hr = S_OK;
         EnterCriticalSection(&dev->sched_lock);
         if (want_async_cmp)
@@ -6954,11 +7113,23 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
             if (!dev->async_compute_host_queue)
             {
                 HRESULT (CDECL *create_async_q)(ID3D12Device *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
-                HMODULE w3d = GetModuleHandleW(L"wined3d.dll");
-                create_async_q = w3d ? (void *)GetProcAddress(w3d, "vkd3d_create_async_direct_queue") : NULL;
-                if (create_async_q)
-                    hr = create_async_q(dev->host_dev0, &host_desc, &IID_ID3D12CommandQueue,
+                bool paired = mode && !strcmp(mode, "paired");
+
+                /* The bundled backend puts ordinary DIRECT queues on the
+                 * primary VkQueue. Preserve separate logical queues, wait
+                 * streams and completion fences even on a single engine. */
+                if (paired)
+                    hr = ID3D12Device2_CreateCommandQueue(dev->host_dev, &host_desc, &IID_ID3D12CommandQueue,
                             (void **)&dev->async_compute_host_queue);
+                else
+                {
+                    HMODULE w3d = GetModuleHandleW(L"wined3d.dll");
+
+                    create_async_q = w3d ? (void *)GetProcAddress(w3d, "vkd3d_create_async_direct_queue") : NULL;
+                    if (create_async_q)
+                        hr = create_async_q(dev->host_dev0, &host_desc, &IID_ID3D12CommandQueue,
+                                (void **)&dev->async_compute_host_queue);
+                }
                 if (SUCCEEDED(hr) && dev->async_compute_host_queue)
                 {
                     if (!dev->gfx_sync_fence)
@@ -6967,7 +7138,15 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
                     if (!dev->cmp_sync_fence)
                         ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
                                 &IID_ID3D12Fence, (void **)&dev->cmp_sync_fence);
-                    WARN("ASYNC_COMPUTE_Q enabled: q1..q4 compute queues use dedicated 2nd Direct-family VkQueue\n");
+                    if (!dev->gfx_sync_fence || !dev->cmp_sync_fence)
+                    {
+                        WARN("No cross-queue fences, using the shared graphics queue.\n");
+                        ID3D12CommandQueue_Release(dev->async_compute_host_queue);
+                        dev->async_compute_host_queue = NULL;
+                    }
+                    else
+                        WARN("ASYNC_COMPUTE_Q enabled: compute uses a separate DIRECT queue (%s)\n",
+                                paired ? "paired on primary VkQueue" : "second VkQueue when available");
                 }
             }
             if (SUCCEEDED(hr) && dev->async_compute_host_queue)

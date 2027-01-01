@@ -585,6 +585,7 @@ static bool xs_update_placed_watch_order(struct xs_device *dev, struct xs_resour
     if (count < XS_PLACED_WATCH_SORT_MIN + !add || (add && count == dev->wbuf_cap))
         return false;
 
+    dev->wbuf_private_count = 0;
     /* O(1) append / swap-with-last keeps untouched indices stable so creating or
      * freeing one placed buffer invalidates only 1-2 watch groups instead of
      * shifting thousands of entries and blowing away plan->prepared. */
@@ -7399,6 +7400,7 @@ static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recordi
         }
         snapshot = gather;
     }
+    res->uav_shadow_pristine = false;
     /* In dword mode, write only changed dword spans into WC chunk->ptr instead of copying unchanged bytes. */
     if (!dword_mode && snapshot != chunk->ptr + aligned)
         memcpy(chunk->ptr + aligned, snapshot, (SIZE_T)batch->size);
@@ -7774,7 +7776,14 @@ struct xs_ww_diff_worker
 {
     BYTE *snap;
     struct xs_uav_upload_run *runs;
-    UINT32 snap_used;
+};
+
+/* Only the backing arrays survive a batch. Keep the write cursor on
+ * the callback stack so workers don't contend for one cache line. */
+struct xs_ww_diff_cursor
+{
+    BYTE *snap;
+    struct xs_uav_upload_run *runs;
     UINT32 run_used;
 };
 
@@ -7799,6 +7808,7 @@ struct xs_ww_diff_ctx
     UINT32 copy_job_count;
     UINT32 copy_job_cap;
     bool   dword_mode;
+    UINT32 worker_count;
     volatile LONG next_wid;
     volatile LONG next_slice;
     volatile LONG next_copy_job;
@@ -8193,7 +8203,7 @@ static void xs_uav_request_full_scan(struct xs_uav_full_scan_batch *batch, struc
 }
 
 #if defined(__x86_64__) && !defined(__arm64ec__)
-static inline void xs_ww_append_run(struct xs_ww_diff_worker *w, UINT32 run_first,
+static inline void xs_ww_append_run(struct xs_ww_diff_cursor *w, UINT32 run_first,
         UINT64 rstart, UINT64 rsize, UINT32 slice_snap)
 {
     if (w->run_used > run_first
@@ -8204,7 +8214,7 @@ static inline void xs_ww_append_run(struct xs_ww_diff_worker *w, UINT32 run_firs
         w->runs[w->run_used++] = (struct xs_uav_upload_run){rstart, rsize, slice_snap};
 }
 
-static bool xs_ww_diff_edge_bytes(struct xs_ww_diff_worker *w, UINT32 snap_base, UINT32 run_first,
+static bool xs_ww_diff_edge_bytes(struct xs_ww_diff_cursor *w, UINT32 snap_base, UINT32 run_first,
         UINT32 *slice_snap_io, const BYTE *cpu, const BYTE *shd, UINT64 pos, UINT64 end)
 {
     UINT32 slice_snap = *slice_snap_io;
@@ -8242,7 +8252,7 @@ static bool xs_ww_diff_edge_bytes(struct xs_ww_diff_worker *w, UINT32 snap_base,
     return true;
 }
 
-static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_diff_worker *w,
+static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_diff_cursor *w,
         UINT32 snap_base, UINT32 run_first, UINT32 *slice_snap_io,
         const BYTE *cpu, const BYTE *shd, UINT64 slice_start, UINT64 slice_end, bool dword_mode)
 {
@@ -8264,6 +8274,13 @@ static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_d
 
         if (!dword_mode)
         {
+            /* Reserve each run at its first dirty line, but keep its end in
+             * a register until the next gap. A leading partial line can
+             * already have opened a run in this slice. Snapshot bytes are
+             * packed without gaps, so only the resource offset can break it. */
+            struct xs_uav_upload_run *run = w->run_used > run_first ? &w->runs[w->run_used - 1] : NULL;
+            UINT64 run_end = run ? run->start + run->size : ~0ull;
+
             for (cur = avx_start; cur < avx_end; cur += 64)
             {
                 __m256i a0 = _mm256_loadu_si256((const __m256i *)(cpu + cur));
@@ -8278,9 +8295,17 @@ static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_d
                     return false;
                 _mm256_storeu_si256((__m256i *)(w->snap + snap_base + slice_snap), a0);
                 _mm256_storeu_si256((__m256i *)(w->snap + snap_base + slice_snap + 32), a1);
-                xs_ww_append_run(w, run_first, cur, 64u, slice_snap);
+                if (cur != run_end)
+                {
+                    if (run) run->size = run_end - run->start;
+                    run = &w->runs[w->run_used++];
+                    run->start = cur;
+                    run->offset = slice_snap;
+                }
+                run_end = cur + 64u;
                 slice_snap += 64u;
             }
+            if (run) run->size = run_end - run->start;
         }
         else
         for (cur = avx_start; cur < avx_end; cur += 64)
@@ -8335,6 +8360,36 @@ static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_d
     return true;
 }
 
+/* A read from a new anonymous page can install a shared zero page,
+ * making the first write pay for a second fault and a TLB shootdown.
+ * Compare against shared zeros until the first shadow write. This says
+ * nothing about the GPU contents. Preserve the exact dirty runs. */
+static bool xs_ww_diff_full_slice(struct xs_ww_diff_cursor *cursor, UINT32 snap_base, UINT32 run_first,
+        UINT32 *slice_snap, const struct xs_resource *res, UINT64 start, UINT64 end)
+{
+    static BYTE zeros[XS_FULL_SCAN_TASK_CHUNK];
+    const BYTE *cpu = res->cpu_ptr, *shadow = res->uav_buf_shadow;
+    UINT64 base = 0;
+    UINT32 i;
+
+    /* Only rebase whole lines, keeping the diff's alignment unchanged. */
+    if (res->uav_shadow_pristine && !(start & 63) && end - start <= sizeof(zeros))
+    {
+        base = start;
+        cpu += base;
+        shadow = zeros;
+        end -= base;
+        start = 0;
+    }
+    start += xs_uav_clean_prefix_avx2(cpu + start, shadow + start, end - start);
+    if (!xs_ww_diff_slice_avx2(cursor, snap_base, run_first, slice_snap, cpu, shadow, start, end, false))
+        return false;
+    if (base)
+        for (i = run_first; i < cursor->run_used; ++i)
+            cursor->runs[i].start += base;
+    return true;
+}
+
 static void xs_ww_commit_shadow(const struct xs_ww_diff_worker *worker, const struct xs_ww_diff_slice *slice)
 {
     BYTE *shadow = slice->res->uav_buf_shadow;
@@ -8352,6 +8407,8 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
     struct xs_ww_diff_ctx *ctx = context;
     UINT32 wid = (UINT32)(InterlockedIncrement(&ctx->next_wid) - 1);
     struct xs_ww_diff_worker *w;
+    struct xs_ww_diff_cursor cursor;
+    UINT32 snap_used = 0;
     bool dword_mode = ctx->dword_mode;
     UINT32 s;
 
@@ -8364,7 +8421,17 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
     if (!w->runs)
         w->runs = HeapAlloc(GetProcessHeap(), 0, XS_WW_WORKER_MAX_RUNS * sizeof(*w->runs));
 
-    while ((s = (UINT32)(InterlockedIncrement(&ctx->next_slice) - 1)) < ctx->slice_count)
+    cursor.snap = w->snap;
+    cursor.runs = w->runs;
+    cursor.run_used = 0;
+    /* Callbacks can start well after the submit thread has begun scanning.
+     * Leave the next full-scan slice for another callback if this snapshot
+     * cannot fit a worst-case slice. Otherwise one busy worker can overflow
+     * every remaining resource and force serial retries. The last callback
+     * must always drain the queue, including the normal overflow path. */
+    while ((!ctx->full_scans || wid + 1 == ctx->worker_count
+            || snap_used <= XS_WW_WORKER_SNAP_BYTES - XS_FULL_SCAN_TASK_CHUNK)
+            && (s = (UINT32)(InterlockedIncrement(&ctx->next_slice) - 1)) < ctx->slice_count)
     {
         struct xs_ww_diff_slice *sl = &ctx->slices[s];
         struct xs_resource *res = sl->res;
@@ -8384,24 +8451,24 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
             sl->overflow = true;
             continue;
         }
-        snap_base = w->snap_used;
-        run_first = w->run_used;
+        snap_base = snap_used;
+        run_first = cursor.run_used;
         sl->snap_base = snap_base;
         sl->run_first = run_first;
 
         __TRY
         {
             if (ctx->full_scans)
-                slice_start += xs_uav_clean_prefix_avx2((const BYTE *)res->cpu_ptr + slice_start,
-                        res->uav_buf_shadow + slice_start, slice_end - slice_start);
-            if (!xs_ww_diff_slice_avx2(w, snap_base, run_first, &slice_snap,
-                    (const BYTE *)res->cpu_ptr, res->uav_buf_shadow, slice_start, slice_end, dword_mode))
-                overflow = true;
+                overflow = !xs_ww_diff_full_slice(&cursor, snap_base, run_first, &slice_snap,
+                        res, slice_start, slice_end);
+            else
+                overflow = !xs_ww_diff_slice_avx2(&cursor, snap_base, run_first, &slice_snap,
+                        (const BYTE *)res->cpu_ptr, res->uav_buf_shadow, slice_start, slice_end, dword_mode);
         }
         __EXCEPT_CTX(xs_guest_read_fault, res)
         {
             sl->faulted = true;
-            w->run_used = run_first;
+            cursor.run_used = run_first;
             slice_snap = 0;
         }
         __ENDTRY
@@ -8409,13 +8476,13 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
         if (overflow)
         {
             sl->overflow = true;
-            w->run_used = run_first;
+            cursor.run_used = run_first;
         }
         else if (!sl->faulted)
         {
-            sl->run_count = w->run_used - run_first;
+            sl->run_count = cursor.run_used - run_first;
             sl->snap_bytes = slice_snap;
-            w->snap_used = snap_base + slice_snap;
+            snap_used = snap_base + slice_snap;
         }
     }
 }
@@ -8543,14 +8610,10 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
         ID3D12GraphicsCommandList *host_cl = NULL;
 
         wctx->dword_mode = xs_uav_dword_uploads();
+        wctx->worker_count = workers;
         wctx->next_wid = 0;
         wctx->next_slice = 0;
         wctx->copy_job_count = 0;
-        for (wi_idx = 0; wi_idx < workers; ++wi_idx)
-        {
-            wctx->workers[wi_idx].snap_used = 0;
-            wctx->workers[wi_idx].run_used = 0;
-        }
         for (wi_idx = 1; wi_idx < workers; ++wi_idx)
             SubmitThreadpoolWork(dev->ww_diff_work);
         xs_ww_diff_worker_proc(NULL, wctx, NULL);
@@ -8638,6 +8701,9 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                     s = grp_end;
                     continue;
                 }
+                /* All diff workers have joined. Revoke the zero proof before
+                 * publishing any copy jobs, including deferred WW writes. */
+                res->uav_shadow_pristine = false;
                 for (k = s; k < grp_end; ++k)
                 {
                     const struct xs_ww_diff_slice *ksl = &wctx->slices[k];
@@ -8906,6 +8972,27 @@ struct xs_watch_union
     struct xs_watched_item items[];
 };
 
+struct xs_ww_page_set
+{
+    UINT64 *pages;
+    UINT32 capacity;
+};
+
+struct xs_ww_storage
+{
+    struct xs_ww_page_set *sets;
+    UINT32 capacity;
+};
+
+static void xs_ww_free_storage(struct xs_ww_storage *storage)
+{
+    UINT32 i;
+
+    for (i = 0; i < storage->capacity; ++i)
+        if (storage->sets[i].pages) HeapFree(GetProcessHeap(), 0, storage->sets[i].pages);
+    if (storage->sets) HeapFree(GetProcessHeap(), 0, storage->sets);
+}
+
 /* The watch plan describes readable page runs. Dirty pages are collected
  * independently every submit. upload_lock protects the saved plan. */
 struct xs_watch_plan
@@ -8920,6 +9007,7 @@ struct xs_watch_plan
     struct xs_watched_item *items;
     UINT32 *pending;
     struct xs_watch_union *combined;
+    struct xs_ww_storage storage;
     struct xs_watched_item *order;
     UINT32 order_count;
     UINT32 item_count, pending_count;
@@ -8930,6 +9018,7 @@ struct xs_watch_plan
 static void xs_free_watch_plan(struct xs_watch_plan *plan)
 {
     if (!plan) return;
+    xs_ww_free_storage(&plan->storage);
     if (plan->combined) HeapFree(GetProcessHeap(), 0, plan->combined);
     if (plan->order) HeapFree(GetProcessHeap(), 0, plan->order);
     HeapFree(GetProcessHeap(), 0, plan);
@@ -9554,27 +9643,39 @@ struct xs_ww_collect
     struct gameos_watch_interval *iv; /* start/end in; first/count out, count ~0u on failure */
     UINT32 n, chunk_size;
     LONG next;
-    SRWLOCK lock;
-    UINT64 *pages;
-    UINT32 npages, cap;
+    struct xs_ww_storage temporary, *storage;
     bool journal_only, owns_intervals;
 };
 
 #define XS_WW_CHUNK 32u
 #define XS_WW_LARGE_CHUNK 64u
 
-static bool xs_ww_reserve(UINT64 **pages, UINT32 *cap, UINT32 need)
+static bool xs_ww_reserve(struct xs_ww_page_set *set, UINT32 need)
 {
     UINT64 *grown;
+    SIZE_T size;
     UINT32 n;
-    if (need <= *cap) return true;
-    n = max(need, max(*cap * 2u, 4096u));
-    grown = *pages ? HeapReAlloc(GetProcessHeap(), 0, *pages, (SIZE_T)n * sizeof(**pages))
-            : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(**pages));
+
+    if (need <= set->capacity) return true;
+    n = max(need, max(set->capacity * 2u, 256u));
+    size = (SIZE_T)n * sizeof(*grown);
+    if (size / sizeof(*grown) != n) return false;
+    grown = set->pages ? HeapReAlloc(GetProcessHeap(), 0, set->pages, size)
+            : HeapAlloc(GetProcessHeap(), 0, size);
     if (!grown) return false;
-    *pages = grown;
-    *cap = n;
+    set->pages = grown;
+    set->capacity = n;
     return true;
+}
+
+/* A chunk has a single writer until the callback join. Store page offsets
+ * relative to that chunk, including when a scan resumes mid-interval. Both
+ * consumers finish under upload_lock before the next collection starts. */
+static void **xs_ww_interval_pages(const struct xs_ww_collect *c, const struct gameos_watch_interval *iv)
+{
+    const struct xs_ww_page_set *set = &c->storage->sets[(iv - c->iv) / c->chunk_size];
+
+    return (void **)(set->pages + iv->first);
 }
 
 static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
@@ -9583,18 +9684,20 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
     static LONG journal_probe_disabled;
     struct xs_ww_collect *c = context;
     struct gameos_watch_batch batch;
-    UINT64 *local = NULL;
-    UINT32 nlocal, cap_local = 0;
     bool probe = c->journal_only && !ReadAcquire(&physical_probe_disabled);
     bool journal_probe = c->journal_only && !ReadAcquire(&journal_probe_disabled);
 
     for (;;)
     {
-        UINT32 lo = ((UINT32)InterlockedIncrement(&c->next) - 1u) * c->chunk_size, hi, i, r;
+        UINT32 chunk = (UINT32)InterlockedIncrement(&c->next) - 1u;
+        UINT32 lo, hi, i, r, nlocal = 0;
+        struct xs_ww_page_set *set;
         UINT64 cur;
-        if (lo >= c->n) break;
-        hi = min(c->n, lo + c->chunk_size);
-        nlocal = 0;
+
+        if ((UINT64)chunk * c->chunk_size >= c->n) break;
+        lo = chunk * c->chunk_size;
+        set = c->journal_only ? NULL : &c->storage->sets[chunk];
+        hi = lo + min(c->n - lo, c->chunk_size);
         for (i = lo; i < hi; ++i) c->iv[i].first = c->iv[i].count = 0;
         i = lo;
         cur = c->iv[lo].start;
@@ -9645,13 +9748,13 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
                 }
                 if (!c->journal_only && out->count)
                 {
-                    if (!xs_ww_reserve(&local, &cap_local, nlocal + out->count))
+                    if (out->count > UINT_MAX - nlocal || !xs_ww_reserve(set, nlocal + out->count))
                     {
                         dst->count = ~0u;
                         continue;
                     }
                     if (!dst->count) dst->first = nlocal;
-                    memcpy(local + nlocal, &batch.pages[out->first], (SIZE_T)out->count * sizeof(*local));
+                    memcpy(set->pages + nlocal, &batch.pages[out->first], (SIZE_T)out->count * sizeof(*set->pages));
                     nlocal += out->count;
                     dst->count += out->count;
                 }
@@ -9667,25 +9770,7 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
             }
             if (!resumed && (i += batch.completed) < hi) cur = c->iv[i].start;
         }
-
-        /* Physical writes are already journaled. Empty chunks have no
-         * page offsets to rebase and need no shared result allocation. */
-        if (c->journal_only || !nlocal) continue;
-        AcquireSRWLockExclusive(&c->lock);
-        if (!xs_ww_reserve(&c->pages, &c->cap, c->npages + nlocal))
-        {
-            for (i = lo; i < hi; ++i) c->iv[i].count = ~0u;
-        }
-        else
-        {
-            memcpy(c->pages + c->npages, local, (SIZE_T)nlocal * sizeof(*local));
-            for (i = lo; i < hi; ++i)
-                if (c->iv[i].count != ~0u) c->iv[i].first += c->npages;
-            c->npages += nlocal;
-        }
-        ReleaseSRWLockExclusive(&c->lock);
     }
-    if (local) HeapFree(GetProcessHeap(), 0, local);
 }
 
 bool xs_watch_parallel_enabled(void)
@@ -9700,15 +9785,29 @@ bool xs_watch_parallel_enabled(void)
     return enabled;
 }
 
-static void xs_ww_dispatch(struct xs_ww_collect *c, bool parallel)
+static bool xs_ww_dispatch(struct xs_ww_collect *c, bool parallel)
 {
+    struct xs_ww_storage *storage = c->storage;
     UINT32 chunks, i;
     PTP_WORK work = NULL;
 
     /* Amortize the GameOS call and VM lock on fragmented scans. Ordinary
      * scans keep smaller chunks until all workers can claim a full batch. */
     c->chunk_size = c->n >= (c->journal_only ? 256u : 512u) ? XS_WW_LARGE_CHUNK : XS_WW_CHUNK;
-    chunks = (c->n + c->chunk_size - 1) / c->chunk_size;
+    chunks = c->n / c->chunk_size + !!(c->n % c->chunk_size);
+    /* Reserve the index before resetting any write watches. Physical
+     * probes only publish to the journal and need no page storage. */
+    if (storage && chunks > storage->capacity)
+    {
+        SIZE_T size = (SIZE_T)chunks * sizeof(*storage->sets);
+        struct xs_ww_page_set *sets;
+
+        sets = storage->sets ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, storage->sets, size)
+                : HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+        if (!sets) return false;
+        storage->sets = sets;
+        storage->capacity = chunks;
+    }
     if (parallel && chunks > 1 && (work = CreateThreadpoolWork(xs_ww_collect_proc, c, NULL)))
         for (i = 1; i < min(chunks, 16u); ++i) SubmitThreadpoolWork(work);
     xs_ww_collect_proc(NULL, c, NULL);
@@ -9717,6 +9816,7 @@ static void xs_ww_dispatch(struct xs_ww_collect *c, bool parallel)
         WaitForThreadpoolWorkCallbacks(work, FALSE);
         CloseThreadpoolWork(work);
     }
+    return true;
 }
 
 bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32 count)
@@ -9725,7 +9825,7 @@ bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32
     UINT32 i;
 
     if (!c.call) return false;
-    xs_ww_dispatch(&c, xs_watch_parallel_enabled());
+    if (!xs_ww_dispatch(&c, xs_watch_parallel_enabled())) return false;
     for (i = 0; i < count; ++i)
         if (intervals[i].count == ~0u) return false;
     return true;
@@ -9733,19 +9833,19 @@ bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32
 
 /* False: collect the intervals serially. */
 static bool xs_ww_collect_all(struct xs_ww_collect *c, xs_direct_graphics_call call,
-        const struct xs_watched_item *watched, UINT32 nwatched, struct xs_watch_union *combined)
+        const struct xs_watched_item *watched, UINT32 nwatched, struct xs_watch_union *combined,
+        struct xs_watch_plan *plan)
 {
     UINT32 wi, n = 0, i;
 
     memset(c, 0, sizeof(*c));
-    InitializeSRWLock(&c->lock);
+    c->storage = plan ? &plan->storage : &c->temporary;
     c->call = call;
     if (combined)
     {
         c->iv = combined->intervals;
         c->n = combined->interval_count;
-        xs_ww_dispatch(c, true);
-        return true;
+        return xs_ww_dispatch(c, true);
     }
     for (wi = 0; wi < nwatched; ++n)
     {
@@ -9760,14 +9860,38 @@ static bool xs_ww_collect_all(struct xs_ww_collect *c, xs_direct_graphics_call c
         wi = xs_watch_interval_end(watched, nwatched, wi, &c->iv[i].end);
     }
     c->n = n;
-    xs_ww_dispatch(c, true);
-    return true;
+    if (xs_ww_dispatch(c, true)) return true;
+    HeapFree(GetProcessHeap(), 0, c->iv);
+    return false;
 }
 
 static void xs_ww_collect_free(struct xs_ww_collect *c)
 {
+    const UINT32 budget = (512u << 10) / sizeof(UINT64);
+    struct xs_ww_storage *storage = c->storage;
+    UINT64 pages = 0;
+    UINT32 i;
+
     if (c->owns_intervals) HeapFree(GetProcessHeap(), 0, c->iv);
-    if (c->pages) HeapFree(GetProcessHeap(), 0, c->pages);
+    if (storage == &c->temporary)
+    {
+        xs_ww_free_storage(storage);
+        return;
+    }
+    /* A large initial upload must not displace the small working sets of
+     * later chunks indefinitely. Trim oversized sets only under pressure. */
+    for (i = 0; i < storage->capacity; ++i) pages += storage->sets[i].capacity;
+    if (pages <= budget) return;
+    for (i = 0; i < storage->capacity; ++i)
+    {
+        struct xs_ww_page_set *set = &storage->sets[i];
+
+        if (set->capacity > budget / storage->capacity)
+        {
+            HeapFree(GetProcessHeap(), 0, set->pages);
+            *set = (struct xs_ww_page_set){0};
+        }
+    }
 }
 
 /* Sample CPU shadows before resetting write watch. Querying the PTE after the
@@ -10509,10 +10633,32 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
             for (i = 0; i < count; ++i) bufs[i]->wbuf_idx = i;
         }
         dev->wbuf_count = count;
+        dev->wbuf_private_count = 0;
         dev->wbuf_generation = generation;
         dev->wbuf_changed_groups = ~0ull;
     }
     LeaveCriticalSection(&dev->lock);
+}
+
+/* The reserved array has room for both lists. A private view belongs to
+ * the raw cache, so the active snapshot can pin its membership against
+ * the sweep under dev->lock. Keep the same list order as the AddRef path.
+ * Prepending views preserves the old suffix. An unlink or change to the
+ * placed prefix invalidates it. Page contents are checked every submit. */
+static UINT32 xs_borrow_private_watches_locked(struct xs_device *dev)
+{
+    struct xs_resource **views = dev->wbuf_cache + dev->wbuf_count;
+    UINT32 count = dev->static_upload_watch_count;
+    UINT32 kept = dev->wbuf_private_count;
+    struct xs_resource *r;
+    UINT32 i;
+
+    if (kept == count) return count;
+    if (kept) memmove(views + count - kept, views, (SIZE_T)kept * sizeof(*views));
+    for (r = dev->static_upload_watch_views, i = 0; i < count - kept; ++i, r = r->static_upload_next)
+        views[i] = r;
+    dev->wbuf_private_count = count;
+    return count;
 }
 
 /* Count the current snapshot, not historical high-water marks. Keep player
@@ -10641,7 +10787,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     slot_count = dev->static_upload_watch_count;
     if (sync_bufs) slot_count += cached_placed ? dev->wbuf_count : dev->va_count;
     if (cached_placed && dev->wbuf_count >= 64 && !dev->placed_watch_snapshot_active
-            && xs_reserve_placed_watch_cache(dev, slot_count))
+            && slot_count >= dev->wbuf_count && xs_reserve_placed_watch_cache(dev, slot_count))
     {
         /* upload_lock keeps the array private to this scan. A last COM
          * Release unlinks the VA under dev->lock and retires the wrapper
@@ -10651,7 +10797,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         cap = dev->wbuf_cap;
         dirty_flags = (bool *)(bufs + cap);
         nbufs = dev->wbuf_count;
-        memset(dirty_flags, 0, (SIZE_T)nbufs * sizeof(*dirty_flags));
+        memset(dirty_flags, 0, (SIZE_T)slot_count * sizeof(*dirty_flags));
     }
     else if (slot_count > cap)
     {
@@ -10727,7 +10873,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         if (borrowed_placed || (cached_placed && dev->wbuf_count <= cap) || rebuild_placed_cache)
             dev->placed_watch_notified = false;
     }
-    if (dev->static_upload_watch_count)
+    if (borrowed_placed)
+        nbufs += xs_borrow_private_watches_locked(dev);
+    else if (dev->static_upload_watch_count)
     {
         struct xs_resource *res;
         for (res = dev->static_upload_watch_views; res; res = res->static_upload_next)
@@ -11059,7 +11207,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 && (!use_batch || nwatched >= 128u))
         {
             LONG64 start = profile ? xs_ft_now() : 0;
-            use_pre = xs_ww_collect_all(&pre, query_ranges, items, nwatched, combined);
+            use_pre = xs_ww_collect_all(&pre, query_ranges, items, nwatched, combined, watch_plan);
             if (use_pre) use_batch = false;
             if (profile)
             {
@@ -11099,7 +11247,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 (void)piv_end;
                 if (!cnt || cnt == ~0u) continue;
                 {
-                    void **dirty_pages = (void **)&pre.pages[col->first];
+                    void **dirty_pages = xs_ww_interval_pages(&pre, col);
                     ULONG_PTR first = 0;
                     UINT32 k;
                     const DWORD gran = 4096u;
@@ -11241,7 +11389,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                     /* complete for the whole interval */
                     cnt = collected->count;
                     status = cnt == ~0u;
-                    dirty_pages = status || !cnt ? local_pages : (void **)&pre.pages[collected->first];
+                    dirty_pages = status || !cnt ? local_pages : xs_ww_interval_pages(&pre, collected);
                     capacity = (ULONG_PTR)cnt + 1;
                     collected = NULL;
                 }
@@ -11574,7 +11722,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
     for (i = 0; i < nheaps; ++i)
         xs_desc_heap_release(heaps[i]);
-    for (i = borrowed_placed && !xs_watch_count_traffic ? nplaced : 0; i < nbufs; ++i)
+    for (i = borrowed_placed && !xs_watch_count_traffic ? nbufs : 0; i < nbufs; ++i)
     {
         struct xs_resource *res = bufs[i];
         if (xs_watch_count_traffic && (res->dbg_watch_compared || res->dbg_watch_uploaded))
@@ -11585,7 +11733,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                         res->dbg_watch_compared, res->dbg_watch_uploaded, res->dbg_watch_copies);
             res->dbg_watch_compared = res->dbg_watch_uploaded = res->dbg_watch_copies = 0;
         }
-        if (i >= nplaced || (!borrowed_placed && !res->is_raw_placed))
+        if (!borrowed_placed && (i >= nplaced || !res->is_raw_placed))
             IUnknown_Release((IUnknown *)res);
     }
     xs_watch_count_traffic = false;
@@ -14518,6 +14666,14 @@ void xs_raw_reactivate(struct xs_device *dev, struct xs_resource *r)
     LeaveCriticalSection(&dev->lock);
 }
 
+/* The collector and the upload owner independently borrow disjoint lists.
+ * Test the matching owner under dev->lock, including at the final unlink. */
+static bool xs_static_upload_borrowed(const struct xs_device *dev, const struct xs_resource *r)
+{
+    return r->static_upload_prev && (r->static_upload_watch
+            ? dev->placed_watch_snapshot_active : dev->static_upload_snapshot_active);
+}
+
 /* Fast phase of cache unlink: dev->lock AND dev->raw_va_lock (exclusive) are held.
  * Removes r from the VA hash and placed list so no lookup can find it. */
 static bool xs_raw_unlink_fast_locked(struct xs_device *dev, struct xs_resource *r, UINT64 expected_use_gen)
@@ -14525,7 +14681,7 @@ static bool xs_raw_unlink_fast_locked(struct xs_device *dev, struct xs_resource 
     UINT32 i;
 
     if (__atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != expected_use_gen
-            || ReadAcquire(&r->hdr.m_RefCount) > 1)
+            || ReadAcquire(&r->hdr.m_RefCount) > 1 || xs_static_upload_borrowed(dev, r))
         return false;
     if (r->raw_hash_prev)
     {
@@ -14564,7 +14720,11 @@ static void xs_raw_unlink_lists_locked(struct xs_device *dev, struct xs_resource
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = r->static_upload_prev;
         r->static_upload_prev = NULL;
         r->static_upload_next = NULL;
-        if (r->static_upload_watch) --dev->static_upload_watch_count;
+        if (r->static_upload_watch)
+        {
+            --dev->static_upload_watch_count;
+            dev->wbuf_private_count = 0;
+        }
         else
         {
             dev->static_upload_bytes -= r->desc.Width;
@@ -15094,7 +15254,7 @@ static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_
             continue;
         }
         refs = r->hdr.m_RefCount;
-        if (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch) refs = max(refs, 2);
+        if (xs_static_upload_borrowed(dev, r)) refs = max(refs, 2);
         age = now > r->raw_touch_ms ? now - r->raw_touch_ms : 0;
         adj_idle = age >= eff_idle ? XS_RAW_IDLE_MS : 0;
         switch (xs_sweep_judge(&tab[i], refs, r->raw_idle == XS_RAW_UNNAMED, adj_idle))
@@ -15159,7 +15319,7 @@ static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_
                 || __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != use_gen
                 || ReadAcquire(&r->hdr.m_RefCount) != 1
                 || r->raw_idle != XS_RAW_UNNAMED
-                || (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch))
+                || xs_static_upload_borrowed(dev, r))
         {
             st->busy++;
             continue;
@@ -15784,6 +15944,7 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
                 r->uav_buf_shadow = VirtualAlloc(NULL, (SIZE_T)clean.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (r->uav_buf_shadow)
             {
+                r->uav_shadow_pristine = !r->uav_shadow_on_heap;
                 xs_try_enable_uav_write_watch(r);
                 InterlockedIncrement(&dev->placed_uav_buf_count);
                 r->cpu_dirty = true;
@@ -16386,6 +16547,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
     dev->static_upload_bytes = 0;
     dev->static_upload_count = 0;
     dev->static_upload_watch_count = 0;
+    dev->wbuf_private_count = 0;
     if (dev->static_upload_cache) HeapFree(GetProcessHeap(), 0, dev->static_upload_cache);
     dev->static_upload_cache = NULL;
     dev->static_upload_cache_capacity = 0;

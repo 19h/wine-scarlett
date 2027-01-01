@@ -72,7 +72,7 @@ static UINT xs_cl_guest_table_index(const struct xs_cmd_list *cl, const struct x
 /* Caller serializes the shadow with upload_lock. */
 static void xs_replace_uav_shadow(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size)
 {
-    xs_uav_invalidate_tiles(res, offset, size);
+    xs_uav_invalidate_shadow(res, offset, size);
     memcpy(res->uav_buf_shadow + offset, data, size);
 }
 
@@ -513,7 +513,7 @@ bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_uploa
                             }
                             __ENDTRY
                         }
-                        xs_uav_invalidate_tiles(xr, off, len);
+                        xs_uav_invalidate_shadow(xr, off, len);
                         memset(xr->uav_buf_shadow + off, 0, (SIZE_T)len);
                     }
                 }
@@ -600,6 +600,13 @@ static void xs_diag_cb_close(struct xs_cmd_list *cl, UINT32 reason);
 static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl);
 static void xs_flush_linear_copies(struct xs_cmd_list *cl);
 
+static inline void xs_cl_forget_uav_barrier(struct xs_cmd_list *cl)
+{
+    cl->legacy_uav_barrier = false;
+    cl->uav_barrier_sb = 0;
+    cl->uav_barrier_sa = 0;
+}
+
 /* XS_CHECKPOINTS: marker for a non-draw command (kind 'X'), so hangs between draws can be attributed */
 static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
 {
@@ -624,9 +631,7 @@ static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
             && strcmp(name, "SyncPipeX") && strcmp(name, "FlushPipelineX"))
     {
         xs_cl_flush_deferred_barriers(cl);
-        cl->uav_barrier_clean = false;
-        cl->uav_barrier_sb = 0;
-        cl->uav_barrier_sa = 0;
+        xs_cl_forget_uav_barrier(cl);
         cl->bar_seen_gfx = true;
     }
     if (!cl || !xs_checkpoints_path() || !cl->host_cl) return;
@@ -1969,9 +1974,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->hud_pso_binds = 0;
     cl->hud_barriers = 0;
     cl->hud_copies = 0;
-    cl->uav_barrier_clean = false;
-    cl->uav_barrier_sb = 0;
-    cl->uav_barrier_sa = 0;
+    xs_cl_forget_uav_barrier(cl);
     cl->defer_bar_active = false;
     cl->defer_mem_sb = 0;
     cl->defer_mem_sa = 0;
@@ -2266,7 +2269,7 @@ static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b,
         xs_cl_flush_deferred_barriers(cl);
         cl->ckpt_args[0] = a; cl->ckpt_args[1] = b; cl->ckpt_args[2] = c_arg;
         cl->part_work = true; cl->part_wait_barrier = false;
-        cl->uav_barrier_clean = false; cl->uav_barrier_sb = 0; cl->uav_barrier_sa = 0;
+        xs_cl_forget_uav_barrier(cl);
         if (kind == 'C' || (kind == 'E' && cl->cur_pso && cl->cur_pso->is_compute))
             cl->bar_seen_cmp = true;
         else
@@ -4477,7 +4480,7 @@ static void xs_apply_buffer_readback_bytes(struct xs_device *dev, UINT64 title_v
         BYTE *shd = res->uav_buf_shadow + off;
         UINT32 i = 0;
         EnterCriticalSection(&dev->upload_lock);
-        xs_uav_invalidate_tiles(res, off, bytes);
+        xs_uav_invalidate_shadow(res, off, bytes);
         for (; i + 4u <= bytes; i += 4u)
         {
             UINT32 c, s, g;
@@ -5029,6 +5032,16 @@ static inline bool xs_barrier_is_read_only_access(UINT32 access)
     return (access & write_bits) == 0;
 }
 
+/* A read followed by a different read can extend a previous write's
+ * visibility, e.g. UAV -> shader resource -> indirect argument. This
+ * also applies when the producer was recorded on a different list. */
+static inline bool xs_memory_barrier_needed(UINT32 before, UINT32 after)
+{
+    if (before == D3D12_BARRIER_ACCESS_NO_ACCESS) return !xs_barrier_is_read_only_access(after);
+    if (after == D3D12_BARRIER_ACCESS_NO_ACCESS) return !xs_barrier_is_read_only_access(before);
+    return true;
+}
+
 static inline bool xs_barrier_coalesce_enabled(void)
 {
     static int s_on = -1;
@@ -5051,13 +5064,34 @@ static inline bool xs_defer_barriers_enabled(void)
     return s_on != 0;
 }
 
-static LONG xs_defer_bar_in_cnt, xs_defer_bar_out_cnt;
+static bool xs_cl_emit_scoped_barrier(struct xs_cmd_list *cl, UINT32 sb, UINT32 sa, UINT32 ab, UINT32 aa,
+        UINT32 image_count, const struct vkd3d_enhanced_image_barrier *images)
+{
+    bool uav = !image_count && ab == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            && aa == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+    /* A shader dependency cannot cover an indirect fetch, transfer, or other
+     * access just because the stage masks match. Keep one actual UAV pair.
+     * A->B and C->D separately give no guarantee for A->D. */
+    if (uav && xs_barrier_coalesce_enabled() && !(sb & ~cl->uav_barrier_sb) && !(sa & ~cl->uav_barrier_sa))
+        return false;
+
+    xs_cl_forget_uav_barrier(cl);
+    if (FAILED(xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+            sb, sa, ab, aa, image_count, image_count ? images : NULL)))
+        return false;
+    if (uav)
+    {
+        cl->uav_barrier_sb = sb;
+        cl->uav_barrier_sa = sa;
+    }
+    return true;
+}
 
 static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl)
 {
     UINT32 sb, sa, ab, aa, img_n;
     const struct vkd3d_enhanced_image_barrier *imgs;
-    LONG out_n;
     if (!cl || !cl->defer_bar_active) return;
     sb = cl->defer_mem_sb;
     sa = cl->defer_mem_sa;
@@ -5092,26 +5126,14 @@ static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl)
             }
         }
     }
-    if (xs_barrier_coalesce_enabled() && !img_n && cl->uav_barrier_clean
-            && (sb & ~cl->uav_barrier_sb) == 0 && (sa & ~cl->uav_barrier_sa) == 0)
-        return;
-    out_n = InterlockedIncrement(&xs_defer_bar_out_cnt);
-    (void)out_n;
+    if (!xs_cl_emit_scoped_barrier(cl, sb, sa, ab, aa, img_n, imgs)) return;
     if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
     {
         InterlockedIncrement(&g_bar_diag[5]);
         xs_diag_record_bar_tuple(cl->dev, sb, sa, ab, aa, img_n);
     }
-    xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
-            sb, sa, ab, aa, img_n, img_n ? imgs : NULL);
     if (sb & (0x1u | 0x2u | 0x1000u)) cl->bar_seen_gfx = false;
     if (sb & (0x1u | 0x80u | 0x1000u)) cl->bar_seen_cmp = false;
-    if (!img_n && ((ab & 0x40000010u) != 0) && ((aa & 0x40000010u) != 0))
-    {
-        cl->uav_barrier_clean = true;
-        cl->uav_barrier_sb |= sb;
-        cl->uav_barrier_sa |= sa;
-    }
 }
 
 static void xs_cl_defer_mem_barrier(struct xs_cmd_list *cl, UINT32 sb, UINT32 sa, UINT32 ab, UINT32 aa)
@@ -5185,7 +5207,6 @@ static inline void xs_cl_emit_full_barrier(struct xs_cmd_list *cl)
 {
     if (xs_defer_barriers_enabled() && xs_enhanced_barrier_ready())
     {
-        InterlockedIncrement(&xs_defer_bar_in_cnt);
         xs_cl_defer_mem_barrier(cl, 0x1u, 0x1u, 0u, 0u);
         return;
     }
@@ -5526,10 +5547,6 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
     UINT i, out_n = 0;
     bool coalesce = xs_barrier_coalesce_enabled();
     bool emitted_global_uav = false;
-    const D3D12_RESOURCE_STATES buf_write_states =
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST |
-            D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_RENDER_TARGET |
-            D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_RESOLVE_DEST;
     dbg_bc_site(cl, 1);
 
     xs_cl_eiw_close(cl);
@@ -5550,13 +5567,8 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
                 D3D12_RESOURCE_STATES sb = b->Transition.StateBefore & 0x00ffffffu;
                 D3D12_RESOURCE_STATES sa = b->Transition.StateAfter & 0x00ffffffu;
                 if (!xr || !xr->host_res || sb == sa) continue;
-                if (coalesce && xr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                        && sb != D3D12_RESOURCE_STATE_COMMON && sa != D3D12_RESOURCE_STATE_COMMON
-                        && !(sb & buf_write_states) && !(sa & buf_write_states))
-                {
-                    xr->current_state = sa;
-                    continue;
-                }
+                /* As for enhanced barriers, a buffer state change can
+                 * publish an earlier write to another read stage. */
                 only_uav_or_noop = false;
                 break;
             }
@@ -5572,7 +5584,6 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
             {
                 UINT32 stage = (cl->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
                         || (!cl->bar_seen_gfx && cl->bar_seen_cmp)) ? 0x80u : 0x1000u;
-                InterlockedIncrement(&xs_defer_bar_in_cnt);
                 xs_cl_defer_mem_barrier(cl, stage, stage, 0x10u, 0x10u);
             }
             return 0;
@@ -5598,16 +5609,6 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
             xs_linear_transition(cl, xr, b.Transition.StateBefore, b.Transition.StateAfter,
                     !!(b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY));
             if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
-            /* Buffers have no Vulkan image layout: pure read-to-read transitions carry zero hazard. */
-            if (coalesce && xr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                    && b.Transition.StateBefore != D3D12_RESOURCE_STATE_COMMON
-                    && b.Transition.StateAfter != D3D12_RESOURCE_STATE_COMMON
-                    && !(b.Transition.StateBefore & buf_write_states)
-                    && !(b.Transition.StateAfter & buf_write_states))
-            {
-                xr->current_state = b.Transition.StateAfter;
-                continue;
-            }
             if (xr->uav_depth_twin || xr->uav_stencil_twin)
             {
                 if (out_n) { ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, out_n, hb); out_n = 0; }
@@ -5633,7 +5634,7 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
         else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
         {
             struct xs_resource *xr = (struct xs_resource *)b.UAV.pResource;
-            if (coalesce && (cl->uav_barrier_clean || emitted_global_uav))
+            if (coalesce && (cl->legacy_uav_barrier || emitted_global_uav))
                 continue;
             if (xr && (xr->uav_depth_twin || xr->uav_stencil_twin || xr->is_placed_x))
                 b.UAV.pResource = NULL;
@@ -5652,12 +5653,7 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
         }
     }
     if (out_n) ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, out_n, hb);
-    if (emitted_global_uav)
-    {
-        cl->uav_barrier_clean = true;
-        cl->uav_barrier_sb = 0xffffffffu;
-        cl->uav_barrier_sa = 0xffffffffu;
-    }
+    if (emitted_global_uav) cl->legacy_uav_barrier = true;
     if (hb != stack_b) HeapFree(GetProcessHeap(), 0, hb);
     return 0;
 }
@@ -7554,6 +7550,45 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             }
         }
 
+        /* A domain conversion must retain y and z for mixed and 3D
+         * records. Use the ordinary counted kernel, not the job kernel
+         * which forces a 1D mesh dispatch. Only append exact consecutive
+         * records at the scratch stride. Closing the batch publishes the
+         * count before execution, so no speculative records are read. */
+        if (domain && max_cnt == 1 && !cnt && !cl->cur_pso->ps.size && !cl->cur_pso->as.size
+                && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
+                && cl->dev->indirect_clamp_compute_only && !cl->dev->dump_collect
+                && !cl->dbg_bc_buf && !cl->dbg_ts_heap && xs_domain_batch_enabled()
+                && !xs_checkpoints_path() && xs_cl_indirect_read_only(cl)
+                && !(cl->dev->capture_present && (XS_GETENV("XS_CAPTURE_WATCH") || xs_pass_selected(cl->cur_pso))))
+        {
+            /* Reserve one workgroup. Each original draw still executes
+             * separately with its own graphics state and argument offset. */
+            const UINT capacity = 64;
+
+            if (cl->ei_batch.table && cl->ei_batch.kind == XS_INDIRECT_DOMAIN_MESH
+                    && cl->ei_batch.jobs < capacity && cl->ei_batch.source.resource == arg
+                    && cl->ei_batch.source.host == arg->host_res && aoff >= cl->ei_batch.source.base
+                    && aoff - cl->ei_batch.source.base == XS_INDIRECT_BATCH_STRIDE * cl->ei_batch.jobs
+                    && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            {
+                UINT64 offset = cl->ei_batch.scratch_offset + XS_INDIRECT_BATCH_STRIDE * cl->ei_batch.jobs++;
+
+                InterlockedIncrement(&cl->dev->ei_windowed);
+                xs_cl_prepare_graphics_roots(cl);
+                if (!ensure_host_pso_bound(cl)) return;
+                ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
+                        cl->indirect_scratch, offset, NULL, 0);
+                return;
+            }
+            if (xs_cl_ensure_indirect_scratch(cl, capacity * XS_INDIRECT_BATCH_STRIDE)
+                    && (table = xs_cmd_alloc_indirect_table(cl->alloc, &table_va)))
+            {
+                batch_base = aoff;
+                eff_max = cap_max = capacity;
+                clamp_stride = XS_INDIRECT_BATCH_STRIDE;
+            }
+        }
         if (!domain && cl->dev->indirect_batch_pso && max_cnt == 1 && !cnt && clamp_kind != 2u
                 && (!regular_window || cl->ei_batch.table)
                 && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
@@ -7717,7 +7752,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 }
 
-                src_base = table ? batch_base : aoff & ~255ull;
+                src_base = table && !domain ? batch_base : aoff & ~255ull;
                 dst_base = dst_off & ~255ull;
                 cnt_base = cnt && cnt_va ? (coff & ~255ull) : 0;
 
@@ -7763,7 +7798,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                             secondary.resource ? cl->dev->indirect_two_source_rs : cl->dev->indirect_clamp_rs);
                     ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl,
                             secondary.resource ? cl->dev->indirect_two_source_pso
-                                    : table ? cl->dev->indirect_batch_pso : cl->dev->indirect_clamp_pso);
+                                    : table && !domain ? cl->dev->indirect_batch_pso : cl->dev->indirect_clamp_pso);
                     ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, 0, 8, pc, 0);
                     ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, 1, arg_va + src_base);
                     ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(cl->host_cl, 2,
@@ -7829,7 +7864,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     cl->ei_batch.source = (struct xs_indirect_source){arg, arg->host_res, batch_base};
                     cl->indirect_batch_secondary = secondary;
                     cl->ei_batch.scratch_offset = dst_off;
-                    cl->ei_batch.kind = clamp_kind;
+                    cl->ei_batch.kind = pc[0];
                     eff_max = 1;
                     TRACE("Opened indirect job table for source %p at %#I64x.\n", arg, batch_base);
                     if (try_merge)
@@ -8690,8 +8725,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                 {
                     const D3D12_GLOBAL_BARRIER *gb = &groups[g].pGlobalBarriers[i];
                     if (!gb->SyncBefore || !gb->SyncAfter) continue;
-                    if (xs_barrier_is_read_only_access(gb->AccessBefore)
-                            && xs_barrier_is_read_only_access(gb->AccessAfter))
+                    if (!xs_memory_barrier_needed(gb->AccessBefore, gb->AccessAfter))
                         continue;
                     if (defer)
                     {
@@ -8713,8 +8747,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                 {
                     const D3D12_BUFFER_BARRIER *bb = &groups[g].pBufferBarriers[i];
                     if (!bb->SyncBefore || !bb->SyncAfter) continue;
-                    if (xs_barrier_is_read_only_access(bb->AccessBefore)
-                            && xs_barrier_is_read_only_access(bb->AccessAfter))
+                    if (!xs_memory_barrier_needed(bb->AccessBefore, bb->AccessAfter))
                         continue;
                     if (defer)
                     {
@@ -8865,25 +8898,12 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
         }
         if (defer)
         {
-            if (cl->defer_bar_active) InterlockedIncrement(&xs_defer_bar_in_cnt);
             if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
                 InterlockedIncrement(&g_bar_diag[cl->defer_img_n ? 4 : 3]);
             return;
         }
         if (mem_sb || mem_sa || img_n)
-        {
-            if (xs_barrier_coalesce_enabled() && !img_n && cl->uav_barrier_clean
-                    && (mem_sb & ~cl->uav_barrier_sb) == 0 && (mem_sa & ~cl->uav_barrier_sa) == 0)
-                return;
-            xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
-                    mem_sb, mem_sa, mem_ab, mem_aa, img_n, imgs);
-            if (!img_n && ((mem_ab & 0x40000010u) != 0) && ((mem_aa & 0x40000010u) != 0))
-            {
-                cl->uav_barrier_clean = true;
-                cl->uav_barrier_sb |= mem_sb;
-                cl->uav_barrier_sa |= mem_sa;
-            }
-        }
+            xs_cl_emit_scoped_barrier(cl, mem_sb, mem_sa, mem_ab, mem_aa, img_n, imgs);
         return;
     }
 
@@ -9084,7 +9104,6 @@ static void xs_cl_sync_pipe_scoped(struct xs_cmd_list *cl, UINT32 sb, UINT32 sa,
     if (!cl->host_cl) return;
     if (xs_defer_barriers_enabled() && xs_enhanced_barrier_ready())
     {
-        InterlockedIncrement(&xs_defer_bar_in_cnt);
         xs_cl_defer_mem_barrier(cl, sb, sa, ab, aa);
         return;
     }

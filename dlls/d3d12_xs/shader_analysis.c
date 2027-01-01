@@ -23,6 +23,8 @@
 #include "shader_private.h"
 #include <string.h>
 
+WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
+
 #define ANA_MAX_SGPRS 106u
 #define ANA_MAX_VGPRS 256u
 
@@ -1233,6 +1235,90 @@ static void s_mask_set_var(UINT64 s_var[2], UINT16 dst, bool wide, bool varying)
     }
 }
 
+static bool inst_reaches_other_waves(const struct xs_gfx10_inst *in);
+
+static bool inst_uses_view(const struct xs_gfx10_inst *in)
+{
+    if (in->enc == GFX10_ENC_MUBUF) return in->op != 0x71u && in->op != 0x72u; /* buffer_gl0_inv, buffer_gl1_inv */
+    return in->enc == GFX10_ENC_MTBUF || in->enc == GFX10_ENC_MIMG || in->enc == GFX10_ENC_FLAT;
+}
+
+/* A 32-bit atomic other than a compare-swap. */
+static bool inst_is_plain_atomic(const struct xs_gfx10_inst *in)
+{
+    if (in->enc == GFX10_ENC_MIMG) return in->op >= 0x0fu && in->op <= 0x1cu && in->op != 0x10u;
+    return (in->enc == GFX10_ENC_MUBUF || in->enc == GFX10_ENC_FLAT)
+            && in->op >= 0x30u && in->op <= 0x3du && in->op != 0x31u;
+}
+
+static bool inst_is_store_wait(const struct xs_gfx10_inst *in)
+{
+    return in->enc == GFX10_ENC_SOPK && in->op == 0x17u; /* s_waitcnt_vscnt */
+}
+
+static bool inst_is_barrier(const struct xs_gfx10_inst *in)
+{
+    return in->enc == GFX10_ENC_SOPP && in->op == 0x0au; /* s_barrier */
+}
+
+/* The guest's atomics and stores are in no order but where it waits for them: at s_waitcnt_vscnt, or at an s_barrier with
+ * its waits. Mark those that have a write to a view on some way to them and a use of one on some way from them. A store
+ * wait right before a barrier is left to the barrier. */
+static void mark_view_orders(const struct xs_gfx10_inst *insts, const UINT32 *bb_pcs, const UINT32 *bb_first,
+        const UINT32 *bb_end, UINT32 num_bbs, struct xs_analysis *out)
+{
+    bool *written = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2u * num_bbs * sizeof(*written));
+    bool *used = written ? written + num_bbs : NULL, changed = written != NULL;
+    UINT32 succ[2], nsucc, b, i, j;
+
+    /* WRITTEN: before the start of a block, USED: from its start on. */
+    while (changed)
+    {
+        changed = false;
+        for (b = 0; b < num_bbs; ++b)
+        {
+            bool writes = written[b], uses = used[b];
+
+            ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
+            for (i = bb_first[b]; i < bb_end[b]; ++i)
+            {
+                if (!inst_uses_view(&insts[i])) continue;
+                uses = true;
+                if (inst_reaches_other_waves(&insts[i])) writes = true;
+            }
+            for (i = 0; i < nsucc; ++i)
+            {
+                if (writes && !written[succ[i]]) written[succ[i]] = changed = true;
+                if (used[succ[i]]) uses = true;
+            }
+            if (uses && !used[b]) used[b] = changed = true;
+        }
+    }
+
+    for (b = 0; b < num_bbs; ++b)
+    {
+        bool writes = !written || written[b];
+
+        ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
+        for (i = bb_first[b]; i < bb_end[b]; ++i)
+        {
+            bool uses = !written;
+
+            if (inst_uses_view(&insts[i]) && inst_reaches_other_waves(&insts[i])) writes = true;
+            if (!writes || (!inst_is_store_wait(&insts[i]) && !inst_is_barrier(&insts[i]))) continue;
+            for (j = i + 1; j < bb_end[b] && !uses; ++j) uses = inst_uses_view(&insts[j]);
+            for (j = 0; j < nsucc && !uses; ++j) uses = used[succ[j]];
+            if (!uses) continue;
+            out->orders_views = out->uav_needs_coherent = true;
+            if (inst_is_barrier(&insts[i])) continue;
+            for (j = i + 1; j < bb_end[b] && (inst_is_store_wait(&insts[j]) || (insts[j].enc == GFX10_ENC_SOPP
+                    && (insts[j].op == 0x00u || insts[j].op == 0x0cu))); ++j) {} /* s_nop, s_waitcnt */
+            if (j == bb_end[b] || !inst_is_barrier(&insts[j])) out->inst_flags[i] |= XS_INST_ORDERS_VIEWS;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, written);
+}
+
 bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx10_inst *insts,
         UINT32 num_insts, const UINT32 *bb_pcs, const UINT32 *bb_first, const UINT32 *bb_end,
         UINT32 num_bbs, bool cs_mask_mode, bool exec_init_partial, bool ever_modifies_exec,
@@ -1245,7 +1331,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     struct ana_exec_state *ex_in = NULL, *ex_out = NULL;
     bool *ex_reached = NULL;
     UINT32 b, i, iter;
-    bool changed;
+    bool changed, guest_order;
 
     memset(out, 0, sizeof(*out));
     if (!num_insts || !num_bbs) return true;
@@ -2095,9 +2181,13 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
      * only shaders with explicit cross-invocation UAV visibility requirements need Coherent on UAVs.
      * s_barrier alone synchronizes LDS workgroup traffic and must not force L1 bypass on all UAVs. */
     out->uav_needs_coherent = false;
+    guest_order = xs_spv_feature_opt_in("XS_SPV_GUEST_ORDER");
+    if (guest_order) mark_view_orders(insts, bb_pcs, bb_first, bb_end, num_bbs, out);
     for (i = 0; i < num_insts; ++i)
     {
         const struct xs_gfx10_inst *in = &insts[i];
+        /* It is coherent by itself and says nothing about the other accesses. Its glc bit asks for the old value. */
+        if (guest_order && inst_is_plain_atomic(in)) continue;
         if ((in->enc == GFX10_ENC_MUBUF && (in->glc || ((in->raw[1] >> 22) & 1u)
                         || ((in->raw[0] >> 15) & 1u) /* dlc */
                         || in->op == 0x18u || in->op == 0x19u || in->op == 0x1au || in->op == 0x1bu
@@ -2228,19 +2318,85 @@ static bool inst_may_write_vgpr(const struct xs_gfx10_inst *in, UINT32 reg)
     return reg >= base && reg < base + 4u;
 }
 
-/* Over-approximates the SGPRs an instruction writes. */
-static bool inst_may_write_sgpr(const struct xs_gfx10_inst *in, UINT32 reg)
+/* Over-approximates the VGPRs an instruction writes: returns the first one and sets *written, 0 for none. Narrower
+ * than inst_may_write_vgpr(), for registers next to the ones a program computes with. */
+UINT32 xs_vgpr_write_range(const struct xs_gfx10_inst *in, UINT32 *written)
+{
+    UINT32 count = xs_vector_alu_wide(in) ? 2 : 1, base = in->dst;
+
+    *written = 0;
+    if (xs_vop1_no_operands(in)) return 0;
+    switch (in->enc)
+    {
+    case GFX10_ENC_VOP1:
+        if (in->op == 0x02u) return 0; /* v_readfirstlane_b32 */
+        if ((in->op >= 0x42u && in->op <= 0x48u) || in->op == 0x65u || in->op == 0x68u)
+            count = ANA_MAX_VGPRS; /* v_movrel*, v_swap_b32, v_swaprel_b32 */
+        break;
+    case GFX10_ENC_VOP2:
+    case GFX10_ENC_VOP3P:
+    case GFX10_ENC_VINTRP:
+        break;
+    case GFX10_ENC_VOP3:
+        if (in->op < 0x100u || in->op == 0x182u || in->op == 0x360u) return 0; /* compares, v_read*lane_b32 */
+        if ((in->op >= 0x1c2u && in->op <= 0x1c8u) || in->op == 0x1e5u || in->op == 0x1e8u) count = ANA_MAX_VGPRS;
+        else if (in->op == 0x175u) count = 4; /* v_mqsad_u32_u8 */
+        else if ((in->op >= 0x164u && in->op <= 0x168u) || in->op == 0x172u || in->op == 0x173u)
+            count = 2; /* v_add_f64 to v_ldexp_f64, v_qsad_pk_u16_u8, v_mqsad_pk_u16_u8 */
+        break;
+    case GFX10_ENC_MUBUF:
+    case GFX10_ENC_MTBUF:
+    case GFX10_ENC_MIMG:
+        base = GFX10_OP_VGPR0 + in->vdata;
+        count = 5; /* Four components and the texture-fail dword. A store only names what it reads. */
+        break;
+    case GFX10_ENC_DS:
+    case GFX10_ENC_FLAT:
+        count = 5;
+        break;
+    case GFX10_ENC_SOP1:
+    case GFX10_ENC_SOP2:
+    case GFX10_ENC_SOPC:
+    case GFX10_ENC_SOPK:
+    case GFX10_ENC_SOPP:
+    case GFX10_ENC_SMEM:
+    case GFX10_ENC_VOPC:
+    case GFX10_ENC_EXP:
+    case GFX10_ENC_XBOX_NOP:
+        return 0;
+    default:
+        count = ANA_MAX_VGPRS;
+        break;
+    }
+    if (count == ANA_MAX_VGPRS || base < GFX10_OP_VGPR0)
+    {
+        *written = ANA_MAX_VGPRS;
+        return 0;
+    }
+    *written = count;
+    return base - GFX10_OP_VGPR0;
+}
+
+/* Over-approximates the SGPRs an instruction writes: returns the first one and sets *written, 0 for none. A register
+ * from 106 up is no SGPR (VCC, M0, EXEC, null). wave32 tells how wide a lane mask is. */
+UINT32 xs_sgpr_write_range(const struct xs_gfx10_inst *in, bool wave32, UINT32 *written)
 {
     UINT32 base = in->dst, count = 2;
 
+    *written = 0;
     switch (in->enc)
     {
     case GFX10_ENC_SOP1:
-        if (in->op == 0x30u || in->op == 0x31u || in->op == 0x49u) return true; /* s_movreld_*, s_movrelsd_2_b32 */
+        if (in->op == 0x30u || in->op == 0x31u || in->op == 0x49u) /* s_movreld_*, s_movrelsd_2_b32 */
+        {
+            *written = ANA_MAX_SGPRS;
+            return 0;
+        }
         /* s_mov_b32 to s_brev_b32 alternate with their 64-bit forms; the counts and scans up to s_bitset0_b32
-         * return one register for either source size. */
+         * return one register for either source size. From 0x3c on come the saveexec forms with a 32-bit mask. */
         if ((in->op >= 0x03u && in->op <= 0x0bu && (in->op & 1u)) || (in->op >= 0x0du && in->op <= 0x1bu)
-                || in->op == 0x1du)
+                || in->op == 0x1du || in->op == 0x2cu || in->op == 0x2eu || in->op == 0x34u
+                || (in->op >= 0x3cu && in->op <= 0x47u)) /* also s_quadmask_b32, s_movrels_b32, s_abs_i32 */
             count = 1;
         break;
     case GFX10_ENC_SOP2:
@@ -2251,14 +2407,18 @@ static bool inst_may_write_sgpr(const struct xs_gfx10_inst *in, UINT32 reg)
             count = 1;
         break;
     case GFX10_ENC_SOPK:
+        if (in->op == 0x01u || (in->op >= 0x03u && in->op <= 0x0eu)) return 0; /* s_version, s_cmpk_* */
+        /* s_movk_i32, s_cmovk_i32, s_addk_i32, s_mulk_i32 and s_getreg_b32 */
+        if (in->op <= 0x10u || in->op == 0x12u) count = 1;
         break;
     case GFX10_ENC_SMEM:
         if (in->op <= 0x04u) count = 1u << in->op;
         else if (in->op >= 0x08u && in->op <= 0x0cu) count = 1u << (in->op - 0x08u);
+        else if (in->op == 0x20u || in->op == 0x21u) return 0; /* s_dcache_inv, s_dcache_wb */
         else count = 16;
         break;
     case GFX10_ENC_VOP1:
-        if (in->op != 0x02u) return false;
+        if (in->op != 0x02u) return 0;
         if (base >= GFX10_OP_VGPR0) base -= GFX10_OP_VGPR0;
         count = 1;
         break;
@@ -2267,10 +2427,12 @@ static bool inst_may_write_sgpr(const struct xs_gfx10_inst *in, UINT32 reg)
         {
         case 0x128u: case 0x129u: case 0x12au: case 0x16du: case 0x16eu: case 0x176u: case 0x177u:
         case 0x30fu: case 0x310u: case 0x319u: /* the forms with a carry or scale output */
-            return reg >= in->sdst && reg < in->sdst + 2u;
+            *written = wave32 ? 1 : 2;
+            return in->sdst;
         }
-        if (in->op >= 0x100u && in->op != 0x182u && in->op != 0x360u) return false;
+        if (in->op >= 0x100u && in->op != 0x182u && in->op != 0x360u) return 0;
         if (base >= GFX10_OP_VGPR0) base -= GFX10_OP_VGPR0;
+        if (in->op >= 0x100u || wave32) count = 1; /* a lane's value, or a 32-bit mask */
         break;
     case GFX10_ENC_VOPC:
         break;
@@ -2286,16 +2448,585 @@ static bool inst_may_write_sgpr(const struct xs_gfx10_inst *in, UINT32 reg)
     case GFX10_ENC_DS:
     case GFX10_ENC_EXP:
     case GFX10_ENC_XBOX_NOP:
-        return false;
+        return 0;
     default:
-        return true;
+        *written = ANA_MAX_SGPRS;
+        return 0;
     }
-    return reg >= base && reg < base + count;
+    *written = count;
+    return base;
+}
+
+static bool inst_may_write_sgpr(const struct xs_gfx10_inst *in, bool wave32, UINT32 reg)
+{
+    UINT32 count, base = xs_sgpr_write_range(in, wave32, &count);
+
+    return reg >= base && reg - base < count;
 }
 
 /* Inline integer constants 0..64 are operands 128..192, and 193 is -1. */
 #define ANA_INLINE_UINT(x) (128u + (x))
 #define ANA_INLINE_NEG1    193u
+
+/* A set of registers: the operand numbers below 128, then the 256 VGPRs. */
+#define GROUP_WORDS   6u
+#define GROUP_VGPR(v) (128u + (v))
+#define GROUP_SCC     123u /* stands for SCC; no operand has this number */
+
+/* What the waves of a compute group have in common at some point of the program. For a lane mask the bit of its first
+ * register counts. A register without a bit may have any value. */
+struct group_state
+{
+    UINT64 same[GROUP_WORDS]; /* every wave has the same value, and every lane of it in a VGPR */
+    UINT64 alike[2]; /* a lane mask that is zero in all waves, or has all lanes each wave began with */
+    UINT64 all[2];   /* a lane mask that has all those lanes */
+    bool   scc;      /* every wave has the same SCC */
+    bool   unwritten; /* the group has not written to a view yet */
+};
+
+struct group_branches
+{
+    const struct xs_gfx10_inst *insts;
+    const UINT32 *bb_first, *bb_end;
+    UINT32 num_bbs;  /* also the index of the end of the program */
+    bool wave32, cs_mask_mode, full_waves;
+    UINT32 (*succ)[2], *nsucc, *term, *ipdom;
+};
+
+static bool group_get(const UINT64 *bits, UINT32 reg)
+{
+    return (bits[reg >> 6] >> (reg & 63u)) & 1u;
+}
+
+static void group_put(UINT64 *bits, UINT32 reg, bool value)
+{
+    if (value) bits[reg >> 6] |= 1ull << (reg & 63u);
+    else bits[reg >> 6] &= ~(1ull << (reg & 63u));
+}
+
+static void group_forget(const struct group_branches *g, struct group_state *st, const UINT64 regs[GROUP_WORDS])
+{
+    UINT64 masks[2] = {regs[0], regs[1]};
+    UINT32 i;
+
+    if (!g->wave32) /* A mask is gone if its second register is. */
+    {
+        masks[0] |= regs[0] >> 1 | regs[1] << 63;
+        masks[1] |= regs[1] >> 1;
+    }
+    for (i = 0; i < GROUP_WORDS; ++i) st->same[i] &= ~regs[i];
+    for (i = 0; i < 2u; ++i)
+    {
+        st->alike[i] &= ~masks[i];
+        st->all[i] &= ~masks[i];
+    }
+    if (group_get(regs, GROUP_SCC)) st->scc = false;
+}
+
+/* The registers that an instruction may write. SCC is left out. */
+static void group_writes(const struct group_branches *g, const struct xs_gfx10_inst *in, UINT64 writes[GROUP_WORDS])
+{
+    struct xs_reg_live use, def;
+    bool writes_scc, writes_carry, writes_vgpr;
+    UINT32 base, count, vgpr, i;
+    UINT64 loads[4];
+    UINT16 carry;
+
+    memset(writes, 0, GROUP_WORDS * sizeof(*writes));
+    base = xs_sgpr_write_range(in, g->wave32, &count);
+    if (base == GFX10_OP_NULL) count = 0; /* The register behind it is EXEC. */
+    for (i = 0; i < count && base + i < 128u; ++i) group_put(writes, base + i, true);
+    base = xs_vgpr_write_range(in, &count);
+    if (in->enc == GFX10_ENC_MUBUF || in->enc == GFX10_ENC_MTBUF)
+    {
+        /* That counts five registers for any of these. A page-fault status (TFE) goes behind the data. */
+        if ((in->op >= 0x04u && in->op <= 0x07u) || (in->enc == GFX10_ENC_MTBUF && in->op >= 0x0cu)
+                || (in->enc == GFX10_ENC_MUBUF && ((in->op >= 0x18u && in->op <= 0x1fu)
+                || (in->op >= 0x84u && in->op <= 0x87u)))) count = 0; /* stores */
+        else if (!(in->raw[1] & (1u << 23)) && inst_vgpr_dest_mask(in, loads))
+        {
+            for (i = 0; i < 4u; ++i) writes[GROUP_VGPR(0) / 64u + i] = loads[i];
+            count = 0;
+        }
+    }
+    for (i = 0; i < count && base + i < ANA_MAX_VGPRS; ++i) group_put(writes, GROUP_VGPR(base + i), true);
+    inst_use_def(in, g->wave32, g->cs_mask_mode, false, &use, &def, &writes_scc, &writes_carry, &carry, &writes_vgpr, &vgpr);
+    if (def.spec & SPEC_VCC_LO) group_put(writes, GFX10_OP_VCC_LO, true);
+    if (def.spec & SPEC_VCC_HI) group_put(writes, GFX10_OP_VCC_HI, true);
+    if (inst_modifies_exec(in))
+    {
+        group_put(writes, GFX10_OP_EXEC_LO, true);
+        group_put(writes, GFX10_OP_EXEC_HI, true);
+    }
+}
+
+static bool group_src_same(const struct group_state *st, UINT16 op, bool wide)
+{
+    UINT32 reg = op >= GFX10_OP_VGPR0 ? op - GFX10_OP_VGPR0 + GROUP_VGPR(0) : op;
+
+    if (op == GFX10_OP_NULL || op == GFX10_OP_LITERAL || (op >= 128u && op <= 248u)) return true;
+    if (op == GFX10_OP_SCC) return st->scc;
+    /* EXEC has a bit of its own, the rest is unknown. */
+    if (op > GFX10_OP_NULL && (op < GFX10_OP_VGPR0 || op >= GFX10_OP_VGPR0 + ANA_MAX_VGPRS)) return false;
+    return group_get(st->same, reg) && (!wide || (reg + 1u < GROUP_WORDS * 64u && group_get(st->same, reg + 1u)));
+}
+
+/* Does an instruction compute each lane's result from nothing but that lane's operands, as inst_use_def() has them?
+ * Left out are the 64-bit ones and those of which it doesn't tell that they keep half of the old register. */
+static bool group_lane_alone(const struct xs_gfx10_inst *in)
+{
+    UINT32 op = in->op;
+
+    if (in->dpp_mode || xs_vop1_no_operands(in) || xs_vector_alu_wide(in)) return false;
+    switch (in->enc)
+    {
+    case GFX10_ENC_VOP1: /* v_mov_b32, then the 32-bit and the f16 functions */
+        return op == 0x01u || (op >= 0x05u && op <= 0x3bu) || op == 0x3fu || (op >= 0x50u && op <= 0x64u);
+    case GFX10_ENC_VOP2:
+        return op != 0x01u && !(op >= 0x28u && op <= 0x2au); /* a lane mask selects or carries in */
+    case GFX10_ENC_VOP3P:
+        return true;
+    case GFX10_ENC_VOP3:
+        if (op >= 0x100u && op < 0x140u) return op != 0x101u && !(op >= 0x128u && op <= 0x12au);
+        return (op >= 0x140u && op <= 0x15fu && op != 0x14cu) || (op >= 0x169u && op <= 0x16cu) || op == 0x178u
+                || (op >= 0x303u && op <= 0x30eu) || op == 0x311u || op == 0x314u || op == 0x340u
+                || (op >= 0x344u && op <= 0x347u) || op == 0x34bu || op == 0x351u || op == 0x354u || op == 0x357u
+                || op == 0x35eu || op == 0x35fu || (op >= 0x362u && op <= 0x364u) || op == 0x36du || op == 0x36fu
+                || op == 0x371u || op == 0x372u || op == 0x373u || op == 0x375u || op == 0x376u || op == 0x37fu;
+    default:
+        return false;
+    }
+}
+
+/* Is the operand a register that group_uses_same() covers, or a constant? EXEC is neither. */
+static bool group_src_known(UINT16 op)
+{
+    return op <= GFX10_OP_VCC_HI || op == GFX10_OP_M0 || op == GFX10_OP_NULL || (op >= 128u && op <= 248u)
+            || op == GFX10_OP_SCC || op == GFX10_OP_LITERAL
+            || (op >= GFX10_OP_VGPR0 && op < GFX10_OP_VGPR0 + ANA_MAX_VGPRS);
+}
+
+/* Is all that an instruction uses the same in every wave? EXEC is up to the caller. */
+static bool group_uses_same(const struct group_state *st, const struct xs_reg_live *use)
+{
+    UINT32 i;
+
+    for (i = 0; i < 4u; ++i) if (use->v[i] & ~st->same[GROUP_VGPR(0) / 64u + i]) return false;
+    return !(use->s[0] & ~st->same[0]) && !(use->s[1] & ~st->same[1])
+            && (!(use->spec & SPEC_SCC) || st->scc)
+            && (!(use->spec & SPEC_VCC_LO) || group_get(st->same, GFX10_OP_VCC_LO))
+            && (!(use->spec & SPEC_VCC_HI) || group_get(st->same, GFX10_OP_VCC_HI))
+            && (!(use->spec & SPEC_M0) || group_get(st->same, GFX10_OP_M0));
+}
+
+static bool group_mask_alike(const struct group_state *st, UINT16 op)
+{
+    return op == ANA_INLINE_UINT(0) || op == ANA_INLINE_NEG1 || (op < 128u && group_get(st->alike, op));
+}
+
+static bool group_mask_all(const struct group_state *st, UINT16 op)
+{
+    return op == ANA_INLINE_NEG1 || (op < 128u && group_get(st->all, op));
+}
+
+static void group_step(const struct group_branches *g, const struct xs_gfx10_inst *in, struct group_state *st)
+{
+    const UINT32 wide = g->wave32 ? 0u : 1u; /* the logic instructions come in pairs, 32 bits first */
+    bool same = false, alike = false, all = false, scc = st->scc, exec_alike = false, exec_all = false;
+    /* KNOWN: not all that an instruction may write is sure to get the new value. */
+    UINT64 writes[GROUP_WORDS], known[GROUP_WORDS] = {~0ull, ~0ull};
+    bool writes_scc, writes_carry, writes_vgpr;
+    struct xs_reg_live use, def;
+    UINT32 vgpr, i;
+    UINT16 carry;
+
+    inst_use_def(in, g->wave32, g->cs_mask_mode, true, &use, &def, &writes_scc, &writes_carry, &carry,
+            &writes_vgpr, &vgpr);
+    if (in->enc == GFX10_ENC_SOP1 || in->enc == GFX10_ENC_SOP2 || in->enc == GFX10_ENC_SOPK || in->enc == GFX10_ENC_SOPC)
+    {
+        same = !(use.spec & (SPEC_EXEC_LO | SPEC_EXEC_HI)) && group_uses_same(st, &use)
+                && (in->enc == GFX10_ENC_SOPK || (in->enc == GFX10_ENC_SOP1 && in->op == 0x1fu) /* s_getpc_b64 */
+                || group_src_known(in->src0))
+                && (in->enc == GFX10_ENC_SOPK || in->enc == GFX10_ENC_SOP1 || group_src_known(in->src1));
+        known[0] = def.s[0];
+        known[1] = def.s[1];
+        group_put(known, GFX10_OP_VCC_LO, !!(def.spec & SPEC_VCC_LO));
+        group_put(known, GFX10_OP_VCC_HI, !!(def.spec & SPEC_VCC_HI));
+        group_put(known, GFX10_OP_M0, !!(def.spec & SPEC_M0));
+        /* Other instructions than the plain moves and selects may set SCC. */
+        if (def.spec & SPEC_SCC) scc = same;
+        else if (!(in->enc == GFX10_ENC_SOP1 && in->op >= 0x03u && in->op <= 0x06u)
+                && !(in->enc == GFX10_ENC_SOP2 && (in->op == 0x0au || in->op == 0x0bu || in->op == 0x26u))
+                && !(in->enc == GFX10_ENC_SOPK && (in->op == 0x00u || in->op == 0x02u
+                || (in->op >= 0x17u && in->op <= 0x1au)))) scc = false;
+    }
+
+    switch (in->enc)
+    {
+    case GFX10_ENC_SOP1:
+        if (in->op == 0x03u + wide) /* s_mov */
+        {
+            alike = group_mask_alike(st, in->src0);
+            all = group_mask_all(st, in->src0);
+        }
+        else if (in->op == (wide ? 0x24u : 0x3cu) || in->op == (wide ? 0x25u : 0x3du)) /* s_and_saveexec, s_or_saveexec */
+        {
+            bool is_or = (in->op & 1u) != 0;
+
+            alike = group_get(st->alike, GFX10_OP_EXEC_LO);
+            all = group_get(st->all, GFX10_OP_EXEC_LO);
+            exec_all = is_or ? all || group_mask_all(st, in->src0) : all && group_mask_all(st, in->src0);
+            exec_alike = exec_all || (alike && group_mask_alike(st, in->src0));
+            same = false;
+            scc = exec_alike;
+        }
+        break;
+
+    case GFX10_ENC_SOP2:
+        if (in->op == 0x0eu + wide || in->op == 0x10u + wide) /* s_and, s_or */
+        {
+            bool all0 = group_mask_all(st, in->src0), all1 = group_mask_all(st, in->src1);
+
+            all = in->op == 0x0eu + wide ? all0 && all1 : all0 || all1;
+            alike = all || (group_mask_alike(st, in->src0) && group_mask_alike(st, in->src1));
+            if (alike) scc = true;
+        }
+        else if (g->full_waves && (in->op == 0x12u + wide || in->op == 0x14u + wide)) /* s_xor, s_andn2 */
+        {
+            alike = group_mask_alike(st, in->src0) && group_mask_alike(st, in->src1);
+            if (alike) scc = true;
+        }
+        else if (in->op == 0x0au + wide && st->scc) /* s_cselect */
+        {
+            alike = group_mask_alike(st, in->src0) && group_mask_alike(st, in->src1);
+            all = group_mask_all(st, in->src0) && group_mask_all(st, in->src1);
+        }
+        break;
+
+    case GFX10_ENC_SOPC:
+        /* s_cmp_eq and s_cmp_lg of a lane mask with zero */
+        if ((in->op == (wide ? 0x12u : 0x06u) || in->op == (wide ? 0x13u : 0x07u))
+                && ((in->src1 == ANA_INLINE_UINT(0) && group_mask_alike(st, in->src0))
+                || (in->src0 == ANA_INLINE_UINT(0) && group_mask_alike(st, in->src1)))) scc = true;
+        break;
+
+    case GFX10_ENC_SMEM:
+        /* A group that has written may have changed what some of its waves still have to read. */
+        same = (in->op <= 0x04u || (in->op >= 0x08u && in->op <= 0x0cu)) && st->unwritten && !in->glc
+                && group_src_same(st, in->sbase, true) && group_src_same(st, in->soffset, false)
+                && (in->op <= 0x04u || group_src_same(st, in->sbase + 2u, true));
+        break;
+
+    case GFX10_ENC_MUBUF:
+    case GFX10_ENC_MTBUF:
+        /* Loads of whole registers, by every lane. */
+        same = (in->op <= 0x03u || (in->enc == GFX10_ENC_MUBUF
+                && ((in->op >= 0x08u && in->op <= 0x0fu) || in->op == 0x81u || in->op == 0x83u)))
+                && st->unwritten && !in->glc && group_get(st->all, GFX10_OP_EXEC_LO)
+                && group_src_known(in->soffset) && group_uses_same(st, &use);
+        for (i = 0; i < 4u; ++i) known[GROUP_VGPR(0) / 64u + i] = def.v[i];
+        break;
+
+    case GFX10_ENC_VOPC:
+    case GFX10_ENC_VOP1:
+    case GFX10_ENC_VOP2:
+    case GFX10_ENC_VOP3:
+    case GFX10_ENC_VOP3P:
+        if ((in->enc == GFX10_ENC_VOP1 && in->op == 0x02u)
+                || (in->enc == GFX10_ENC_VOP3 && (in->op == 0x182u || in->op == 0x360u))) /* v_read(first)lane_b32 */
+        {
+            /* v_readlane_b32 may name a lane that a wave never had. */
+            same = in->src0 >= GFX10_OP_VGPR0 && group_src_same(st, in->src0, false)
+                    && (g->full_waves || in->enc == GFX10_ENC_VOP1 || in->op != 0x360u);
+            break;
+        }
+        if (in->enc != GFX10_ENC_VOPC && !(in->enc == GFX10_ENC_VOP3 && in->op < 0x100u))
+        {
+            if (in->dst < GFX10_OP_VGPR0 || in->dst >= GFX10_OP_VGPR0 + ANA_MAX_VGPRS) break;
+            same = group_lane_alone(in) && group_get(st->all, GFX10_OP_EXEC_LO)
+                    && group_uses_same(st, &use) && group_src_known(in->src0)
+                    && (in->enc == GFX10_ENC_VOP1 || group_src_known(in->src1))
+                    && (in->enc == GFX10_ENC_VOP1 || in->enc == GFX10_ENC_VOP2 || group_src_known(in->src2));
+            group_put(known, GROUP_VGPR(in->dst - GFX10_OP_VGPR0), true);
+            break;
+        }
+        {
+            /* f64, then i64 with the f64 class test, then u64. The u16 and f16 compares have numbers between them. */
+            UINT32 op = in->op & ~0x10u;
+            bool wide_src = (op >= 0x20u && op <= 0x2fu) || (op >= 0xa0u && op <= 0xa8u) || (op >= 0xe0u && op <= 0xe7u);
+
+            alike = group_get(st->alike, GFX10_OP_EXEC_LO) && !in->dpp_mode
+                    && group_src_same(st, in->src0, wide_src) && group_src_same(st, in->src1, wide_src);
+            if (!(in->op & 0x10u)) break;
+            exec_alike = alike; /* v_cmpx */
+            alike = false;
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    if (inst_uses_view(in) && inst_reaches_other_waves(in)) st->unwritten = false;
+    else if (in->enc == GFX10_ENC_SMEM && inst_reaches_other_waves(in)) st->unwritten = false;
+
+    group_writes(g, in, writes);
+    group_forget(g, st, writes);
+    for (i = 0; same && i < GROUP_WORDS; ++i) st->same[i] |= writes[i] & known[i];
+    if (in->dst < 128u && group_get(writes, in->dst))
+    {
+        group_put(st->alike, in->dst, alike);
+        group_put(st->all, in->dst, all);
+    }
+    if (exec_alike || exec_all)
+    {
+        group_put(st->alike, GFX10_OP_EXEC_LO, exec_alike);
+        group_put(st->all, GFX10_OP_EXEC_LO, exec_all);
+    }
+    st->scc = scc;
+}
+
+/* Keep what both hold, in TO. Returns whether that is less than it was. */
+static bool group_meet(struct group_state *to, const struct group_state *from)
+{
+    bool less = (to->scc && !from->scc) || (to->unwritten && !from->unwritten);
+    UINT32 i;
+
+    for (i = 0; i < GROUP_WORDS; ++i)
+    {
+        less |= (to->same[i] & ~from->same[i]) != 0;
+        to->same[i] &= from->same[i];
+    }
+    for (i = 0; i < 2u; ++i)
+    {
+        less |= (to->alike[i] & ~from->alike[i]) || (to->all[i] & ~from->all[i]);
+        to->alike[i] &= from->alike[i];
+        to->all[i] &= from->all[i];
+    }
+    to->scc = to->scc && from->scc;
+    to->unwritten = to->unwritten && from->unwritten;
+    return less;
+}
+
+/* Does every wave of the group leave block b the same way? ST is the state at its start. */
+static bool group_block_end(const struct group_branches *g, UINT32 b, struct group_state *st)
+{
+    bool wide = !g->wave32;
+    UINT32 i, op;
+
+    for (i = g->bb_first[b]; i < g->bb_end[b] && i < g->term[b]; ++i) group_step(g, &g->insts[i], st);
+    if (g->nsucc[b] < 2u) return true;
+    op = g->insts[g->term[b]].op;
+    if (op == 0x04u || op == 0x05u) return st->scc;
+    if (op == 0x06u || op == 0x07u)
+        return group_get(st->alike, GFX10_OP_VCC_LO) || group_src_same(st, GFX10_OP_VCC_LO, wide);
+    return group_get(st->alike, GFX10_OP_EXEC_LO);
+}
+
+/* The closest block that every way from b to the end of the program comes to, in g->ipdom. */
+static bool group_post_dominators(struct group_branches *g)
+{
+    UINT32 n = g->num_bbs + 1u, top = 0, count = 0, b, i, j, k, *order, *stack, *place, *first, *preds;
+    bool changed = true;
+
+    if (!(order = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (n * 6u + 1u) * sizeof(*order)))) return false;
+    stack = order + n;
+    place = stack + n;
+    first = place + n;
+    preds = first + n + 1u; /* two edges a block at most */
+
+    for (b = 0; b < g->num_bbs; ++b)
+        for (i = 0; i < g->nsucc[b]; ++i) ++first[g->succ[b][i] + 1u];
+    for (b = 0; b < n; ++b) first[b + 1u] += first[b];
+    for (b = 0; b < g->num_bbs; ++b)
+        for (i = 0; i < g->nsucc[b]; ++i) preds[first[g->succ[b][i]] + place[g->succ[b][i]]++] = b;
+    memset(place, 0, n * sizeof(*place));
+
+    /* Backwards from the end; PLACE holds the next edge to follow, then the position in the order, the end last. */
+    for (b = 0; b < n; ++b) g->ipdom[b] = ~0u;
+    stack[top++] = g->num_bbs;
+    g->ipdom[g->num_bbs] = g->num_bbs;
+    while (top)
+    {
+        b = stack[top - 1u];
+        if (first[b] + place[b] < first[b + 1u])
+        {
+            k = preds[first[b] + place[b]++];
+            if (g->ipdom[k] != ~0u) continue;
+            g->ipdom[k] = g->num_bbs;
+            stack[top++] = k;
+        }
+        else
+        {
+            order[count++] = b;
+            --top;
+        }
+    }
+    for (b = 0; b < n; ++b) g->ipdom[b] = ~0u;
+    for (i = 0; i < count; ++i) place[order[i]] = i;
+    g->ipdom[g->num_bbs] = g->num_bbs;
+
+    while (changed)
+    {
+        changed = false;
+        for (i = count - 1u; i--; )
+        {
+            UINT32 best = ~0u;
+
+            b = order[i];
+            for (j = 0; j < g->nsucc[b]; ++j)
+            {
+                k = g->succ[b][j];
+                if (g->ipdom[k] == ~0u) continue;
+                if (best == ~0u) best = k;
+                while (best != k)
+                {
+                    if (place[best] < place[k]) best = g->ipdom[best];
+                    else k = g->ipdom[k];
+                }
+            }
+            if (g->ipdom[b] == best) continue;
+            g->ipdom[b] = best;
+            changed = true;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, order);
+    return true;
+}
+
+/* Find the blocks that some waves of a compute group may run more often than others, or not at all, because the waves
+ * don't all take the same way at some branch. What a branch decides ends at the first block that both ways come to. The
+ * others are run by all waves together, so that an s_barrier in one of them is met by the whole group.
+ *
+ * All waves agree on a branch if its condition only depends on constants, the root data, the group's number and what the
+ * program reads from memory at places those give, before the group itself writes to any. (If another group wrote there
+ * meanwhile, the guest's waves would part by chance too.) */
+bool xs_find_apart_blocks(const struct xs_fssm_program *prog, const struct xs_gfx10_inst *insts, const UINT32 *bb_pcs,
+        const UINT32 *bb_first, const UINT32 *bb_end, UINT32 num_bbs, bool cs_mask_mode, bool *apart)
+{
+    UINT32 threads = (prog->cs_threads[0] ? prog->cs_threads[0] : 64u) * (prog->cs_threads[1] ? prog->cs_threads[1] : 1u)
+            * (prog->cs_threads[2] ? prog->cs_threads[2] : 1u);
+    struct group_branches g = {insts, bb_first, bb_end, num_bbs, prog->wave32, cs_mask_mode,
+            !(threads % (prog->wave32 ? 32u : 64u))};
+    UINT32 b, i, k, top, root, *ints = NULL, *stack, *mark;
+    struct group_state *at = NULL, start = {{0}};
+    UINT64 (*lost)[GROUP_WORDS] = NULL, (*writes)[GROUP_WORDS];
+    bool *split = NULL, *reached, changed = true, ok = false;
+
+    memset(apart, 0, num_bbs * sizeof(*apart));
+    ints = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (num_bbs + 1u) * 7u * sizeof(*ints));
+    at = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (num_bbs + 1u) * sizeof(*at));
+    lost = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2u * (num_bbs + 1u) * sizeof(*lost));
+    split = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2u * (num_bbs + 1u) * sizeof(*split));
+    if (!ints || !at || !lost || !split) goto done;
+    writes = lost + num_bbs + 1u;
+    reached = split + num_bbs + 1u;
+    g.succ = (void *)ints;
+    g.nsucc = ints + 2u * (num_bbs + 1u);
+    g.term = g.nsucc + num_bbs + 1u;
+    g.ipdom = g.term + num_bbs + 1u;
+    stack = g.ipdom + num_bbs + 1u;
+    mark = stack + num_bbs + 1u;
+
+    for (b = 0; b < num_bbs; ++b)
+    {
+        const struct xs_gfx10_inst *last;
+        UINT32 want = 1;
+
+        ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, g.succ[b], &g.nsucc[b], &g.term[b]);
+        last = g.term[b] < bb_end[b] ? &insts[g.term[b]] : NULL;
+        if (last && last->op >= 0x04u && last->op <= 0x09u) want = 2;
+        while (g.nsucc[b] < want) g.succ[b][g.nsucc[b]++] = num_bbs; /* past the last block, or an s_endpgm */
+        if (g.nsucc[b] == 2u && g.succ[b][0] == g.succ[b][1]) g.nsucc[b] = 1;
+        for (i = bb_first[b]; i < bb_end[b]; ++i)
+        {
+            UINT64 w[GROUP_WORDS];
+
+            group_writes(&g, &insts[i], w);
+            for (k = 0; k < GROUP_WORDS; ++k) writes[b][k] |= w[k];
+        }
+    }
+    if (!group_post_dominators(&g)) goto done;
+
+    root = ((prog->cs_rsrc2 >> 1) & 0x1fu) + ((prog->cs_rsrc2 >> 7) & 1u) + ((prog->cs_rsrc2 >> 8) & 1u)
+            + ((prog->cs_rsrc2 >> 9) & 1u);
+    for (i = 0; i < root; ++i) group_put(start.same, i, true);
+    group_put(start.alike, GFX10_OP_EXEC_LO, true);
+    group_put(start.all, GFX10_OP_EXEC_LO, true);
+    start.unwritten = true;
+
+    /* Begin with waves that agree everywhere and take back what the branches found since don't allow. */
+    while (changed)
+    {
+        bool moved = true;
+
+        memset(reached, 0, num_bbs * sizeof(*reached));
+        at[0] = start;
+        group_forget(&g, &at[0], lost[0]);
+        reached[0] = true;
+        while (moved)
+        {
+            moved = false;
+            for (b = 0; b < num_bbs; ++b)
+            {
+                struct group_state st = at[b];
+
+                if (!reached[b]) continue;
+                group_block_end(&g, b, &st);
+                for (i = 0; i < g.nsucc[b]; ++i)
+                {
+                    if ((k = g.succ[b][i]) == num_bbs) continue;
+                    if (reached[k]) moved |= group_meet(&at[k], &st);
+                    else
+                    {
+                        at[k] = st;
+                        group_forget(&g, &at[k], lost[k]);
+                        reached[k] = moved = true;
+                    }
+                }
+            }
+        }
+
+        changed = false;
+        for (b = 0; b < num_bbs; ++b)
+        {
+            UINT64 w[GROUP_WORDS] = {0, 1ull << (GROUP_SCC - 64u)};
+            struct group_state st = at[b];
+
+            if (!reached[b] || split[b] || group_block_end(&g, b, &st)) continue;
+            split[b] = changed = true;
+            TRACE("waves part behind the block at %#x.\n", bb_pcs[b]);
+            top = 0;
+            for (k = b;;)
+            {
+                for (i = 0; i < g.nsucc[k]; ++i)
+                {
+                    UINT32 to = g.succ[k][i];
+
+                    if (to == num_bbs || to == g.ipdom[b] || mark[to] == b + 1u) continue;
+                    mark[to] = b + 1u;
+                    stack[top++] = to;
+                }
+                if (!top) break;
+                k = stack[--top];
+                apart[k] = true;
+                for (i = 0; i < GROUP_WORDS; ++i) w[i] |= writes[k][i];
+            }
+            for (k = 0; k < num_bbs; ++k)
+            {
+                if (mark[k] != b + 1u && k != g.ipdom[b]) continue;
+                for (i = 0; i < GROUP_WORDS; ++i) lost[k][i] |= w[i];
+            }
+        }
+    }
+    ok = true;
+done:
+    HeapFree(GetProcessHeap(), 0, split);
+    HeapFree(GetProcessHeap(), 0, lost);
+    HeapFree(GetProcessHeap(), 0, at);
+    HeapFree(GetProcessHeap(), 0, ints);
+    return ok;
+}
 
 bool xs_mesh_waves_independent(const struct xs_gfx10_inst *insts, UINT32 num_insts, UINT32 second_block_pc,
         UINT32 alloc, UINT32 last_dummy, bool wave32)
@@ -2350,7 +3081,7 @@ bool xs_mesh_waves_independent(const struct xs_gfx10_inst *insts, UINT32 num_ins
         }
 
         for (r = 0; r < ANA_MAX_SGPRS; ++r)
-            if (skind[r] && inst_may_write_sgpr(in, r)) skind[r] = 0;
+            if (skind[r] && inst_may_write_sgpr(in, wave32, r)) skind[r] = 0;
         for (r = 0; r < ANA_MAX_VGPRS; ++r)
             if (vkind[r] && inst_may_write_vgpr(in, r)) vkind[r] = 0;
         if (sdst != ~0u) skind[sdst] = kind;

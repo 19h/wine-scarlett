@@ -360,6 +360,7 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
 #define XS_INST_SBASE_UNIFORM   0x20u
 #define XS_INST_SSAMP_UNIFORM   0x40u
 #define XS_INST_MIMG_FLOAT_ONLY 0x80u
+#define XS_INST_ORDERS_VIEWS    0x80u /* only for s_waitcnt_vscnt */
 
 /* Destination and source fields in these encodings are padding. They
  * neither define a vector register nor consume a scalar or vector input. */
@@ -409,6 +410,7 @@ struct xs_analysis
     UINT32              num_insts;
     UINT32              num_bbs;
     bool                uav_needs_coherent; /* true if barriers, atomics, or glc/slc memory ops exist */
+    bool                orders_views; /* a view is written before a wait for stores or an s_barrier and one used behind it */
 };
 
 bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx10_inst *insts,
@@ -417,6 +419,10 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         bool allow_uniform_desc, struct xs_analysis *out);
 void xs_analysis_free(struct xs_analysis *a);
 bool inst_modifies_exec(const struct xs_gfx10_inst *in);
+UINT32 xs_sgpr_write_range(const struct xs_gfx10_inst *in, bool wave32, UINT32 *written);
+UINT32 xs_vgpr_write_range(const struct xs_gfx10_inst *in, UINT32 *written);
+bool xs_find_apart_blocks(const struct xs_fssm_program *prog, const struct xs_gfx10_inst *insts, const UINT32 *bb_pcs,
+        const UINT32 *bb_first, const UINT32 *bb_end, UINT32 num_bbs, bool cs_mask_mode, bool *apart);
 
 /* True when the waves of a mesh group share nothing but the allocation request at insts[alloc], and only the
  * group's thread 0 makes that request (or withdraws it, up to insts[last_dummy]). */
@@ -576,6 +582,7 @@ enum xs_indirect_access
     XS_INDIRECT_TEXEL,
     XS_INDIRECT_SSBO,
     XS_INDIRECT_ADDRESS,
+    XS_INDIRECT_DOMAIN,
 };
 bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes, enum xs_indirect_access access);
 

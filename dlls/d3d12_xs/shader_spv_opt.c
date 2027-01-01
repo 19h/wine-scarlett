@@ -240,8 +240,16 @@ enum
     OP_GroupNonUniformQuadSwap = 366,
     OP_SubgroupAllKHR          = 4428,
     OP_SubgroupAnyKHR          = 4429,
+    OP_TypeRayQueryKHR         = 4472,
+    OP_RayQueryInitializeKHR   = 4473,
+    OP_RayQueryTerminateKHR    = 4474,
+    OP_RayQueryGenerateIntersectionKHR = 4475,
+    OP_RayQueryConfirmIntersectionKHR = 4476,
+    OP_RayQueryProceedKHR      = 4477,
     OP_EmitMeshTasksEXT        = 5294,
     OP_SetMeshOutputsEXT       = 5295,
+    OP_TypeAccelerationStructureKHR = 5341,
+    OP_DemoteToHelperInvocation = 5380,
 
     /* GLSL.std.450 opcodes we fold (verified against GLSL.std.450.h) */
     GLSL_SAbs      = 5,
@@ -282,6 +290,13 @@ static bool is_group_vote_op(UINT16 op)
 {
     return op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
             || op == OP_SubgroupAllKHR || op == OP_SubgroupAnyKHR;
+}
+
+/* Changes a ray query object. The query is a variable that no pass looks into: what reads from it (GetIntersection*) is
+ * not in any list of what may be merged or moved, so it stays in its place between these, or goes if it isn't used. */
+static bool is_ray_query_step(UINT16 op)
+{
+    return op >= OP_RayQueryInitializeKHR && op <= OP_RayQueryProceedKHR;
 }
 
 /* Per-ID metadata flags */
@@ -334,6 +349,10 @@ static void inst_res_layout(UINT16 op, bool *has_type, bool *has_res)
     case OP_Unreachable:
     case OP_EmitMeshTasksEXT:
     case OP_SetMeshOutputsEXT:
+    case OP_RayQueryInitializeKHR:
+    case OP_RayQueryTerminateKHR:
+    case OP_RayQueryGenerateIntersectionKHR:
+    case OP_RayQueryConfirmIntersectionKHR:
         *has_type = false;
         *has_res = false;
         return;
@@ -353,6 +372,8 @@ static void inst_res_layout(UINT16 op, bool *has_type, bool *has_res)
     case OP_TypeStruct:
     case OP_TypePointer:
     case OP_TypeFunction:
+    case OP_TypeRayQueryKHR:
+    case OP_TypeAccelerationStructureKHR:
     case OP_Label:
         *has_type = false;
         *has_res = true;
@@ -618,6 +639,7 @@ struct opt_fn
 
     bool is_entry;
     bool is_pure;
+    bool only_reads; /* has no effect but the result, which may depend on what is in memory */
     bool has_barrier;
     bool has_mem_write;
     bool is_mul_legacy;
@@ -683,7 +705,11 @@ struct spv_mod
      * or per candidate instruction in nested loop walks. */
     bool dom_loads, ballot_self;
     bool licm, licm_no_loads, licm_force_hdr, licm_auto;
-    bool demand, own_bits;
+    bool demand, own_bits, full_masks, late_demand;
+    bool memory_states;
+    bool store_runs, loop_loads, join_ballots;
+    bool pass_loads; /* for a mesh shader that doesn't write to memory */
+    bool waterfalls, strip_again; /* what is known about helper parameters doesn't hold any more */
 };
 
 static bool mod_ensure_id_cap(struct spv_mod *m, UINT32 need)
@@ -1032,11 +1058,40 @@ static void mod_free(struct spv_mod *m)
     memset(m, 0, sizeof(*m));
 }
 
+/* Whether an instruction can change what a later read of a buffer or an image finds. For a call that is what mod_parse
+ * found in the function. */
+static bool inst_changes_memory(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+    INT32 fi = (INT32)(fn - m->fns), ii;
+    UINT32 ptr, sc, k;
+
+    if (in->op == OP_ImageWrite) return true;
+    if (in->op == OP_FunctionCall)
+    {
+        for (k = 0; k < m->fn_cnt; ++k)
+            if (m->fns[k].fn_id == w[3]) return m->fns[k].has_mem_write;
+        return true;
+    }
+    if (in->op != OP_Store && (in->op < OP_AtomicStore || in->op > OP_AtomicXor)) return false;
+
+    ptr = in->op == OP_Store || in->op == OP_AtomicStore ? w[1] : w[3];
+    while (ptr < m->id_cap && m->id_fdef_fn[ptr] == fi && (ii = m->id_fdef_inst[ptr]) >= 0)
+    {
+        if (fn->insts[ii].op != OP_AccessChain) return fn->insts[ii].op != OP_Variable;
+        ptr = m->wp.data[fn->insts[ii].w_off + 3];
+    }
+    if (ptr >= m->id_cap || m->id_gdef[ptr] < 0 || m->ginsts[m->id_gdef[ptr]].op != OP_Variable) return true;
+    sc = m->wp.data[m->ginsts[m->id_gdef[ptr]].w_off + 3];
+    return sc != SC_Workgroup && sc != SC_Private && sc != SC_Output;
+}
+
 static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
 {
     UINT32 pos = 5, const_cnt = 0;
     struct opt_fn *cur_fn = NULL;
     UINT32 cur_bb = UINT32_MAX;
+    bool more = true;
 
     memset(m, 0, sizeof(*m));
     if (wc_total < 5 || words[0] != 0x07230203u) return false;
@@ -1064,7 +1119,8 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
          * are not part of this IR. Reject them before decoding operands
          * if a caller supplies a finished module directly. */
         if ((op == OP_EntryPoint && (wc < 4 || w[1] == SpvExecutionModelGeometry))
-                || (op == OP_Capability && (wc < 2 || w[1] == SpvCapabilityRayQueryKHR)))
+                || (op == OP_Capability && (wc < 2 || (w[1] == SpvCapabilityRayQueryKHR
+                && !xs_spv_feature_opt_in("XS_SPV_RAY_QUERY")))))
             return false;
 
         if (op == OP_Function)
@@ -1348,6 +1404,7 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
         struct opt_fn *fn = &m->fns[pos];
         bool pure = !fn->is_entry;
         UINT32 bi;
+        fn->only_reads = pure;
         for (bi = 0; bi < fn->bb_cnt; ++bi)
         {
             INT32 ii;
@@ -1357,40 +1414,20 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                 const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
                 if (op == OP_ControlBarrier || op == OP_MemoryBarrier)
                     fn->has_barrier = true;
-                if (op == OP_ImageWrite)
+                if (op != OP_FunctionCall && inst_changes_memory(m, fn, &fn->insts[ii]))
                     fn->has_mem_write = true;
-                else if (op == OP_Store || (op >= OP_AtomicStore && op <= OP_AtomicXor))
-                {
-                    UINT32 ptr = (op == OP_Store || op == OP_AtomicStore) ? w[1] : w[3];
-                    UINT32 base = ptr;
-                    INT32 pfn = (ptr < m->id_cap) ? m->id_fdef_fn[ptr] : -1;
-                    INT32 pii = (ptr < m->id_cap) ? m->id_fdef_inst[ptr] : -1;
-                    if (pfn == (INT32)pos && pii >= 0 && fn->insts[pii].op == OP_AccessChain)
-                        base = m->wp.data[fn->insts[pii].w_off + 3];
-                    if (base < m->id_cap && m->id_gdef[base] >= 0)
-                    {
-                        const struct opt_ginst *bg = &m->ginsts[m->id_gdef[base]];
-                        if (bg->op == OP_Variable && bg->wc >= 4)
-                        {
-                            UINT32 bsc = m->wp.data[bg->w_off + 3];
-                            if (bsc == SC_StorageBuffer || bsc == SC_PhysicalStorageBuffer || bsc == SC_Image)
-                                fn->has_mem_write = true;
-                        }
-                    }
-                    else if (op >= OP_AtomicStore && op <= OP_AtomicXor)
-                        fn->has_mem_write = true;
-                }
-                if (!pure) continue;
+                if (!pure && !fn->only_reads) continue;
                 if (op == OP_Store || op == OP_ImageWrite || op == OP_ControlBarrier
                         || op == OP_MemoryBarrier || op == OP_Kill || op == OP_FunctionCall
                         || op == OP_ImageRead || op == OP_SetMeshOutputsEXT || op == OP_EmitMeshTasksEXT
+                        || is_ray_query_step(op)
                         || (op >= OP_AtomicLoad && op <= OP_AtomicXor)
                         || (op >= OP_GroupNonUniformAll && op <= OP_GroupNonUniformQuadSwap)
                         || is_group_vote_op(op)
                         || (op >= OP_DPdx && op <= OP_DPdyCoarse)
                         || op == OP_ImageSampleImplicitLod || op == OP_ImageSampleDrefImplicit
                         || op == OP_ImageSampleProjImplicit)
-                    pure = false;
+                    pure = fn->only_reads = false;
                 else if (op == OP_ImageFetch)
                 {
                     if (!(w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG)))
@@ -1406,7 +1443,10 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                         base = m->wp.data[fn->insts[pii].w_off + 3];
                     if (!(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG))
                             && !(base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR)))
+                    {
                         pure = false;
+                        if (base >= m->id_cap || !(m->id_flags[base] & IDF_NONWRITABLE_SSBO)) fn->only_reads = false;
+                    }
                 }
             }
         }
@@ -1437,6 +1477,23 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                     }
                 }
             }
+        }
+    }
+
+    /* What a function calls may write to memory for it. */
+    while (more)
+    {
+        more = false;
+        for (pos = 0; pos < m->fn_cnt; ++pos)
+        {
+            struct opt_fn *fn = &m->fns[pos];
+            UINT32 bi;
+            INT32 ii;
+
+            for (bi = 0; bi < fn->bb_cnt && !fn->has_mem_write; ++bi)
+                for (ii = fn->bbs[bi].first; ii >= 0 && !fn->has_mem_write; ii = fn->insts[ii].next)
+                    if (fn->insts[ii].op == OP_FunctionCall && inst_changes_memory(m, fn, &fn->insts[ii]))
+                        fn->has_mem_write = more = true;
         }
     }
 
@@ -2778,18 +2835,16 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
         /* Immutable PushConstant, Input, Uniform (CBV), UniformConstant, or XS_DESC_STRIDE_SLOT SSBO */
         return (ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG) != 0)
                 || (base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
-                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write)));
+                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && (m->memory_states || !fn->has_mem_write))));
     }
     if (op == OP_ImageFetch)
     {
         /* Immutable metadata/stride/page-table fetches (XS_DESC_STRIDE_SLOT / XS_DESC_RAW_METADATA_SLOT) */
         if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) != 0)
             return true;
-        /* DOM_LOADS: in functions without barriers, read-only SRV OpImageFetch (Sampled=1)
-         * dominated by an identical fetch returns the same value. (LICM stays meta-only.) */
-        if (!fn->has_barrier && m->dom_loads)
-            return true;
-        return false;
+        /* DOM_LOADS: read-only SRV OpImageFetch (Sampled=1) dominated by an identical fetch returns the same value,
+         * unless memory changed in between, see reads_memory. (LICM stays meta-only.) */
+        return m->dom_loads && (m->memory_states || !fn->has_barrier);
     }
     if (op == OP_FunctionCall)
     {
@@ -2968,6 +3023,8 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
     UINT32 *w = m->wp.data + in->w_off;
     UINT16 op = in->op;
     UINT32 wc = in->wc;
+
+    if (op == OP_GroupNonUniformBroadcastFirst && m->pass_loads && id_is_uniform(m, w[4])) return w[4];
 
     if (op == OP_GroupNonUniformShuffle && wc == 6 && m->entry_exec_model == 5u /* GLCompute */)
     {
@@ -3610,6 +3667,32 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
                 }
                 return 0;
             }
+            /* One of two constants with a third one is one of two constants. */
+            if (m->full_masks && ca != cb && (op == OP_BitwiseAnd || op == OP_BitwiseOr || op == OP_BitwiseXor))
+            {
+                UINT32 k = ca ? va : vb, t = 0, f = 0, nw[6], off;
+                UINT16 sop = 0;
+                const UINT32 *sw = get_fn_def(m, fn, ca ? b : a, &sop, NULL);
+
+                if (sw && sop == OP_Select && is_const32(m, sw[4], &t) && is_const32(m, sw[5], &f))
+                {
+                    nw[0] = (6u << 16) | OP_Select;
+                    nw[1] = tid;
+                    nw[2] = m->wp.data[in->w_off + 2u];
+                    nw[3] = sw[3];
+                    nw[4] = mod_get_const32(m, tid, op == OP_BitwiseAnd ? t & k : op == OP_BitwiseOr ? t | k : t ^ k);
+                    nw[5] = mod_get_const32(m, tid, op == OP_BitwiseAnd ? f & k : op == OP_BitwiseOr ? f | k : f ^ k);
+                    if (nw[4] && nw[4] == nw[5]) return nw[4];
+                    if (nw[4] && nw[5] && (off = wp_alloc(&m->wp, nw, ARRAY_SIZE(nw))) != UINT32_MAX)
+                    {
+                        in->op = OP_Select;
+                        in->wc = ARRAY_SIZE(nw);
+                        in->w_off = off;
+                        *mutated_out = true;
+                        return 0;
+                    }
+                }
+            }
             switch (op)
             {
             case OP_IAdd:
@@ -3790,6 +3873,7 @@ struct gvn_entry
     UINT32 hash;
     INT32  inst_idx; /* -1 = empty */
     UINT32 res_id;
+    UINT32 memory;   /* the state it was read in, see find_memory_states, 0 if it can't change */
 };
 
 struct gvn_undo
@@ -5735,6 +5819,66 @@ static bool fn_factor_select_ops(struct spv_mod *m, struct opt_fn *fn, bool *cha
     return true;
 }
 
+/* Whether what a load that is_gvn_pure_inst lets through finds can change while the program runs. */
+static bool reads_memory(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off, *chain;
+    UINT32 base = w[3];
+    UINT16 op;
+
+    if ((in->op != OP_Load && in->op != OP_ImageFetch)
+            || (base < m->id_cap && (m->id_flags[base] & IDF_PURE_META_IMG))) return false;
+    if (in->op == OP_ImageFetch) return true;
+    if ((chain = get_fn_def(m, fn, base, &op, NULL)) && op == OP_AccessChain) base = chain[3];
+    return base >= m->id_cap || !(m->id_flags[base] & IDF_READONLY_VAR);
+}
+
+static bool ends_memory_state(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in)
+{
+    return in->op == OP_ControlBarrier || in->op == OP_MemoryBarrier || inst_changes_memory(m, fn, in);
+}
+
+/* Number the states of memory that a program goes through: one that a block with several ways in starts with if those
+ * bring different ones, and one behind every instruction that ends a state. If an instruction and one that dominates it
+ * see the same number, no write lies between them on any way. Stores the number for the start of each block. */
+static bool find_memory_states(const struct spv_mod *m, const struct opt_fn *fn, UINT32 *enter)
+{
+    UINT32 n = fn->bb_cnt, i, k, *leave;
+    bool changed = true;
+    INT32 ii;
+
+    if (!(leave = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*leave)))) return false;
+    memset(enter, 0, n * sizeof(*enter));
+    for (i = 0; i < fn->rpo_cnt; ++i)
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+            if (ends_memory_state(m, fn, &fn->insts[ii])) leave[fn->rpo[i]] = n + 1u + ii;
+
+    enter[fn->rpo[0]] = 1u + fn->rpo[0];
+    while (changed)
+    {
+        changed = false;
+        for (i = 1; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 b = fn->rpo[i], state = 0;
+
+            if (enter[b] == 1u + b) continue;
+            for (k = 0; k < fn->bbs[b].pred_cnt; ++k)
+            {
+                UINT32 p = fn->preds[fn->bbs[b].pred_off + k], from = leave[p] ? leave[p] : enter[p];
+
+                if (!from || from == state) continue; /* a way back that has not been followed yet */
+                state = state ? 1u + b : from;
+                if (state == 1u + b) break;
+            }
+            if (enter[b] == state) continue;
+            enter[b] = state;
+            changed = true;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, leave);
+    return true;
+}
+
 static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool local_only, bool *changed_out)
 {
     UINT32 n = fn->bb_cnt, ht_size = 2048u, ht_mask;
@@ -5746,6 +5890,7 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
     UINT32 fundo_cnt = 0, fundo_cap = 256u;
     UINT32 *rep = NULL, rep_cap = m->id_cap;
     UINT32 *stk_bb = NULL, *stk_child = NULL, *stk_gmark = NULL, *stk_fmark = NULL, sp = 0;
+    UINT32 *states = NULL;
 
     if (n == 0 || fn->rpo_cnt == 0) return true;
 
@@ -5766,6 +5911,9 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
     stk_fmark = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
     if (!ht || !gundo || !fact_val || !fundo || !rep || !stk_bb || !stk_child || !stk_gmark || !stk_fmark)
         goto fail;
+    /* Without a write it is all the same state. */
+    if (m->memory_states && fn->has_mem_write && (!(states = HeapAlloc(GetProcessHeap(), 0, n * sizeof(*states)))
+            || !find_memory_states(m, fn, states))) goto fail;
 
     {
         UINT32 i;
@@ -5797,6 +5945,7 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
         UINT32 bi = stk_bb[sp - 1u];
         if (stk_child[sp - 1u] == UINT32_MAX - 1u)
         {
+            UINT32 state = states ? states[bi] : 0;
             INT32 ii, nxt;
             stk_gmark[sp - 1u] = gundo_cnt;
             stk_fmark[sp - 1u] = fundo_cnt;
@@ -5928,14 +6077,17 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
                 }
 
                 /* 3. Scoped GVN/CSE for pure instructions */
+                if (state && ends_memory_state(m, fn, in)) state = n + 1u + ii;
                 if (rid && is_gvn_pure_inst(m, fn, in))
                 {
-                    UINT32 h = hash_inst(m, in);
+                    UINT32 memory = state && reads_memory(m, fn, in) ? state : 0;
+                    UINT32 h = hash_inst(m, in) ^ (memory * 2654435761u);
                     UINT32 slot = h & ht_mask, probes = 0;
                     bool found = false;
                     while (ht[slot].inst_idx >= 0 && probes < 16u)
                     {
-                        if (ht[slot].hash == h && inst_gvn_equal(m, in, &fn->insts[ht[slot].inst_idx]))
+                        if (ht[slot].hash == h && ht[slot].memory == memory
+                                && inst_gvn_equal(m, in, &fn->insts[ht[slot].inst_idx]))
                         {
                             UINT32 existing = ht[slot].res_id;
                             if (rid < rep_cap) rep[rid] = existing;
@@ -5963,6 +6115,7 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
                         ht[slot].hash = h;
                         ht[slot].inst_idx = ii;
                         ht[slot].res_id = rid;
+                        ht[slot].memory = memory;
                     }
                 }
             }
@@ -6046,6 +6199,7 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
     HeapFree(GetProcessHeap(), 0, stk_child);
     HeapFree(GetProcessHeap(), 0, stk_gmark);
     HeapFree(GetProcessHeap(), 0, stk_fmark);
+    HeapFree(GetProcessHeap(), 0, states);
     return true;
 
 fail:
@@ -6058,6 +6212,7 @@ fail:
     HeapFree(GetProcessHeap(), 0, stk_child);
     HeapFree(GetProcessHeap(), 0, stk_gmark);
     HeapFree(GetProcessHeap(), 0, stk_fmark);
+    HeapFree(GetProcessHeap(), 0, states);
     return false;
 }
 
@@ -6088,9 +6243,28 @@ static UINT32 loop_exit_dominator(const struct opt_fn *fn, UINT32 hdr, UINT32 me
     return ret == UINT32_MAX ? hdr : ret;
 }
 
-/* ALWAYS says that the instruction is run whenever the loop is entered, PRE is the block it would go to. */
+/* Whether every pass of the loop at HDR finds the same in memory. */
+static bool loop_keeps_memory(const struct spv_mod *m, const struct opt_fn *fn, UINT32 hdr, UINT32 merge)
+{
+    UINT32 i, b;
+    INT32 ii;
+
+    if (!fn->has_mem_write) return true;
+    if (!m->memory_states) return false;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        b = fn->rpo[i];
+        if (!bb_dominates(fn, hdr, b) || (merge < fn->bb_cnt && bb_dominates(fn, merge, b))) continue;
+        for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+            if (ends_memory_state(m, fn, &fn->insts[ii])) return false;
+    }
+    return true;
+}
+
+/* ALWAYS says that the instruction is run whenever the loop is entered, PRE is the block it would go to, STEADY is what
+ * loop_keeps_memory says. */
 static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn, const struct resource_uses *uses,
-        const struct opt_inst *in, UINT32 pre, bool unconditional_in_loop, bool always)
+        const struct opt_inst *in, UINT32 pre, bool unconditional_in_loop, bool always, bool steady)
 {
     const UINT32 *w = m->wp.data + in->w_off;
     UINT16 op = in->op;
@@ -6109,14 +6283,14 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn, 
         if (pw && pop == OP_AccessChain) base = pw[3];
         if (!(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG))
                 && !(base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
-                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write)))) return false;
+                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && steady)))) return false;
         /* Never hoist NonUniform loads speculatively out of loop bodies. */
         if ((w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
                 || (ptr < m->id_cap && (m->id_flags[ptr] & IDF_NONUNIFORM)))
             return false;
         /* Only hoist memory loads from blocks executed unconditionally per loop entry
          * (or PushConstant/Input/PURE_META_IMG loads which are always fault-free). */
-        if (!unconditional_in_loop && !(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG)))
+        if (!unconditional_in_loop && !m->pass_loads && !(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG)))
         {
             INT32 gi = m->id_gdef[base];
             if (gi < 0) return false;
@@ -6128,10 +6302,11 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn, 
     }
     if (op == OP_ImageFetch)
     {
-        if (w[3] >= m->id_cap || !(m->id_flags[w[3]] & IDF_PURE_META_IMG)) return false;
+        if (w[3] >= m->id_cap || (!(m->id_flags[w[3]] & IDF_PURE_META_IMG) && !m->pass_loads)) return false;
         if ((w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
                 || (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_NONUNIFORM)))
             return false;
+        if (m->pass_loads) return always || is_readable_at(m, fn, uses, in, pre);
         return unconditional_in_loop;
     }
     if (op == OP_FunctionCall)
@@ -6178,6 +6353,7 @@ struct licm_scan_ctx
     struct opt_fn *fn;
     INT32 fi;
     UINT32 hdr, merge, cont, pre, last;
+    bool steady;
     const struct resource_uses *uses;
     UINT32 *loc_bb;
     UINT8 *state; /* 0 unset, 1 visiting, 2 invariant, 3 not invariant */
@@ -6210,7 +6386,7 @@ static bool licm_scan_hoist(struct licm_scan_ctx *s, UINT32 k)
     w = s->m->wp.data + in->w_off;
     if (!inst_res_id(w) || in->wc < 2u) { s->state[k] = 3; return false; }
     uncond = (bi == s->hdr) || (s->cont < s->fn->bb_cnt && bb_dominates(s->fn, bi, s->cont));
-    if (!is_licm_safe_inst(s->m, s->fn, s->uses, in, s->pre, uncond, bb_dominates(s->fn, bi, s->last)))
+    if (!is_licm_safe_inst(s->m, s->fn, s->uses, in, s->pre, uncond, bb_dominates(s->fn, bi, s->last), s->steady))
     {
         s->state[k] = 3;
         return false;
@@ -6335,6 +6511,7 @@ static void fn_licm_scan_loads(struct spv_mod *m, struct opt_fn *fn, const struc
             ctx.cont = cont;
             ctx.pre = pre;
             ctx.last = loop_exit_dominator(fn, hdr, merge);
+            ctx.steady = loop_keeps_memory(m, fn, hdr, merge);
             ctx.uses = uses;
             ctx.loc_bb = loc_bb;
             ctx.state = state;
@@ -6379,7 +6556,12 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
     {
         if (!fn->licm_policy)
         {
-            if (loop_cnt > 20u)
+            if (m->pass_loads)
+            {
+                /* A mesh shader makes up to four passes for the threads of its group, and waits for its loads in each. */
+                fn->licm_policy = 1;
+            }
+            else if (loop_cnt > 20u)
             {
                 /* Many nested/sequential loops: hoisted metadata would stay live
                  * across the whole function; keep loads local to each loop.
@@ -6388,7 +6570,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                 UINT32 loads = 0;
                 for (i = 0; i < fn->inst_cnt; ++i)
                     if (!fn->insts[i].dead && fn->insts[i].op == OP_Load) loads++;
-                fn->licm_policy = loads <= 1024u ? 3 : 1;
+                fn->licm_policy = loads <= 1024u && !m->loop_loads ? 3 : 1;
             }
             else if (!loop_cnt)
             {
@@ -6411,7 +6593,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
     {
         UINT32 hdr = fn->rpo[i];
         UINT32 merge, cont, pre = UINT32_MAX, k, out_preds = 0, j, last;
-        bool moved = true;
+        bool moved = true, steady;
 
         if (!fn->bbs[hdr].is_loop_hdr) continue;
         merge = fn->bbs[hdr].merge_bb;
@@ -6437,6 +6619,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
         }
 
         last = loop_exit_dominator(fn, hdr, merge);
+        steady = loop_keeps_memory(m, fn, hdr, merge);
         /* Hoist invariant instructions from blocks in natural loop(hdr) */
         while (moved)
         {
@@ -6465,7 +6648,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                     mem_inst = load_inst || in->op == OP_ImageFetch || in->op == OP_FunctionCall;
                     if (auto_skip_loads && mem_inst) continue;
                     rid = inst_res_id(w);
-                    if (!rid || !is_licm_safe_inst(m, fn, &uses, in, pre, uncond, always)) continue;
+                    if (!rid || !is_licm_safe_inst(m, fn, &uses, in, pre, uncond, always, steady)) continue;
                     if ((m->licm_force_hdr || auto_hdr) && load_inst)
                         target = hdr;
                     else
@@ -6938,6 +7121,10 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
  *
  * Every mask word gets one boolean next to it, so that nothing is computed twice. Tests for an empty mask are left alone: as
  * votes on that boolean they take the driver far more code than the words do.
+ *
+ * Other words have either all bits or none, which is how a lane keeps a mask that nobody else looks at. Mesh and pixel
+ * shaders are full of them. With the same boolean a test of such a word for zero is no test of a word any more, and
+ * (word & x) != 0 is the boolean and x != 0. Then fn_demand() can see what it takes to get somewhere.
  * ============================================================================ */
 
 struct own_bits
@@ -6950,6 +7137,7 @@ struct own_bits
     {
         UINT32 id, bit; /* the word, the boolean */
         bool   known, wanted;
+        bool   full; /* all bits or none */
     } *words;
     UINT32 count, size;
 };
@@ -6989,6 +7177,38 @@ static UINT32 own_bit_test(const struct spv_mod *m, const struct opt_fn *fn, con
 static struct own_bit_word *own_bits_word(const struct own_bits *o, UINT32 id)
 {
     return id && id < o->cap && o->index[id] ? &o->words[o->index[id] - 1u] : NULL;
+}
+
+/* Is this a test of a word for zero? Returns the word. */
+static UINT32 zero_test(const struct spv_mod *m, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+    UINT32 val;
+
+    if (!m->full_masks || (in->op != OP_INotEqual && in->op != OP_IEqual) || in->wc != 5u) return 0;
+    if (is_const32(m, w[4], &val)) return val ? 0 : w[3];
+    return is_const32(m, w[3], &val) && !val ? w[4] : 0;
+}
+
+/* ID has either all bits or none, and isn't constant. */
+static struct own_bit_word *own_bits_full(const struct own_bits *o, UINT32 id)
+{
+    struct own_bit_word *x = own_bits_word(o, id);
+    UINT32 val;
+
+    return x && x->full && !is_const32(o->m, id, &val) ? x : NULL;
+}
+
+/* A word that has all bits or none, and another one: the other one of ID, or 0 */
+static UINT32 own_bits_split(const struct own_bits *o, UINT32 id, struct own_bit_word **full)
+{
+    const UINT32 *w;
+    UINT32 wc, side;
+    UINT16 op;
+
+    if (!(w = get_fn_def(o->m, o->fn, id, &op, &wc)) || op != OP_BitwiseAnd || wc != 5u) return 0;
+    for (side = 3; side <= 4u; ++side) if ((*full = own_bits_full(o, w[side]))) return w[7u - side];
+    return 0;
 }
 
 /* The boolean of a word that needs no instruction, or 0. */
@@ -7046,7 +7266,7 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
     UINT16 op = 0;
     INT32 ii;
 
-    if (!m->ballot_self || !m->var_subgroup_local_id || !fn->rpo_cnt) return true;
+    if (((!m->ballot_self || !m->var_subgroup_local_id) && !m->full_masks) || !fn->rpo_cnt) return true;
     if (!(o.index = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, o.cap * sizeof(*o.index)))) return false;
 
     for (i = 0; i < fn->rpo_cnt; ++i)
@@ -7055,6 +7275,7 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
         {
             fn->insts[ii].bb = fn->rpo[i];
             if ((word = own_bit_test(m, fn, &fn->insts[ii])) && !own_bits_collect(&o, word)) goto done;
+            if ((word = zero_test(m, &fn->insts[ii])) && !own_bits_collect(&o, word)) goto done;
         }
     }
     if (!o.count || !mod_get_const_bool(m, true) || !mod_get_const_bool(m, false))
@@ -7067,16 +7288,17 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
         if ((o.words[i].bit = own_bit_leaf(m, fn, o.words[i].id)))
         {
             o.words[i].known = true;
+            o.words[i].full = is_const32(m, o.words[i].id, &word);
             continue;
         }
         if (!(w = get_fn_def(m, fn, o.words[i].id, &op, &wc)) || !own_bit_operands(op, wc, &first, &end, &step)
                 || (op == OP_Select && m->id_type[w[3]] != m->t_bool))
             continue;
-        o.words[i].known = true;
+        o.words[i].known = o.words[i].full = true;
         for (k = first; k < end; k += step) if (!own_bits_collect(&o, w[k])) goto done;
     }
 
-    /* Whatever has an operand without a boolean has none either. */
+    /* Whatever has an operand without a boolean has none either, and the same goes for all bits or none. */
     do
     {
         for (again = false, i = o.count; i-- > 0; )
@@ -7086,7 +7308,13 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
             own_bit_operands(op, wc, &first, &end, &step);
             for (k = first; k < end; k += step)
             {
-                if ((x = own_bits_word(&o, w[k])) && x->known) continue;
+                x = own_bits_word(&o, w[k]);
+                if (o.words[i].full && !(x && x->known && x->full))
+                {
+                    o.words[i].full = false;
+                    again = true;
+                }
+                if (x && x->known) continue;
                 o.words[i].known = false;
                 again = true;
                 break;
@@ -7096,7 +7324,11 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 
     for (i = 0; i < fn->rpo_cnt; ++i)
         for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
             if ((x = own_bits_word(&o, own_bit_test(m, fn, &fn->insts[ii]))) && x->known) x->wanted = true;
+            else if ((word = zero_test(m, &fn->insts[ii]))
+                    && ((x = own_bits_full(&o, word)) || own_bits_split(&o, word, &x))) x->wanted = true;
+        }
     do
     {
         for (again = false, i = 0; i < o.count; ++i)
@@ -7146,13 +7378,26 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
         for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
         {
             struct opt_inst *in = &fn->insts[ii];
-            UINT32 nw[4], off;
+            bool none = in->op == OP_IEqual;
+            UINT32 nw[4], off, bit = 0, other;
 
-            if (!(x = own_bits_word(&o, own_bit_test(m, fn, in))) || !x->wanted) continue;
-            nw[0] = (4u << 16) | (in->op == OP_IEqual ? OP_LogicalNot : OP_CopyObject);
+            if ((x = own_bits_word(&o, own_bit_test(m, fn, in))) && x->wanted) bit = x->bit;
+            else if (!(word = zero_test(m, in))) continue;
+            else if ((x = own_bits_full(&o, word))) bit = x->bit;
+            else if ((other = own_bits_split(&o, word, &x)))
+            {
+                UINT32 zero = m->wp.data[in->w_off + (m->wp.data[in->w_off + 3u] == word ? 4u : 3u)];
+
+                if (!(other = fn_insert_bool_binop(m, fn, in->bb, ii, OP_INotEqual, other, zero))
+                        || !(bit = fn_insert_bool_binop(m, fn, fn->insts[ii].bb, ii, OP_LogicalAnd, x->bit, other)))
+                    goto done;
+                in = &fn->insts[ii]; /* they may have moved */
+            }
+            if (!bit) continue;
+            nw[0] = (4u << 16) | (none ? OP_LogicalNot : OP_CopyObject);
             nw[1] = m->t_bool;
             nw[2] = m->wp.data[in->w_off + 2u];
-            nw[3] = x->bit;
+            nw[3] = bit;
             if ((off = wp_alloc(&m->wp, nw, ARRAY_SIZE(nw))) == UINT32_MAX) goto done;
             in->op = nw[0] & 0xffffu;
             in->wc = ARRAY_SIZE(nw);
@@ -7165,6 +7410,1314 @@ static bool fn_own_bits(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 done:
     HeapFree(GetProcessHeap(), 0, o.words);
     HeapFree(GetProcessHeap(), 0, o.index);
+    return ret;
+}
+
+/* ============================================================================
+ * Joined ballots
+ *
+ * The guest combines lane masks as words. Here each of its comparisons is a flag of the lane that a ballot turns into
+ * such a word. Of two ballots that are only there for the and, or or xor of their words, one of the same operation on
+ * the flags does as well: both have a bit for each lane that runs, and zeros for the others. The lanes that run have to
+ * be the same for both, that is, both are in the same block with nothing in between that may end some.
+ * ============================================================================ */
+
+static bool wf_rewrite(struct spv_mod *m, struct opt_fn *fn, INT32 ii, const UINT32 *w, UINT32 wc);
+static UINT32 wf_insert(struct spv_mod *m, struct opt_fn *fn, INT32 before, UINT32 *w, UINT32 wc);
+
+/* The ballot that word ID is made of if nothing else needs the two, or -1. */
+static INT32 joined_ballot(const struct spv_mod *m, const struct opt_fn *fn, const UINT32 *uses, const UINT32 *epochs,
+        UINT32 cap, UINT32 epoch, UINT32 id)
+{
+    const UINT32 *w;
+    UINT32 wc;
+    UINT16 op;
+
+    if (id >= cap || uses[id] != 1u || !get_self_ballot_predicate(m, fn, id)) return -1;
+    w = get_fn_def(m, fn, id, &op, &wc);
+    if (w[3] >= cap || uses[w[3]] != 1u || epochs[w[3]] != epoch) return -1;
+    return m->id_fdef_inst[w[3]];
+}
+
+static bool fn_join_ballots(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 cap = m->id_cap, epoch = 0, i, k, *uses, *epochs;
+    bool ret = false;
+    INT32 ii;
+
+    if (!m->t_bool) return true;
+    uses = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(*uses));
+    epochs = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(*epochs));
+    if (!uses || !epochs) goto done;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            for (k = 1; k < fn->insts[ii].wc; ++k)
+                if (is_id_operand(w, fn->insts[ii].wc, k, false) && w[k] < cap) ++uses[w[k]];
+        }
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        ++epoch;
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT16 op = fn->insts[ii].op;
+            UINT32 w[5], n[5];
+            INT32 ballot[2], word[2];
+
+            memcpy(w, m->wp.data + fn->insts[ii].w_off, min(fn->insts[ii].wc, 5u) * sizeof(*w));
+            if (op == OP_FunctionCall || op == OP_DemoteToHelperInvocation) ++epoch;
+            if (op == OP_GroupNonUniformBallot && w[2] < cap) epochs[w[2]] = epoch;
+            if ((op != OP_BitwiseAnd && op != OP_BitwiseOr && op != OP_BitwiseXor) || w[1] != m->t_u32 || w[3] == w[4]) continue;
+            for (k = 0; k < 2u; ++k)
+            {
+                if ((ballot[k] = joined_ballot(m, fn, uses, epochs, cap, epoch, w[3 + k])) < 0) break;
+                n[3 + k] = m->wp.data[fn->insts[ballot[k]].w_off + 4u];
+                word[k] = m->id_fdef_inst[w[3 + k]];
+            }
+            if (k < 2u) continue;
+
+            n[0] = (5u << 16) | (op == OP_BitwiseAnd ? OP_LogicalAnd : op == OP_BitwiseOr ? OP_LogicalOr : OP_LogicalNotEqual);
+            n[1] = m->t_bool;
+            if (!(k = wf_insert(m, fn, ii, n, 5u))) goto done;
+            /* One of the ballots moves here, its word becomes the result. */
+            m->wp.data[fn->insts[ballot[1]].w_off + 4u] = k;
+            bb_unlink_inst(fn, ballot[1]);
+            bb_insert_before(fn, fn->insts[ii].bb, ii, ballot[1]);
+            w[0] = (5u << 16) | OP_CompositeExtract;
+            w[3] = m->wp.data[fn->insts[ballot[1]].w_off + 2u];
+            w[4] = 0;
+            if (!wf_rewrite(m, fn, ii, w, 5u)) goto done;
+            for (k = 0; k < 2u; ++k)
+            {
+                fn->insts[word[k]].dead = 1;
+                bb_unlink_inst(fn, word[k]);
+            }
+            fn->insts[ballot[0]].dead = 1;
+            bb_unlink_inst(fn, ballot[0]);
+            *changed_out = true;
+        }
+    }
+    ret = true;
+
+done:
+    HeapFree(GetProcessHeap(), 0, uses);
+    HeapFree(GetProcessHeap(), 0, epochs);
+    return ret;
+}
+
+/* ============================================================================
+ * Waterfalls
+ *
+ * The guest takes descriptors from scalar registers. Where the lanes of a wave want different ones, its compiler makes
+ * a loop: take what the first lane left wants, read with that for all lanes that want the same, go on without those.
+ *
+ * The host takes a descriptor from each lane. So a lane can read with its own at once, which is what it gets from the
+ * one pass that serves it, as the value of that pass equals its own. What remains of the loop is its first pass, with
+ * the lane's own value in the place of the one of the first lane. Both halves of a folded wave have own values, so what
+ * is read is copied for each.
+ *
+ * This is for loops that do nothing but read. All that leaves them has to be the masks of the lanes left, which are
+ * empty then, or a value that a lane keeps from the pass that served it. A lane that takes no part may hold anything,
+ * and reads with the value of the first one that does, as in the first pass of the loop.
+ *
+ * Masks may only have lanes that run. With others the loop would never end, or by its limit: no pass can serve them.
+ * ============================================================================ */
+
+#define WF_MAX_BLOCKS  32u
+#define WF_MAX_LEADERS 16u
+
+static bool is_read_or_pure_op(UINT32 op);
+static bool var_is_desc_array_storage(const struct spv_mod *m, UINT32 var_id);
+
+/* One of the halves of a wave, or all of it */
+struct wf_half
+{
+    UINT32 mask, mask_first, mask_next; /* the lanes that are left: phi, before the loop, for the next pass */
+    UINT32 left;                        /* this lane is: a phi, or a test of its bit in MASK */
+    UINT32 left_first, left_next;       /* of the phi, otherwise 0 */
+    UINT32 served;                      /* in this pass: left, and has what the first lane has */
+    UINT32 compared;                    /* bits of leaders[] */
+};
+
+struct wf_leader
+{
+    UINT32 id;
+    UINT32 own[2]; /* what a lane of each half has there */
+    int first;     /* the half that it is taken from while that has lanes left */
+};
+
+struct wf_loop
+{
+    UINT32 path[WF_MAX_BLOCKS], path_cnt; /* its blocks, each after those that lead to it */
+    UINT32 exit, back;
+    UINT32 merge, back_label;
+    UINT32 limit_next;   /* of the flag that a limit was reached, or 0 */
+    bool straight;       /* no branch but the one out of it */
+    struct wf_half half[2];
+    UINT32 half_cnt;
+    struct wf_leader leaders[WF_MAX_LEADERS];
+    UINT32 leader_cnt;
+};
+
+struct wf_proved
+{
+    UINT32 words[256], count;
+};
+
+struct waterfalls
+{
+    struct spv_mod *m;
+    struct opt_fn *fn;
+    UINT32 cap;
+    UINT32 *use_at, *uses; /* by id: where its users start in uses[] */
+    UINT32 *loop_of;       /* by block: number of the loop */
+    UINT32 *copy[2];       /* by id: what it is for a lane's own value */
+    UINT32 *checked[2];    /* by id: number of the loop where its copy is known to be possible */
+    UINT8 *callee;         /* by function: 1 only reads, 2 does more */
+    UINT32 number;
+    UINT32 *budget;        /* steps left to compare a mask with the lanes' flags */
+    UINT32 *flag_of, *no_flag; /* by id: what is known to be the lane's bit of that word, and what isn't */
+    struct wf_proved *proved;  /* of flag_of: found in this comparison, the last ones on what is still assumed */
+};
+
+static bool wf_rewrite(struct spv_mod *m, struct opt_fn *fn, INT32 ii, const UINT32 *w, UINT32 wc)
+{
+    UINT32 off = wp_alloc(&m->wp, w, wc);
+
+    if (off == UINT32_MAX) return false;
+    fn->insts[ii].op = (UINT16)(w[0] & 0xffffu);
+    fn->insts[ii].wc = (UINT16)wc;
+    fn->insts[ii].w_off = off;
+    return true;
+}
+
+static UINT32 wf_insert(struct spv_mod *m, struct opt_fn *fn, INT32 before, UINT32 *w, UINT32 wc)
+{
+    UINT32 id = mod_alloc_id(m);
+    INT32 ni;
+
+    if (!id) return 0;
+    w[2] = id;
+    if ((ni = fn_new_inst(m, fn, w, wc, fn->insts[before].bb)) < 0) return 0;
+    bb_insert_before(fn, fn->insts[before].bb, before, ni);
+    m->id_type[id] = w[1];
+    m->id_fdef_fn[id] = (INT32)(fn - m->fns);
+    m->id_fdef_inst[id] = ni;
+    return id;
+}
+
+static bool wf_needs_neighbours(UINT32 op)
+{
+    return op == OP_ImageSampleImplicitLod || op == OP_ImageSampleDrefImplicit || op == OP_ImageSampleProjImplicit
+            || op == OP_ImageSampleProjImplicit + 2u || op == OP_ImageQueryLod || (op >= OP_DPdx && op <= OP_FwidthCoarse);
+}
+
+static struct opt_fn *wf_function(struct spv_mod *m, UINT32 id)
+{
+    UINT32 i;
+
+    for (i = 0; i < m->fn_cnt; ++i) if (m->fns[i].fn_id == id && !m->fns[i].dead) return &m->fns[i];
+    return NULL;
+}
+
+static bool wf_only_reads(struct waterfalls *s, UINT32 id, UINT32 depth);
+
+static bool wf_reads(struct waterfalls *s, const struct opt_inst *in, UINT32 depth)
+{
+    const UINT32 *w = s->m->wp.data + in->w_off;
+
+    if (in->op == OP_FunctionCall) return wf_only_reads(s, w[3], depth + 1u);
+    /* Modf and Frexp have a second result, in memory. */
+    if (in->op == OP_ExtInst && (w[3] != s->m->glsl_ext_id || w[4] == 35u || w[4] == 51u)) return false;
+    return is_read_or_pure_op(in->op) && !wf_needs_neighbours(in->op);
+}
+
+static bool wf_only_reads(struct waterfalls *s, UINT32 id, UINT32 depth)
+{
+    struct opt_fn *fn = wf_function(s->m, id);
+    UINT32 i;
+    INT32 ii;
+
+    if (!fn || depth > 4u) return false;
+    if (s->callee[fn - s->m->fns]) return s->callee[fn - s->m->fns] == 1u;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT16 op = fn->insts[ii].op;
+            if (op == OP_SelectionMerge || (is_terminator_op(op) && op != OP_Kill)) continue;
+            if (wf_reads(s, &fn->insts[ii], depth)) continue;
+            s->callee[fn - s->m->fns] = 2;
+            return false;
+        }
+    }
+    s->callee[fn - s->m->fns] = 1;
+    return true;
+}
+
+static bool wf_inside(const struct waterfalls *s, UINT32 id)
+{
+    INT32 ii = id < s->cap && s->m->id_fdef_fn[id] == (INT32)(s->fn - s->m->fns) ? s->m->id_fdef_inst[id] : -1;
+
+    return ii >= 0 && s->loop_of[s->fn->insts[ii].bb] == s->number;
+}
+
+/* The operands of an instruction of the loop with this opcode, NULL if ID is something else */
+static const UINT32 *wf_def(const struct waterfalls *s, UINT32 id, UINT32 op)
+{
+    UINT16 have;
+    const UINT32 *w = wf_inside(s, id) ? get_fn_def(s->m, s->fn, id, &have, NULL) : NULL;
+
+    return w && have == op ? w : NULL;
+}
+
+static bool wf_is_zero(const struct waterfalls *s, UINT32 id)
+{
+    UINT32 val;
+
+    return is_const32(s->m, id, &val) && !val;
+}
+
+/* The flag of each lane that a word has the ballot of, or 0 */
+static UINT32 wf_ballot(const struct waterfalls *s, UINT32 id)
+{
+    UINT32 wc, scope;
+    UINT16 op;
+    const UINT32 *w = get_fn_def(s->m, s->fn, id, &op, &wc);
+
+    if (!w || op != OP_CompositeExtract || wc != 5u || w[4]) return 0;
+    w = get_fn_def(s->m, s->fn, w[3], &op, &wc);
+    return w && op == OP_GroupNonUniformBallot && is_const32(s->m, w[3], &scope) && scope == 3u ? w[4] : 0;
+}
+
+/* M != 0: the half, or -1 */
+static int wf_mask_left(const struct waterfalls *s, const struct wf_loop *l, UINT32 id, bool next)
+{
+    const UINT32 *w = wf_def(s, id, OP_INotEqual);
+    UINT32 h, x;
+
+    if (!w || (!wf_is_zero(s, w[3]) && !wf_is_zero(s, w[4]))) return -1;
+    x = wf_is_zero(s, w[3]) ? w[4] : w[3];
+    for (h = 0; h < l->half_cnt; ++h) if (x == (next ? l->half[h].mask_next : l->half[h].mask)) return h;
+    return -1;
+}
+
+/* The first lane that is left in a half, which may be any lane if there is none */
+static int wf_first_lane(const struct waterfalls *s, const struct wf_loop *l, UINT32 id)
+{
+    const UINT32 *w;
+    UINT32 h;
+    int left = -1;
+
+    if ((w = wf_def(s, id, OP_Select)) && wf_is_zero(s, w[5]) && (left = wf_mask_left(s, l, w[3], false)) >= 0) id = w[4];
+    if (!(w = wf_def(s, id, OP_ExtInst)) || w[3] != s->m->glsl_ext_id || w[4] != GLSL_FindILsb) return -1;
+    for (h = 0; h < l->half_cnt; ++h) if (w[5] == l->half[h].mask && (left < 0 || (UINT32)left == h)) return h;
+    return -1;
+}
+
+/* A shuffle from the first lane of a half */
+static int wf_first_value(const struct waterfalls *s, const struct wf_loop *l, UINT32 id, UINT32 *own)
+{
+    const UINT32 *w = wf_def(s, id, OP_GroupNonUniformShuffle);
+    UINT32 scope;
+
+    if (!w || !is_const32(s->m, w[3], &scope) || scope != 3u || wf_inside(s, w[4])) return -1;
+    *own = w[4];
+    return wf_first_lane(s, l, w[5]);
+}
+
+/* What the first lane that is left has: the number of the leader, or -1 */
+static int wf_leader(const struct waterfalls *s, struct wf_loop *l, UINT32 id)
+{
+    struct wf_leader n = {id};
+    const UINT32 *w;
+    UINT32 i;
+    int h;
+
+    for (i = 0; i < l->leader_cnt; ++i) if (l->leaders[i].id == id) return i;
+    if (l->leader_cnt == WF_MAX_LEADERS) return -1;
+    if (l->half_cnt == 1u)
+    {
+        if (wf_first_value(s, l, id, &n.own[0])) return -1;
+    }
+    else
+    {
+        if (!(w = wf_def(s, id, OP_Select)) || (h = wf_mask_left(s, l, w[3], false)) < 0) return -1;
+        if (wf_first_value(s, l, w[4], &n.own[h]) != h || wf_first_value(s, l, w[5], &n.own[!h]) != !h) return -1;
+        /* All from the same lane, or a pass may serve none. */
+        if (l->leader_cnt && l->leaders[0].first != h) return -1;
+        n.first = h;
+    }
+    l->leaders[l->leader_cnt] = n;
+    return l->leader_cnt++;
+}
+
+/* Is it true for exactly those lanes of a half that have what the leader has? */
+static bool wf_same(const struct waterfalls *s, struct wf_loop *l, UINT32 h, UINT32 id, UINT32 depth)
+{
+    const UINT32 *w;
+    UINT32 k;
+    int n;
+
+    if (id == l->half[h].left) return true;
+    if (depth > 8u) return false;
+    if ((w = wf_def(s, id, OP_LogicalAnd))) return wf_same(s, l, h, w[3], depth + 1u) && wf_same(s, l, h, w[4], depth + 1u);
+    if (!(w = wf_def(s, id, OP_IEqual))) return false;
+    for (k = 3; k < 5u; ++k)
+    {
+        if ((n = wf_leader(s, l, w[k])) < 0 || l->leaders[n].own[h] != w[7u - k]) continue;
+        l->half[h].compared |= 1u << n;
+        return true;
+    }
+    return false;
+}
+
+/* A count of the passes that doesn't end the loop before each lane had one */
+static bool wf_enough_passes(const struct waterfalls *s, const struct wf_loop *l, UINT32 id)
+{
+    const UINT32 *w = wf_def(s, id, OP_ULessThan), *next, *phi;
+    UINT32 val, count, k;
+
+    if (!w || !is_const32(s->m, w[4], &val) || val < 32u * l->half_cnt) return false;
+    count = w[3];
+    if ((next = wf_def(s, count, OP_IAdd)))
+    {
+        k = is_const32(s->m, next[3], &val) ? 4u : 3u;
+        if (!is_const32(s->m, next[7u - k], &val) || val != 1u) return false;
+        count = next[k];
+    }
+    if (!(phi = wf_def(s, count, OP_Phi)) || s->fn->insts[s->m->id_fdef_inst[count]].bb != l->path[0]) return false;
+    k = l->back_label == phi[4] ? 5u : 3u; /* from before the loop */
+    if (!wf_is_zero(s, phi[k]) || !(next = wf_def(s, phi[8u - k], OP_IAdd))) return false;
+    return (next[3] == count && is_const32(s->m, next[4], &val) && val == 1u)
+            || (next[4] == count && is_const32(s->m, next[3], &val) && val == 1u);
+}
+
+/* The halves of which ID has the value VAL while they have lanes left */
+static UINT32 wf_covers(const struct waterfalls *s, const struct wf_loop *l, UINT32 id, bool val, UINT32 depth)
+{
+    const UINT32 *w;
+    UINT32 h;
+    int left;
+
+    if (depth > 8u) return 0;
+    if ((w = wf_def(s, id, OP_LogicalNot))) return wf_covers(s, l, w[3], !val, depth + 1u);
+    if ((w = wf_def(s, id, val ? OP_LogicalOr : OP_LogicalAnd)))
+        return wf_covers(s, l, w[3], val, depth + 1u) | wf_covers(s, l, w[4], val, depth + 1u);
+    if ((w = wf_def(s, id, val ? OP_INotEqual : OP_IEqual)) && (wf_is_zero(s, w[3]) || wf_is_zero(s, w[4])))
+    {
+        const UINT32 *either;
+
+        id = wf_is_zero(s, w[3]) ? w[4] : w[3];
+        if ((either = wf_def(s, id, OP_BitwiseOr)) && l->half_cnt == 2u
+                && ((either[3] == l->half[0].mask_next && either[4] == l->half[1].mask_next)
+                || (either[4] == l->half[0].mask_next && either[3] == l->half[1].mask_next))) return 3u;
+        for (h = 0; h < l->half_cnt; ++h) if (id == l->half[h].mask_next) return 1u << h;
+        return 0;
+    }
+    if (val && (left = wf_mask_left(s, l, id, true)) >= 0) return 1u << left;
+    return 0;
+}
+
+/* A flag that a limit of passes was reached, here or before. Then the loop may end with lanes left, which are served
+ * nevertheless in the one pass that remains. The flag stays as it was. */
+static bool wf_limit_flag(const struct waterfalls *s, struct wf_loop *l, UINT32 id)
+{
+    const UINT32 *w = wf_def(s, id, OP_Phi), *n, *no;
+    UINT32 next, k;
+
+    if (!w || w[1] != s->m->t_bool || s->fn->insts[s->m->id_fdef_inst[id]].bb != l->path[0]) return false;
+    next = w[4] == l->back_label ? w[3] : w[5];
+    if ((n = wf_def(s, next, OP_LogicalNot)) && (n = wf_def(s, n[3], OP_LogicalAnd)))
+    {
+        for (k = 3; k < 5u; ++k)
+            if ((no = wf_def(s, n[k], OP_LogicalNot)) && no[3] == id && wf_enough_passes(s, l, n[7u - k])) break;
+        if (k == 5u) return false;
+    }
+    else if ((n = wf_def(s, next, OP_LogicalOr)))
+    {
+        k = n[3] == id ? 4u : 3u;
+        if (n[7u - k] != id || !(no = wf_def(s, n[k], OP_LogicalNot)) || !wf_enough_passes(s, l, no[3])) return false;
+    }
+    else return false;
+    l->limit_next = next;
+    return true;
+}
+
+/* Does it go on while lanes are left? */
+static bool wf_goes_on(const struct waterfalls *s, struct wf_loop *l, UINT32 id, bool val, UINT32 depth, bool *covered)
+{
+    const UINT32 *w;
+
+    if (depth > 8u) return false;
+    if (wf_covers(s, l, id, val, 0) == (1u << l->half_cnt) - 1u) return (*covered = true);
+    if ((w = wf_def(s, id, OP_LogicalNot))) return wf_goes_on(s, l, w[3], !val, depth + 1u, covered);
+    if ((w = wf_def(s, id, val ? OP_LogicalAnd : OP_LogicalOr)))
+        return wf_goes_on(s, l, w[3], val, depth + 1u, covered) && wf_goes_on(s, l, w[4], val, depth + 1u, covered);
+    return val ? wf_enough_passes(s, l, id) : wf_limit_flag(s, l, id);
+}
+
+/* Can a lane have this from its own value? */
+static bool wf_can_copy(struct waterfalls *s, struct wf_loop *l, UINT32 h, UINT32 id, UINT32 depth)
+{
+    const struct opt_inst *in;
+    const UINT32 *w;
+    UINT32 k;
+    int n;
+
+    if (!wf_inside(s, id) || s->checked[h][id] == s->number) return true;
+    if (depth > 64u) return false;
+    in = &s->fn->insts[s->m->id_fdef_inst[id]];
+    if (in->op == OP_Select || in->op == OP_GroupNonUniformShuffle)
+    {
+        if ((n = wf_leader(s, l, id)) >= 0) return l->half[h].compared >> n & 1u;
+    }
+    if ((in->op == OP_Phi && in->bb == l->path[0]) || in->wc > 64u || !wf_reads(s, in, 0)
+            || (s->m->id_flags[id] & IDF_OTHER_DECOR)) return false;
+    w = s->m->wp.data + in->w_off;
+    for (k = 1; k < in->wc; ++k)
+        if (is_id_operand(w, in->wc, k, false) && !wf_can_copy(s, l, h, w[k], depth + 1u)) return false;
+    s->checked[h][id] = s->number;
+    return true;
+}
+
+static bool wf_opaque(const struct spv_mod *m, UINT32 type)
+{
+    INT32 gi = type < m->id_cap ? m->id_gdef[type] : -1;
+
+    return gi >= 0 && (m->ginsts[gi].op == OP_TypeImage || m->ginsts[gi].op == OP_TypeSampler
+            || m->ginsts[gi].op == OP_TypeSampledImage);
+}
+
+/* Marks a result that is a descriptor of each lane's own. INDEX: is the one of the descriptor such? */
+static void wf_mark(struct spv_mod *m, const UINT32 *w, UINT32 wc, bool index)
+{
+    UINT32 op = w[0] & 0xffffu;
+    bool mark = false;
+
+    if (op == OP_AccessChain) mark = index && wc >= 5u && var_is_desc_array_storage(m, w[3]);
+    else if (op == OP_Load) mark = wf_opaque(m, w[1]) && (m->id_flags[w[3]] & IDF_NONUNIFORM);
+    else if (op == OP_SampledImage) mark = ((m->id_flags[w[3]] | m->id_flags[w[4]]) & IDF_NONUNIFORM) != 0;
+    else if (op == OP_Image || op == OP_CopyObject) mark = wf_opaque(m, w[1]) && (m->id_flags[w[3]] & IDF_NONUNIFORM);
+    if (mark) mod_add_decor(m, w[2], DEC_NonUniform);
+}
+
+static bool wf_mark_callee(struct spv_mod *m, UINT32 id, UINT32 params, UINT32 depth);
+
+/* Marks what depends on the values in OWN, which each lane has its own of, in blocks without a loop, each after those
+ * that lead to it. */
+static bool wf_mark_blocks(struct spv_mod *m, struct opt_fn *fn, const UINT32 *blocks, UINT32 count, UINT8 *own, UINT32 depth)
+{
+    UINT32 i, k, wc, inner;
+    bool own_ways = false; /* the lanes went different ways, which phis tell apart */
+    INT32 ii;
+
+    for (i = 0; i < count; ++i)
+    {
+        for (ii = fn->bbs[blocks[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT32 res = inst_res_id(w);
+
+            wc = fn->insts[ii].wc;
+            for (k = 1, inner = 0; k < wc; ++k)
+            {
+                if (!is_id_operand(w, wc, k, false) || !own[w[k]]) continue;
+                if (res) own[res] = 1;
+                else if (is_terminator_op(fn->insts[ii].op)) own_ways = true;
+                if (fn->insts[ii].op == OP_FunctionCall && k >= 4u && k < 36u) inner |= 1u << (k - 4u);
+            }
+            if (inner && !wf_mark_callee(m, w[3], inner, depth + 1u)) return false;
+            if (!res) continue;
+            if (own_ways && fn->insts[ii].op == OP_Phi) own[res] = 1;
+            if (own[res]) m->id_flags[res] &= ~IDF_WAVE_UNIFORM;
+            w = m->wp.data + fn->insts[ii].w_off;
+            wf_mark(m, w, wc, wc >= 5u && is_id_operand(w, wc, 4u, false) && own[w[4]]);
+        }
+    }
+    return true;
+}
+
+/* A function gets a value of each lane's own in the parameters of PARAMS. */
+static bool wf_mark_callee(struct spv_mod *m, UINT32 id, UINT32 params, UINT32 depth)
+{
+    struct opt_fn *fn = wf_function(m, id);
+    UINT32 i, pos;
+    UINT8 *own;
+    bool ret;
+
+    if (!fn || depth > 4u) return true;
+    if (!(own = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap))) return false;
+    for (i = 0, pos = 0; i < fn->param_cnt && pos + 2u < fn->param_wc; ++i, pos += fn->param_words[pos] >> 16)
+        if (i < 32u && (params >> i & 1u))
+        {
+            own[fn->param_words[pos + 2u]] = 1;
+            m->id_flags[fn->param_words[pos + 2u]] &= ~IDF_WAVE_UNIFORM;
+        }
+    ret = wf_mark_blocks(m, fn, fn->rpo, fn->rpo_cnt, own, depth);
+    HeapFree(GetProcessHeap(), 0, own);
+    return ret;
+}
+
+/* Is this lane left when the loop starts? 0 without memory */
+static UINT32 wf_left_first(struct waterfalls *s, const struct wf_half *half, UINT32 id, INT32 before)
+{
+    UINT32 w[8], wc, k, x;
+
+    if (half->left_first) return half->left_first;
+    if (id == half->mask) return half->mask_first;
+    if (!wf_inside(s, id)) return id;
+    wc = s->fn->insts[s->m->id_fdef_inst[id]].wc; /* the few steps of the test of a bit */
+    memcpy(w, s->m->wp.data + s->fn->insts[s->m->id_fdef_inst[id]].w_off, wc * sizeof(*w));
+    for (k = 3; k < wc; ++k)
+    {
+        if (!(x = wf_left_first(s, half, w[k], before))) return 0;
+        w[k] = x;
+    }
+    return wf_insert(s->m, s->fn, before, w, wc);
+}
+
+/* ID as it is with a lane's own value, 0 without memory */
+static UINT32 wf_copy(struct waterfalls *s, struct wf_loop *l, UINT32 h, UINT32 id, INT32 before)
+{
+    struct spv_mod *m = s->m;
+    const struct opt_inst *in;
+    UINT32 w[64], wc, k, x, changed = 0, i;
+
+    if (!wf_inside(s, id)) return id;
+    if (s->copy[h][id]) return s->copy[h][id];
+    for (i = 0; i < l->leader_cnt; ++i)
+    {
+        if (l->leaders[i].id != id) continue;
+        w[0] = (6u << 16) | OP_Select;
+        w[1] = m->id_type[id];
+        if (!(w[3] = wf_left_first(s, &l->half[h], l->half[h].left, before))) return 0;
+        w[4] = l->leaders[i].own[h];
+        w[5] = id;
+        return s->copy[h][id] = wf_insert(m, s->fn, before, w, 6u);
+    }
+    in = &s->fn->insts[m->id_fdef_inst[id]];
+    wc = in->wc;
+    memcpy(w, m->wp.data + in->w_off, wc * sizeof(*w));
+    for (k = 1; k < wc; ++k)
+    {
+        if (!is_id_operand(w, wc, k, false)) continue;
+        if (!(x = wf_copy(s, l, h, w[k], before))) return 0;
+        if (x != w[k] && k < 36u) changed |= 1u << (k >= 4u ? k - 4u : 31u);
+        w[k] = x;
+    }
+    if (!changed) return s->copy[h][id] = id;
+    i = m->id_flags[id];
+    if (!(x = wf_insert(m, s->fn, before, w, wc))) return 0;
+    if (i & IDF_NOCONTRACT) mod_add_decor(m, x, DEC_NoContraction);
+    if (i & IDF_NONUNIFORM) mod_add_decor(m, x, DEC_NonUniform);
+    w[2] = x;
+    wf_mark(m, w, wc, changed & 1u);
+    if ((w[0] & 0xffffu) == OP_FunctionCall && !wf_mark_callee(m, w[3], changed, 0)) return 0;
+    return s->copy[h][id] = x;
+}
+
+/* The blocks of the loop at block HEAD, if there is one way out that every pass comes by, and no loop in it */
+static bool wf_path(struct waterfalls *s, struct wf_loop *l, UINT32 head, UINT32 *goes_on, bool *val)
+{
+    struct opt_fn *fn = s->fn;
+    UINT32 b, i, k, j, back = UINT32_MAX;
+    const UINT32 *w;
+
+    if (fn->bbs[head].merge_bb >= fn->bb_cnt || fn->bbs[head].pred_cnt != 2u) return false;
+    for (k = 0; k < 2u; ++k)
+    {
+        b = fn->preds[fn->bbs[head].pred_off + k];
+        if (fn->bbs[b].rpo_idx != UINT32_MAX && bb_dominates(fn, head, b)) back = b;
+    }
+    if (back == UINT32_MAX || back == head) return false;
+    l->path[0] = head;
+    l->path[1] = back;
+    l->path_cnt = 2;
+    for (i = 1; i < l->path_cnt; ++i)
+    {
+        if (fn->bbs[l->path[i]].is_loop_hdr) return false;
+        for (k = 0; k < fn->bbs[l->path[i]].pred_cnt; ++k)
+        {
+            b = fn->preds[fn->bbs[l->path[i]].pred_off + k];
+            for (j = 0; j < l->path_cnt && l->path[j] != b; ++j) {}
+            if (j < l->path_cnt) continue;
+            if (l->path_cnt == WF_MAX_BLOCKS || fn->bbs[b].rpo_idx == UINT32_MAX) return false;
+            l->path[l->path_cnt++] = b;
+        }
+    }
+    for (i = 1; i < l->path_cnt; ++i)
+        for (j = i; j > 1u && fn->bbs[l->path[j]].rpo_idx < fn->bbs[l->path[j - 1u]].rpo_idx; --j)
+        {
+            b = l->path[j];
+            l->path[j] = l->path[j - 1u];
+            l->path[j - 1u] = b;
+        }
+
+    l->merge = fn->bbs[fn->bbs[head].merge_bb].label_id;
+    l->back = back;
+    l->back_label = fn->bbs[back].label_id;
+    l->exit = UINT32_MAX;
+    l->straight = true;
+    for (i = 0; i < l->path_cnt; ++i)
+    {
+        const struct opt_bb *bb = &fn->bbs[l->path[i]];
+
+        if (bb->last < 0) return false;
+        w = s->m->wp.data + fn->insts[bb->last].w_off;
+        for (k = 0; k < bb->succ_cnt; ++k)
+        {
+            b = fn->succs[bb->succ_off + k];
+            for (j = 0; j < l->path_cnt && l->path[j] != b; ++j) {}
+            if (j < l->path_cnt) continue;
+            if (fn->bbs[b].label_id != l->merge || l->exit != UINT32_MAX || fn->insts[bb->last].op != OP_BranchConditional
+                    || bb->succ_cnt != 2u) return false;
+            l->exit = l->path[i];
+            *goes_on = w[1];
+            *val = w[3] == l->merge;
+        }
+        if (bb->succ_cnt > 1u && l->exit != l->path[i]) l->straight = false;
+    }
+    return l->exit != UINT32_MAX && bb_dominates(fn, l->exit, back);
+}
+
+struct wf_pair
+{
+    UINT32 word, lane;
+    const struct wf_pair *outer;
+};
+
+static bool wf_own_bit(const struct waterfalls *s, UINT32 word, UINT32 lane, const struct wf_pair *outer, UINT32 depth);
+
+/* A lane's bit of a word, or a flag of the lane: how it is made of others */
+struct wf_bit
+{
+    enum { WF_ATOM, WF_FALSE, WF_TRUE, WF_SAME, WF_NOT, WF_AND, WF_OR, WF_XOR, WF_SELECT } how;
+    UINT32 parts[3], count;
+    bool word[3]; /* is the part a word? */
+};
+
+#define WF_ATOMS 12u /* what is not made of others, in one comparison */
+#define WF_PARTS 64u
+
+struct wf_table
+{
+    UINT32 bits[(1u << WF_ATOMS) / 32u]; /* the result for each state of the atoms */
+};
+
+struct wf_compare
+{
+    const struct waterfalls *s;
+    const struct wf_pair *outer;
+    UINT32 depth;
+    UINT32 atoms[WF_ATOMS], atom_cnt;
+    bool   atom_word[WF_ATOMS];
+    UINT32 seen[2][WF_PARTS], seen_cnt[2]; /* id << 1 | word: all parts of the one and the other */
+    bool   stop;                           /* at what is a part of both */
+    UINT32 filled[2 * WF_PARTS], filled_cnt; /* the same for the tables that are there */
+    struct wf_table tables[2 * WF_PARTS];
+};
+
+static struct wf_bit wf_look_at(const struct waterfalls *s, UINT32 id, bool word)
+{
+    struct wf_bit bit = {WF_ATOM};
+    const UINT32 *w;
+    UINT32 val, x;
+    UINT16 op;
+    bool yes;
+
+    if (word ? is_const32(s->m, id, &val) : is_const_bool(s->m, id, &yes))
+    {
+        if (!word) bit.how = yes ? WF_TRUE : WF_FALSE;
+        else if (!val) bit.how = WF_FALSE;
+        else if (val == UINT32_MAX) bit.how = WF_TRUE;
+        return bit;
+    }
+    if (word && id < s->cap && s->flag_of[id])
+    {
+        bit.how = WF_SAME;
+        bit.count = 1;
+        bit.parts[0] = s->flag_of[id];
+        return bit;
+    }
+    if (!(w = get_fn_def(s->m, s->fn, id, &op, NULL))) return bit;
+    bit.count = 1;
+    bit.parts[0] = w[3];
+    bit.word[0] = word;
+    if (op == OP_CopyObject) bit.how = WF_SAME;
+    else if (op == (word ? OP_Not : OP_LogicalNot)) bit.how = WF_NOT;
+    else if (op == OP_Select)
+    {
+        bit.how = WF_SELECT;
+        bit.count = 3;
+        bit.word[0] = false;
+        bit.parts[1] = w[4];
+        bit.parts[2] = w[5];
+        bit.word[1] = bit.word[2] = word;
+    }
+    else if (word && (x = wf_ballot(s, id)))
+    {
+        bit.how = WF_SAME;
+        bit.parts[0] = x;
+        bit.word[0] = false;
+    }
+    else if (!word && (x = own_bit_test(s->m, s->fn, &s->fn->insts[s->m->id_fdef_inst[id]]))
+            && s->fn->insts[s->m->id_fdef_inst[id]].op == OP_INotEqual)
+    {
+        bit.how = WF_SAME;
+        bit.parts[0] = x;
+        bit.word[0] = true;
+    }
+    else
+    {
+        if (op == (word ? OP_BitwiseAnd : OP_LogicalAnd)) bit.how = WF_AND;
+        else if (op == (word ? OP_BitwiseOr : OP_LogicalOr)) bit.how = WF_OR;
+        else if (op == (word ? OP_BitwiseXor : OP_LogicalNotEqual)) bit.how = WF_XOR;
+        else return bit;
+        bit.count = 2;
+        bit.parts[1] = w[4];
+        bit.word[1] = word;
+    }
+    return bit;
+}
+
+/* All parts, as far as there is room */
+static void wf_find_parts(struct wf_compare *c, UINT32 side, UINT32 id, bool word)
+{
+    UINT32 next, k, j;
+
+    c->seen[side][0] = id << 1 | word;
+    c->seen_cnt[side] = 1;
+    for (next = 0; next < c->seen_cnt[side]; ++next)
+    {
+        struct wf_bit bit = wf_look_at(c->s, c->seen[side][next] >> 1, c->seen[side][next] & 1u);
+
+        for (k = 0; bit.how != WF_ATOM && k < bit.count; ++k)
+        {
+            UINT32 part = bit.parts[k] << 1 | bit.word[k];
+            for (j = 0; j < c->seen_cnt[side] && c->seen[side][j] != part; ++j) {}
+            if (j == c->seen_cnt[side] && j < WF_PARTS) c->seen[side][c->seen_cnt[side]++] = part;
+        }
+    }
+}
+
+static bool wf_is_phi(const struct waterfalls *s, UINT32 id)
+{
+    UINT16 op;
+
+    return get_fn_def(s->m, s->fn, id, &op, NULL) && op == OP_Phi;
+}
+
+/* What ID is in each state of the atoms. NULL if there are too many. */
+static const struct wf_table *wf_fill(struct wf_compare *c, UINT32 id, bool word, UINT32 depth)
+{
+    struct wf_bit bit = {WF_ATOM};
+    const struct wf_table *x[3];
+    struct wf_table *t;
+    UINT32 k, j, part = id << 1 | word;
+    bool both = false;
+
+    for (k = 0; k < c->filled_cnt; ++k) if (c->filled[k] == part) return &c->tables[k];
+    if (depth > 32u || !*c->s->budget) return NULL;
+    --*c->s->budget;
+    if (c->stop)
+    {
+        for (k = 0; k < c->seen_cnt[0] && c->seen[0][k] != part; ++k) {}
+        for (j = 0; j < c->seen_cnt[1] && c->seen[1][j] != part; ++j) {}
+        both = k < c->seen_cnt[0] && j < c->seen_cnt[1];
+    }
+    if (!both) bit = wf_look_at(c->s, id, word);
+    for (k = 0; bit.how != WF_ATOM && k < bit.count; ++k)
+        if (!(x[k] = wf_fill(c, bit.parts[k], bit.word[k], depth + 1u))) return NULL;
+    if (c->filled_cnt == ARRAY_SIZE(c->tables)) return NULL;
+    t = &c->tables[c->filled_cnt];
+    if (bit.how == WF_ATOM)
+    {
+        for (k = 0; k < c->atom_cnt; ++k)
+        {
+            if (c->atom_word[k] == word)
+            {
+                if (c->atoms[k] == id) break;
+            }
+            else if (wf_is_phi(c->s, id) && wf_is_phi(c->s, c->atoms[k])
+                    && wf_own_bit(c->s, word ? id : c->atoms[k], word ? c->atoms[k] : id, c->outer, c->depth + 1u)) break;
+        }
+        if (k == WF_ATOMS) return NULL;
+        if (k == c->atom_cnt)
+        {
+            c->atoms[c->atom_cnt] = id;
+            c->atom_word[c->atom_cnt++] = word;
+        }
+        memset(t, 0, sizeof(*t));
+        for (j = 0; j < 1u << WF_ATOMS; ++j) if (j >> k & 1u) t->bits[j / 32u] |= 1u << (j % 32u);
+    }
+    else for (j = 0; j < ARRAY_SIZE(t->bits); ++j)
+    {
+        switch (bit.how)
+        {
+        case WF_TRUE:   t->bits[j] = UINT32_MAX; break;
+        case WF_SAME:   t->bits[j] = x[0]->bits[j]; break;
+        case WF_NOT:    t->bits[j] = ~x[0]->bits[j]; break;
+        case WF_AND:    t->bits[j] = x[0]->bits[j] & x[1]->bits[j]; break;
+        case WF_OR:     t->bits[j] = x[0]->bits[j] | x[1]->bits[j]; break;
+        case WF_XOR:    t->bits[j] = x[0]->bits[j] ^ x[1]->bits[j]; break;
+        case WF_SELECT: t->bits[j] = (x[0]->bits[j] & x[1]->bits[j]) | (~x[0]->bits[j] & x[2]->bits[j]); break;
+        default:        t->bits[j] = 0; break;
+        }
+    }
+    c->filled[c->filled_cnt++] = part;
+    return t;
+}
+
+/* Is LANE, in each lane that takes part, the bit of WORD for that lane? */
+static bool wf_own_bit(const struct waterfalls *s, UINT32 word, UINT32 lane, const struct wf_pair *outer, UINT32 depth)
+{
+    struct wf_pair here = {word, lane, outer};
+    struct wf_compare *c;
+    const struct wf_pair *p;
+    const struct wf_table *x, *y;
+    const UINT32 *a, *b;
+    UINT32 awc, bwc, k, j, mark;
+    UINT16 aop, bop;
+    bool ret = false;
+
+    for (p = outer; p; p = p->outer) if (p->word == word && p->lane == lane) return true; /* around a loop */
+    if (word < s->cap && s->flag_of[word] == lane) return true;
+    if (depth > 24u || !*s->budget || (word < s->cap && s->no_flag[word] == lane)) return false;
+    --*s->budget;
+    if (!outer) s->proved->count = 0; /* nothing is assumed: what was found stays */
+    mark = s->proved->count;
+    a = get_fn_def(s->m, s->fn, word, &aop, &awc);
+    b = get_fn_def(s->m, s->fn, lane, &bop, &bwc);
+    if (a && b && aop == OP_Phi && bop == OP_Phi)
+    {
+        ret = awc == bwc && s->fn->insts[s->m->id_fdef_inst[lane]].bb == s->fn->insts[s->m->id_fdef_inst[word]].bb;
+        for (k = 3; ret && k < awc; k += 2u)
+        {
+            for (j = 3; j < bwc && b[j + 1u] != a[k + 1u]; j += 2u) {}
+            ret = j < bwc && wf_own_bit(s, a[k], b[j], &here, depth + 1u);
+        }
+    }
+    else if ((c = HeapAlloc(GetProcessHeap(), 0, sizeof(*c))))
+    {
+        /* What is a part of both may be too much to look into, or the reason why they are the same. */
+        c->s = s;
+        c->outer = outer;
+        c->depth = depth;
+        wf_find_parts(c, 0, word, true);
+        wf_find_parts(c, 1, lane, false);
+        for (k = 0; k < 2u && !ret; ++k)
+        {
+            c->stop = !k;
+            c->atom_cnt = c->filled_cnt = 0;
+            ret = (x = wf_fill(c, word, true, 0)) && (y = wf_fill(c, lane, false, 0)) && !memcmp(x, y, sizeof(*x));
+        }
+        HeapFree(GetProcessHeap(), 0, c);
+    }
+    if (!ret)
+    {
+        /* What was found since assumed that this is true. */
+        while (s->proved->count > mark) s->flag_of[s->proved->words[--s->proved->count]] = 0;
+        if (word < s->cap) s->no_flag[word] = lane; /* perhaps for lack of steps, but then it would be so again */
+    }
+    else if (word < s->cap && !s->flag_of[word] && s->proved->count < ARRAY_SIZE(s->proved->words)
+            && (!b || own_bit_test(s->m, s->fn, &s->fn->insts[s->m->id_fdef_inst[lane]]) != word))
+    {
+        s->flag_of[word] = lane;
+        s->proved->words[s->proved->count++] = word;
+    }
+    return ret;
+}
+
+/* The lane is left: with a flag of its own that goes on like the mask, or a test of the mask */
+static bool wf_match_left(const struct waterfalls *s, const struct wf_loop *l, struct wf_half *half, UINT32 id)
+{
+    const UINT32 *phi, *n;
+    UINT32 k, other = 0;
+
+    if (!wf_inside(s, id)) return false;
+    half->left = id;
+    half->left_first = half->left_next = 0;
+    if (own_bit_test(s->m, s->fn, &s->fn->insts[s->m->id_fdef_inst[id]]) == half->mask) return true;
+    if (!(phi = wf_def(s, id, OP_Phi)) || s->fn->insts[s->m->id_fdef_inst[id]].bb != l->path[0]) return false;
+    k = phi[4] == l->back_label ? 3u : 5u;
+    if ((n = wf_def(s, phi[k], OP_LogicalAnd)) && (n[3] == id || n[4] == id))
+        other = (n = wf_def(s, n[3] == id ? n[4] : n[3], OP_LogicalNot)) ? n[3] : 0;
+    else if ((n = wf_def(s, phi[k], OP_LogicalNotEqual)) && (n[3] == id || n[4] == id))
+        other = n[3] == id ? n[4] : n[3];
+    half->left_next = phi[k];
+    half->left_first = phi[8u - k];
+    return other == half->served && wf_own_bit(s, half->mask_first, half->left_first, NULL, 0);
+}
+
+/* Is one of the flags that ID is the and of that the lane is left? */
+static bool wf_find_left(const struct waterfalls *s, const struct wf_loop *l, struct wf_half *half, UINT32 id, UINT32 depth)
+{
+    const UINT32 *w;
+
+    if (depth > 8u) return false;
+    if ((w = wf_def(s, id, OP_LogicalAnd)))
+        return wf_find_left(s, l, half, w[3], depth + 1u) || wf_find_left(s, l, half, w[4], depth + 1u);
+    return wf_match_left(s, l, half, id);
+}
+
+static bool wf_match(struct waterfalls *s, struct wf_loop *l, UINT32 goes_on, bool val)
+{
+    struct spv_mod *m = s->m;
+    struct opt_fn *fn = s->fn;
+    UINT32 i, h, k;
+    bool covered = false;
+    const UINT32 *w, *n;
+    INT32 ii;
+
+    for (i = 0; i < l->path_cnt; ++i)
+    {
+        for (ii = fn->bbs[l->path[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT16 op = fn->insts[ii].op;
+            if (op == OP_Phi && !i && fn->insts[ii].wc != 7u) return false;
+            if (op == OP_GroupNonUniformBallot || op == OP_GroupNonUniformShuffle)
+            {
+                /* All lanes have to come by. */
+                if (!bb_dominates(fn, l->path[i], l->back)) return false;
+            }
+            else if (op != OP_LoopMerge && op != OP_SelectionMerge && !is_terminator_op(op)
+                    && !wf_reads(s, &fn->insts[ii], 0)) return false;
+        }
+    }
+    for (ii = fn->bbs[l->path[0]].first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+    {
+        struct wf_half half = {0};
+        UINT32 other = 0;
+
+        w = m->wp.data + fn->insts[ii].w_off;
+        if (w[1] != m->t_u32) continue;
+        k = w[4] == l->back_label ? 3u : 5u;
+        half.mask = w[2];
+        half.mask_next = w[k];
+        half.mask_first = w[8u - k];
+        if ((n = wf_def(s, w[k], OP_BitwiseAnd)) && (n[3] == w[2] || n[4] == w[2]))
+            other = (n = wf_def(s, n[3] == w[2] ? n[4] : n[3], OP_Not)) ? n[3] : 0;
+        else if ((n = wf_def(s, w[k], OP_BitwiseXor)) && (n[3] == w[2] || n[4] == w[2]))
+            other = n[3] == w[2] ? n[4] : n[3];
+        /* It makes no difference whether only lanes that are left are taken off. */
+        while ((n = wf_def(s, other, OP_BitwiseAnd)) && (n[3] == w[2] || n[4] == w[2])) other = n[3] == w[2] ? n[4] : n[3];
+        if (!other || !(half.served = wf_ballot(s, other)) || !wf_def(s, half.served, OP_LogicalAnd)
+                || !wf_find_left(s, l, &half, half.served, 0)) continue;
+        if (l->half_cnt == 2u) return false;
+        l->half[l->half_cnt++] = half;
+    }
+    if (!l->half_cnt || (l->half_cnt == 2u && !l->straight)) return false;
+    for (h = 0; h < l->half_cnt; ++h) if (!wf_same(s, l, h, l->half[h].served, 0) || !l->half[h].compared) return false;
+    if (!wf_goes_on(s, l, goes_on, val, 0, &covered) || !covered) return false;
+    /* Which way it goes within a pass has to be a matter of what the lane itself has, too. */
+    for (i = 0; i < l->path_cnt; ++i)
+    {
+        ii = fn->bbs[l->path[i]].last;
+        if (l->path[i] == l->exit || fn->bbs[l->path[i]].succ_cnt < 2u) continue;
+        if (!wf_can_copy(s, l, 0, m->wp.data[fn->insts[ii].w_off + 1u], 0)) return false;
+    }
+    return true;
+}
+
+/* The same bits in the type they had before, within the loop */
+static UINT32 wf_bits(const struct waterfalls *s, UINT32 id)
+{
+    const UINT32 *w;
+
+    while ((w = wf_def(s, id, OP_Bitcast)) || (w = wf_def(s, id, OP_CopyObject))) id = w[3];
+    return id;
+}
+
+/* The half that a value is kept for, if that is what the phi of the loop is for, and the select that does it.
+ * -1 otherwise */
+static int wf_kept(const struct waterfalls *s, const struct wf_loop *l, UINT32 id, INT32 *select)
+{
+    const UINT32 *w, *phi;
+    UINT32 h, old;
+
+    id = wf_bits(s, id);
+    if (!(w = wf_def(s, id, OP_Select))) return -1;
+    old = wf_bits(s, w[5]);
+    if (!(phi = wf_def(s, old, OP_Phi)) || s->fn->insts[s->m->id_fdef_inst[old]].bb != l->path[0]
+            || wf_bits(s, phi[4] == l->back_label ? phi[3] : phi[5]) != id) return -1;
+    *select = s->m->id_fdef_inst[id];
+    for (h = 0; h < l->half_cnt; ++h) if (w[3] == l->half[h].served) return h;
+    return -1;
+}
+
+static bool wf_used_after(const struct waterfalls *s, UINT32 id)
+{
+    UINT32 k;
+
+    for (k = s->use_at[id]; k < s->use_at[id + 1u]; ++k)
+        if (s->loop_of[s->fn->insts[s->uses[k]].bb] != s->number) return true;
+    return false;
+}
+
+static bool wf_can_leave(struct waterfalls *s, struct wf_loop *l)
+{
+    UINT32 i, h, id;
+    INT32 ii, select;
+    int kept;
+
+    for (i = 0; i < l->path_cnt; ++i)
+    {
+        for (ii = s->fn->bbs[l->path[i]].first; ii >= 0; ii = s->fn->insts[ii].next)
+        {
+            if (!(id = inst_res_id(s->m->wp.data + s->fn->insts[ii].w_off)) || id >= s->cap || !wf_used_after(s, id)) continue;
+            for (h = 0; h < l->half_cnt; ++h) if (id == l->half[h].left_next || id == l->half[h].mask_next) break;
+            if (h < l->half_cnt || id == l->limit_next) continue;
+            if ((kept = wf_kept(s, l, id, &select)) < 0) return false;
+            if (!wf_can_copy(s, l, kept, s->m->wp.data[s->fn->insts[select].w_off + 4u], 0)) return false;
+        }
+    }
+    return true;
+}
+
+/* With a single value for each lane nothing needs to be copied: put it in the place of what the first lane has. */
+static bool wf_replace_leaders(struct waterfalls *s, struct wf_loop *l)
+{
+    struct spv_mod *m = s->m;
+    struct opt_fn *fn = s->fn;
+    UINT32 n, i, k, x[WF_MAX_LEADERS], w[6];
+    UINT8 *own;
+    INT32 ii;
+    bool ret;
+
+    for (n = 0; n < l->leader_cnt; ++n)
+    {
+        INT32 def = m->id_fdef_inst[l->leaders[n].id], next = fn->insts[def].next;
+
+        x[n] = 0;
+        if (!(l->half[0].compared >> n & 1u)) continue;
+        w[0] = (6u << 16) | OP_Select;
+        w[1] = m->id_type[l->leaders[n].id];
+        if (!(w[3] = wf_left_first(s, &l->half[0], l->half[0].left, next))) return false;
+        w[4] = l->leaders[n].own[0];
+        w[5] = l->leaders[n].id;
+        if (!(x[n] = wf_insert(m, fn, next, w, 6u))) return false;
+    }
+    if (!(own = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap))) return false;
+    for (n = 0; n < l->leader_cnt; ++n) if (x[n]) own[x[n]] = 1;
+    for (i = 0; i < l->path_cnt; ++i)
+    {
+        for (ii = fn->bbs[l->path[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT32 *inst = m->wp.data + fn->insts[ii].w_off;
+
+            for (n = 0; n < l->leader_cnt; ++n)
+            {
+                if (!x[n] || inst_res_id(inst) == x[n]) continue;
+                for (k = 1; k < fn->insts[ii].wc; ++k)
+                    if (inst[k] == l->leaders[n].id && is_id_operand(inst, fn->insts[ii].wc, k, false)) inst[k] = x[n];
+            }
+        }
+    }
+    ret = wf_mark_blocks(m, fn, l->path, l->path_cnt, own, 0);
+    HeapFree(GetProcessHeap(), 0, own);
+    return ret;
+}
+
+static bool wf_rewrite_loop(struct waterfalls *s, struct wf_loop *l)
+{
+    struct spv_mod *m = s->m;
+    struct opt_fn *fn = s->fn;
+    UINT32 i, h, x, yes = mod_get_const_bool(m, true), no = mod_get_const_bool(m, false), w[4];
+    UINT32 zero = mod_get_const32(m, m->t_u32, 0);
+    INT32 ii, prev, select;
+    int kept;
+
+    if (!yes || !no || !zero) return false;
+    if (l->half_cnt == 1u)
+    {
+        if (!wf_replace_leaders(s, l)) return false;
+    }
+    else for (i = 0; i < l->path_cnt; ++i)
+    {
+        for (ii = fn->bbs[l->path[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT32 id = inst_res_id(m->wp.data + fn->insts[ii].w_off);
+
+            if (!id || id >= s->cap || !wf_used_after(s, id) || (kept = wf_kept(s, l, id, &select)) < 0) continue;
+            if (!(x = wf_copy(s, l, kept, m->wp.data[fn->insts[select].w_off + 4u], select))) return false;
+            m->wp.data[fn->insts[select].w_off + 4u] = x;
+        }
+    }
+    for (h = 0; h < l->half_cnt; ++h)
+    {
+        /* All that are left are served, and then none is left. */
+        UINT32 *served = m->wp.data + fn->insts[m->id_fdef_inst[l->half[h].served]].w_off;
+        served[3] = l->half[h].left;
+        served[4] = yes;
+        w[0] = (4u << 16) | OP_CopyObject;
+        w[1] = m->t_u32;
+        w[2] = l->half[h].mask_next;
+        w[3] = zero;
+        if (!wf_rewrite(m, fn, m->id_fdef_inst[w[2]], w, 4u)) return false;
+        if (!l->half[h].left_next) continue;
+        w[1] = m->t_bool;
+        w[2] = l->half[h].left_next;
+        w[3] = no;
+        if (!wf_rewrite(m, fn, m->id_fdef_inst[w[2]], w, 4u)) return false;
+    }
+    for (ii = fn->bbs[l->path[0]].first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+    {
+        const UINT32 *phi = m->wp.data + fn->insts[ii].w_off;
+
+        w[0] = (4u << 16) | OP_CopyObject;
+        w[1] = phi[1];
+        w[2] = phi[2];
+        w[3] = phi[4] == l->back_label ? phi[5] : phi[3];
+        if (!wf_rewrite(m, fn, ii, w, 4u)) return false;
+    }
+    for (i = 0; i < 2u; ++i)
+    {
+        /* The merge instructions of the head and of the way out */
+        ii = fn->bbs[i ? l->exit : l->path[0]].last;
+        prev = fn->insts[ii].prev;
+        if (prev < 0 || (fn->insts[prev].op != OP_LoopMerge && fn->insts[prev].op != OP_SelectionMerge)) continue;
+        fn->insts[prev].dead = 1;
+        bb_unlink_inst(fn, prev);
+    }
+    w[0] = (2u << 16) | OP_Branch;
+    w[1] = l->merge;
+    return wf_rewrite(m, fn, fn->bbs[l->exit].last, w, 2u);
+}
+
+/* Removes what only the loops needed. A call that reads counts as an effect elsewhere. */
+static bool wf_clean(struct waterfalls *s)
+{
+    struct spv_mod *m = s->m;
+    struct opt_fn *fn = s->fn;
+    UINT32 *used = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap * sizeof(*used));
+    UINT32 i, k, id;
+    INT32 ii, prev;
+
+    if (!used) return false;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            for (k = 1; k < fn->insts[ii].wc; ++k) if (is_id_operand(w, fn->insts[ii].wc, k, false)) ++used[w[k]];
+        }
+    for (i = fn->rpo_cnt; i--;)
+    {
+        if (!s->loop_of[fn->rpo[i]]) continue;
+        for (ii = fn->bbs[fn->rpo[i]].last; ii >= 0; ii = prev)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+
+            prev = fn->insts[ii].prev;
+            if (!(id = inst_res_id(w)) || used[id]) continue;
+            if (fn->insts[ii].op != OP_GroupNonUniformBallot && fn->insts[ii].op != OP_GroupNonUniformShuffle
+                    && !wf_reads(s, &fn->insts[ii], 0)) continue;
+            for (k = 1; k < fn->insts[ii].wc; ++k) if (is_id_operand(w, fn->insts[ii].wc, k, false)) --used[w[k]];
+            fn->insts[ii].dead = 1;
+            bb_unlink_inst(fn, ii);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, used);
+    return true;
+}
+
+/* Is every kind of descriptor allowed to differ between lanes? */
+static bool wf_supported(const struct spv_mod *m)
+{
+    static const UINT32 caps[] = {5301, 5306, 5307, 5308, 5309, 5311, 5312}; /* ShaderNonUniform, *ArrayNonUniformIndexing */
+    UINT32 i, k, have = 0;
+
+    for (i = 0; i < m->ginst_cnt; ++i)
+    {
+        if (m->ginsts[i].dead || m->ginsts[i].op != OP_Capability) continue;
+        for (k = 0; k < ARRAY_SIZE(caps); ++k) if (m->wp.data[m->ginsts[i].w_off + 1u] == caps[k]) have |= 1u << k;
+    }
+    return have == (1u << ARRAY_SIZE(caps)) - 1u;
+}
+
+static bool fn_waterfalls(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    struct wf_proved proved;
+    struct waterfalls s = {m, fn};
+    UINT32 i, k, b, wc, goes_on = 0, total = 0, loops = 0, done = 0, budget;
+    const UINT32 *w;
+    bool ret = false, val = false;
+    INT32 ii;
+
+    for (i = 0; i < fn->rpo_cnt; ++i) loops += fn->bbs[fn->rpo[i]].is_loop_hdr;
+    if (!loops || !wf_supported(m)) return true;
+
+    s.budget = &budget;
+    s.proved = &proved;
+    s.cap = m->id_cap;
+    s.use_at = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (s.cap + 2u) * sizeof(*s.use_at));
+    s.loop_of = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt * sizeof(*s.loop_of));
+    s.callee = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->fn_cnt);
+    for (k = 0; k < 2u; ++k)
+    {
+        s.copy[k] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, s.cap * sizeof(*s.copy[k]));
+        s.checked[k] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, s.cap * sizeof(*s.checked[k]));
+    }
+    s.flag_of = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, s.cap * sizeof(*s.flag_of));
+    s.no_flag = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, s.cap * sizeof(*s.no_flag));
+    if (!s.use_at || !s.loop_of || !s.callee || !s.copy[0] || !s.copy[1] || !s.checked[0] || !s.checked[1]
+            || !s.flag_of || !s.no_flag) goto done;
+
+    /* Count the users of each id in the place after its own, then put them where they start. */
+    for (i = 0; i < fn->rpo_cnt; ++i)
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            w = m->wp.data + fn->insts[ii].w_off;
+            wc = fn->insts[ii].wc;
+            for (k = 1; k < wc; ++k) if (is_id_operand(w, wc, k, false) && w[k] < s.cap) { ++s.use_at[w[k] + 2u]; ++total; }
+        }
+    for (i = 2; i < s.cap + 2u; ++i) s.use_at[i] += s.use_at[i - 1u];
+    if (!(s.uses = HeapAlloc(GetProcessHeap(), 0, (total + 1u) * sizeof(*s.uses)))) goto done;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+        for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            w = m->wp.data + fn->insts[ii].w_off;
+            wc = fn->insts[ii].wc;
+            for (k = 1; k < wc; ++k) if (is_id_operand(w, wc, k, false) && w[k] < s.cap) s.uses[s.use_at[w[k] + 1u]++] = ii;
+        }
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        struct wf_loop l = {{0}};
+
+        b = fn->rpo[i];
+        if (!fn->bbs[b].is_loop_hdr || !wf_path(&s, &l, b, &goes_on, &val)) continue;
+        ++s.number;
+        budget = 4096;
+        for (k = 0; k < l.path_cnt; ++k) s.loop_of[l.path[k]] = s.number;
+        if (wf_match(&s, &l, goes_on, val) && wf_can_leave(&s, &l))
+        {
+            if (!wf_rewrite_loop(&s, &l)) goto done;
+            ++done;
+        }
+        else for (k = 0; k < l.path_cnt; ++k) s.loop_of[l.path[k]] = 0;
+    }
+    if (done)
+    {
+        if (!fn_build_cfg_dom(m, fn) || !wf_clean(&s)) goto done;
+        *changed_out = m->strip_again = true;
+    }
+    ret = true;
+
+done:
+    for (k = 0; k < 2u; ++k)
+    {
+        HeapFree(GetProcessHeap(), 0, s.copy[k]);
+        HeapFree(GetProcessHeap(), 0, s.checked[k]);
+    }
+    HeapFree(GetProcessHeap(), 0, s.flag_of);
+    HeapFree(GetProcessHeap(), 0, s.no_flag);
+    HeapFree(GetProcessHeap(), 0, s.callee);
+    HeapFree(GetProcessHeap(), 0, s.loop_of);
+    HeapFree(GetProcessHeap(), 0, s.uses);
+    HeapFree(GetProcessHeap(), 0, s.use_at);
     return ret;
 }
 
@@ -7706,6 +9259,7 @@ static UINT32 demand_same_as(struct demand *d, const struct opt_inst *in, const 
     {
         int neutral = in->op == OP_LogicalAnd;
 
+        if (d->rep[w[2]]) return d->rep[w[2]];
         if (demand_value(d, ctx, w[3]) == neutral) return w[4];
         if (demand_value(d, ctx, w[4]) == neutral) return w[3];
     }
@@ -7927,13 +9481,24 @@ static bool fn_demand(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
         if (d.facts[b] == XS_DEMAND_NEVER) d.facts[b] = 0; /* never runs */
     }
 
-    /* select(c, x, y) is x if x comes down to y whenever c is false. */
+    /* select(c, x, y) is x if x comes down to y whenever c is false. And what follows from a condition adds nothing to it:
+     * a && any(a) is a, which is what skipping code that no lane wants leaves behind. */
     for (i = 0; i < fn->rpo_cnt; ++i)
     {
         for (ii = fn->bbs[fn->rpo[i]].first; ii >= 0; ii = fn->insts[ii].next)
         {
             const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
 
+            if (m->late_demand && (fn->insts[ii].op == OP_LogicalAnd || fn->insts[ii].op == OP_LogicalOr))
+            {
+                int neutral = fn->insts[ii].op == OP_LogicalAnd;
+                UINT32 k;
+
+                if (demand_atom(&d, w[3]) >= XS_DEMAND_FALSE || demand_atom(&d, w[4]) >= XS_DEMAND_FALSE) continue;
+                for (k = 3; k <= 4u && !d.rep[w[2]]; ++k)
+                    if (demand_value(&d, demand_add(&d, 0, w[k], neutral), w[7u - k]) == neutral) d.rep[w[2]] = w[k];
+                continue;
+            }
             if (fn->insts[ii].op != OP_Select || fn->insts[ii].wc != 6u || demand_atom(&d, w[3]) >= XS_DEMAND_FALSE)
                 continue;
             if (demand_reaches(&d, demand_add(&d, 0, w[3], false), w[4], w[5])) d.rep[w[2]] = w[4];
@@ -8400,6 +9965,245 @@ static bool fn_simplify_cfg(struct spv_mod *m, struct opt_fn *fn, bool *changed_
     return true;
 }
 
+/* A selection that does nothing but skip an arm: block B goes to the arm if *COND holds and to the merge block at once if
+ * not. The arm is entered at *ARM and has one way out, from *LAST to *MERGE. */
+static bool skips_an_arm(const struct spv_mod *m, const struct opt_fn *fn, UINT32 b, UINT32 *cond, UINT32 *arm,
+        UINT32 *last, UINT32 *merge)
+{
+    INT32 br = fn->bbs[b].last, sel, prev;
+    const UINT32 *w;
+    UINT32 k, s;
+
+    if (br < 0 || fn->insts[br].op != OP_BranchConditional || (sel = fn->insts[br].prev) < 0
+            || fn->insts[sel].op != OP_SelectionMerge) return false;
+    w = m->wp.data + fn->insts[br].w_off;
+    if (w[2] == w[3] || w[3] != m->wp.data[fn->insts[sel].w_off + 1]) return false;
+    *cond = w[1];
+    *arm = *last = *merge = UINT32_MAX;
+    for (k = 0; k < fn->bbs[b].succ_cnt; ++k)
+    {
+        s = fn->succs[fn->bbs[b].succ_off + k];
+        if (fn->bbs[s].label_id == w[3]) *merge = s;
+        else if (fn->bbs[s].label_id == w[2]) *arm = s;
+    }
+    if (*merge == UINT32_MAX || *arm == UINT32_MAX || fn->bbs[*arm].pred_cnt != 1u || fn->bbs[*merge].pred_cnt != 2u
+            || fn->bbs[*arm].is_merge_target || fn->bbs[*arm].is_cont_target || fn->bbs[*arm].is_loop_hdr) return false;
+    for (k = 0; k < 2u; ++k)
+    {
+        s = fn->preds[fn->bbs[*merge].pred_off + k];
+        if (s != b) *last = s;
+    }
+    if (*last == UINT32_MAX || !bb_dominates(fn, *arm, *last) || (br = fn->bbs[*last].last) < 0
+            || fn->insts[br].op != OP_Branch) return false;
+    prev = fn->insts[br].prev;
+    return prev < 0 || (fn->insts[prev].op != OP_SelectionMerge && fn->insts[prev].op != OP_LoopMerge);
+}
+
+/* Whether everything in block B up to its branch can be done before the selection that merges there. */
+static bool goes_before_selection(const struct spv_mod *m, const struct opt_fn *fn, UINT32 b)
+{
+    INT32 ii, end = bb_term_insert_point(fn, b);
+
+    for (ii = fn->bbs[b].first; ii >= 0 && ii != end; ii = fn->insts[ii].next)
+    {
+        const struct opt_inst *in = &fn->insts[ii];
+
+        if (!is_gvn_pure_inst(m, fn, in) || reads_memory(m, fn, in) || is_group_vote_op(in->op)
+                || (in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap)
+                || (in->op >= OP_DPdx && in->op <= OP_DPdyCoarse)) return false;
+    }
+    return ii == end && end >= 0;
+}
+
+static void set_phi_way(struct spv_mod *m, struct opt_fn *fn, UINT32 b, UINT32 from, UINT32 to)
+{
+    INT32 ii;
+    UINT32 k;
+
+    for (ii = fn->bbs[b].first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+    {
+        UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+
+        for (k = 4; k < fn->insts[ii].wc; k += 2)
+            if (w[k] == from) w[k] = to;
+    }
+}
+
+/* Two selections in a row that skip their arms on the same condition become one: `if (c) A; x; if (c) B;` is
+ * `x; if (c) { A; B; }` if x neither reads what A may have written nor has an effect of its own. Everything in memory
+ * keeps its order. */
+static bool fn_merge_guards(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT8 *busy;
+    UINT32 i;
+    bool again = true;
+
+    while (again)
+    {
+        again = false;
+        if (!(busy = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt))) return false;
+        for (i = 0; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 b = fn->rpo[i], c0, c1, arm0, arm1, last0, last1, mid, merge;
+            INT32 ii, br, to;
+
+            if (busy[b] || !skips_an_arm(m, fn, b, &c0, &arm0, &last0, &mid)) continue;
+            if (busy[mid] || fn->bbs[mid].is_cont_target || fn->bbs[mid].is_loop_hdr
+                    || !skips_an_arm(m, fn, mid, &c1, &arm1, &last1, &merge) || c0 != c1) continue;
+            if (busy[arm0] || busy[last0] || busy[arm1] || busy[last1] || busy[merge]
+                    || !goes_before_selection(m, fn, mid)) continue;
+            busy[b] = busy[mid] = busy[arm0] = busy[last0] = busy[arm1] = busy[last1] = busy[merge] = 1;
+
+            to = bb_term_insert_point(fn, b);
+            while ((ii = fn->bbs[mid].first) != bb_term_insert_point(fn, mid))
+            {
+                bb_unlink_inst(fn, ii);
+                bb_insert_before(fn, b, to, ii);
+            }
+            br = fn->bbs[b].last;
+            m->wp.data[fn->insts[br].w_off + 3] = fn->bbs[merge].label_id;
+            m->wp.data[fn->insts[fn->insts[br].prev].w_off + 1] = fn->bbs[merge].label_id;
+            m->wp.data[fn->insts[fn->bbs[last0].last].w_off + 1] = fn->bbs[arm1].label_id;
+            set_phi_way(m, fn, merge, fn->bbs[mid].label_id, fn->bbs[b].label_id);
+            set_phi_way(m, fn, arm1, fn->bbs[mid].label_id, fn->bbs[last0].label_id);
+            again = true;
+        }
+        HeapFree(GetProcessHeap(), 0, busy);
+        if (again)
+        {
+            *changed_out = true;
+            if (!fn_build_cfg_dom(m, fn)) return false;
+        }
+    }
+    return true;
+}
+
+/* The block in front of the loop at HDR, if there is one that does nothing else than to go there. */
+static UINT32 loop_front(const struct opt_fn *fn, UINT32 hdr)
+{
+    UINT32 k, p, pre = UINT32_MAX;
+    INT32 br;
+
+    for (k = 0; k < fn->bbs[hdr].pred_cnt; ++k)
+    {
+        p = fn->preds[fn->bbs[hdr].pred_off + k];
+        if (bb_dominates(fn, hdr, p)) continue;
+        if (pre != UINT32_MAX) return UINT32_MAX;
+        pre = p;
+    }
+    if (pre == UINT32_MAX || (br = fn->bbs[pre].last) < 0 || fn->insts[br].op != OP_Branch) return UINT32_MAX;
+    br = fn->insts[br].prev;
+    if (br >= 0 && (fn->insts[br].op == OP_SelectionMerge || fn->insts[br].op == OP_LoopMerge)) return UINT32_MAX;
+    return pre;
+}
+
+/* Whether ID is there at the end of block B, or comes from block ARM. */
+static bool is_known_at(const struct spv_mod *m, const struct opt_fn *fn, UINT32 id, UINT32 b, UINT32 arm)
+{
+    UINT32 bb;
+
+    if (id >= m->id_cap) return false;
+    if (m->id_fdef_fn[id] != (INT32)(fn - m->fns) || m->id_fdef_inst[id] < 0) return true;
+    bb = fn->insts[m->id_fdef_inst[id]].bb;
+    return bb == arm || bb_dominates(fn, bb, b);
+}
+
+/* Whether the selection that block B ends with is the same in all passes of the loop behind PRE: the condition, and what
+ * its arms, a block each at most, do. B is always run if the loop is. */
+static bool is_same_selection(const struct spv_mod *m, const struct opt_fn *fn, UINT32 b, UINT32 pre, bool steady, UINT32 *merge)
+{
+    INT32 br = fn->bbs[b].last, sel, ii;
+    UINT32 k, s, v, ways = 0;
+    const UINT32 *w;
+
+    if (br < 0 || fn->insts[br].op != OP_BranchConditional || (sel = fn->insts[br].prev) < 0
+            || fn->insts[sel].op != OP_SelectionMerge) return false;
+    w = m->wp.data + fn->insts[br].w_off;
+    *merge = fn->bbs[b].merge_bb;
+    if (*merge >= fn->bb_cnt || w[2] == w[3] || !is_known_at(m, fn, w[1], pre, UINT32_MAX)
+            || fn->bbs[*merge].is_cont_target || fn->bbs[*merge].is_loop_hdr) return false;
+    for (k = 0; k < fn->bbs[b].succ_cnt; ++k)
+    {
+        s = fn->succs[fn->bbs[b].succ_off + k];
+        ++ways;
+        if (s == *merge) continue;
+        if (fn->bbs[s].pred_cnt != 1u || fn->bbs[s].succ_cnt != 1u || fn->succs[fn->bbs[s].succ_off] != *merge
+                || fn->bbs[s].is_merge_target || fn->bbs[s].is_cont_target || fn->bbs[s].is_loop_hdr
+                || fn->insts[fn->bbs[s].last].op != OP_Branch) return false;
+        for (ii = fn->bbs[s].first; ii != fn->bbs[s].last; ii = fn->insts[ii].next)
+        {
+            if (!is_licm_safe_inst(m, fn, NULL, &fn->insts[ii], pre, true, true, steady)) return false;
+            w = m->wp.data + fn->insts[ii].w_off;
+            for (v = 1; v < fn->insts[ii].wc; ++v)
+                if (is_id_operand(w, fn->insts[ii].wc, v, false) && !is_known_at(m, fn, w[v], pre, s)) return false;
+        }
+    }
+    if (fn->bbs[*merge].pred_cnt != ways) return false;
+    for (ii = fn->bbs[*merge].first; ii >= 0 && fn->insts[ii].op == OP_Phi; ii = fn->insts[ii].next)
+    {
+        w = m->wp.data + fn->insts[ii].w_off;
+        for (v = 3; v + 1u < fn->insts[ii].wc; v += 2)
+        {
+            /* From the way it comes in, or from in front of the loop. */
+            for (k = 0, s = UINT32_MAX; k < fn->bbs[*merge].pred_cnt; ++k)
+                if (fn->bbs[fn->preds[fn->bbs[*merge].pred_off + k]].label_id == w[v + 1u]) s = fn->preds[fn->bbs[*merge].pred_off + k];
+            if (s == UINT32_MAX || !is_known_at(m, fn, w[v], pre, s == b ? UINT32_MAX : s)) return false;
+        }
+    }
+    return true;
+}
+
+/* A selection that goes the same way in every pass of a loop, to arms that give the same in every pass, goes in front of
+ * the loop. What is merged there can be what loads in the loop depend on, which then can go as well. The block B of the
+ * selection goes on with what stood behind it, and the merge block, left with its phis, is the new front of the loop. */
+static bool fn_hoist_selections(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 i, j, k, b, hdr, pre, last, loop_merge, merge = UINT32_MAX;
+    bool steady;
+    INT32 ii, nxt;
+
+    for (i = fn->rpo_cnt; i-- > 0; )
+    {
+        hdr = fn->rpo[i];
+        if (!fn->bbs[hdr].is_loop_hdr || (pre = loop_front(fn, hdr)) == UINT32_MAX) continue;
+        loop_merge = fn->bbs[hdr].merge_bb;
+        last = loop_exit_dominator(fn, hdr, loop_merge);
+        steady = loop_keeps_memory(m, fn, hdr, loop_merge);
+        for (j = i; j < fn->rpo_cnt; ++j)
+        {
+            b = fn->rpo[j];
+            if (!bb_dominates(fn, hdr, b) || (loop_merge < fn->bb_cnt && bb_dominates(fn, loop_merge, b))
+                    || !bb_dominates(fn, b, last) || !is_same_selection(m, fn, b, pre, steady, &merge)) continue;
+
+            /* The way into the loop waits at the merge block, the selection goes to the front. */
+            ii = fn->bbs[pre].last;
+            bb_unlink_inst(fn, ii);
+            for (k = 0; k < 2u; ++k)
+            {
+                nxt = k ? fn->bbs[b].last : fn->insts[fn->bbs[b].last].prev;
+                bb_unlink_inst(fn, nxt);
+                bb_append_inst(fn, pre, nxt);
+            }
+            for (nxt = fn->bbs[merge].first; nxt >= 0 && fn->insts[nxt].op == OP_Phi; nxt = fn->insts[nxt].next) ;
+            while (nxt >= 0)
+            {
+                INT32 next = fn->insts[nxt].next;
+                bb_unlink_inst(fn, nxt);
+                bb_append_inst(fn, b, nxt);
+                nxt = next;
+            }
+            bb_append_inst(fn, merge, ii);
+            for (k = 0; k < fn->bbs[merge].succ_cnt; ++k)
+                set_phi_way(m, fn, fn->succs[fn->bbs[merge].succ_off + k], fn->bbs[merge].label_id, fn->bbs[b].label_id);
+            set_phi_way(m, fn, hdr, fn->bbs[pre].label_id, fn->bbs[merge].label_id);
+            set_phi_way(m, fn, merge, fn->bbs[b].label_id, fn->bbs[pre].label_id);
+            *changed_out = true;
+            return fn_build_cfg_dom(m, fn);
+        }
+    }
+    return true;
+}
+
 /* ============================================================================
  * Pass 6b: Mark-Sweep DCE (Instructions, Functions, Globals, Decorations)
  * ============================================================================ */
@@ -8410,7 +10214,7 @@ static bool is_side_effect_inst(const struct spv_mod *m, const struct opt_inst *
     if (is_terminator_op(op) || op == OP_SelectionMerge || op == OP_LoopMerge
             || op == OP_Store || op == OP_ImageWrite || op == OP_ControlBarrier
             || op == OP_MemoryBarrier || op == OP_AtomicStore
-            || op == OP_EmitMeshTasksEXT || op == OP_SetMeshOutputsEXT
+            || op == OP_EmitMeshTasksEXT || op == OP_SetMeshOutputsEXT || is_ray_query_step(op)
             || (op >= OP_AtomicExchange && op <= OP_AtomicXor))
         return true;
     if (op == OP_FunctionCall)
@@ -8788,6 +10592,434 @@ static bool mod_emit_compact(struct spv_mod *m, UINT32 **words_out, UINT32 *wc_o
     *words_out = out;
     *wc_out = pos;
     return true;
+}
+
+/* ============================================================================
+ * Shared Reads
+ * ============================================================================
+ *
+ * The two halves of a guest wave of 64 lanes are in one host subgroup, so what
+ * it reads through a descriptor is read twice, with one descriptor and two
+ * coordinates. Which kind of view the descriptor holds is found out in the
+ * helper function that reads, by each call, and can only come out the same.
+ *
+ * Make one function of such calls: its branches are taken once, and each arm
+ * has the reads of all. The helper has to do nothing but read, and its branches
+ * must not depend on an argument that differs. The later calls move up to the
+ * first one, so their arguments have to be there and nothing between them may
+ * write or order memory. Works on the words of a finished module. */
+
+#define SHARED_READS_MAX_CALLS  8u
+#define SHARED_READS_MAX_PARAMS 32u
+
+struct read_fn
+{
+    UINT32 id, start, end;
+    UINT32 param_cnt;
+    UINT32 calls;                 /* that are left */
+    bool   reads;                 /* and does nothing else */
+    bool   gone;
+};
+
+/* One function for COPIES calls of another one */
+struct read_group
+{
+    UINT32 fn;
+    UINT32 differ;                /* a bit for each parameter there is one of for each call */
+    UINT32 copies;
+    UINT32 id, result_type;
+};
+
+struct read_call
+{
+    UINT32 pos, group;
+    UINT32 next;                  /* call with the same result, 0 for none */
+    bool   first;
+};
+
+struct shared_reads
+{
+    const UINT32 *w;
+    UINT32 wc, body, next_id;     /* body: where the functions start */
+    struct read_fn *fns;
+    UINT32 fn_cnt;
+    struct read_group *groups;
+    UINT32 group_cnt, group_cap;
+    struct read_call *calls;      /* from 1 on */
+    UINT32 call_cnt;
+    UINT32 *call_at;              /* of an instruction: which one of the calls it is */
+    UINT32 *def;                  /* where an id is defined */
+    UINT32 *copy_id;              /* in the function being copied: the first of its ids in the copy */
+    UINT8  *differs;              /* and whether there is one for each call */
+    struct word_pool types, decorations, code;
+    bool failed;
+};
+
+static void sr_put(struct shared_reads *s, struct word_pool *p, const UINT32 *w, UINT32 wc)
+{
+    if (wp_alloc(p, w, wc) == UINT32_MAX) s->failed = true;
+}
+
+/* Instructions that calculate or read, and can as well do it somewhat earlier or for several calls */
+static bool is_read_or_pure_op(UINT32 op)
+{
+    return op == OP_Undef || op == OP_ExtInst || op == OP_Load || op == OP_AccessChain || op == OP_ArrayLength
+            || (op >= OP_VectorExtractDynamic && op <= OP_CopyObject)
+            || (op >= OP_SampledImage && op <= OP_ImageRead)
+            || (op >= OP_Image && op <= OP_ImageQuerySamples)
+            || (op >= OP_ConvertFToU && op <= OP_BitCount) || (op >= OP_DPdx && op <= OP_FwidthCoarse)
+            || op == OP_Phi;
+}
+
+static struct read_fn *sr_function(const struct shared_reads *s, UINT32 id)
+{
+    UINT32 i;
+
+    for (i = 0; i < s->fn_cnt; ++i) if (s->fns[i].id == id) return &s->fns[i];
+    return NULL;
+}
+
+/* Finds what there is one of for each call when the arguments in DIFFER are not the same. False if a branch is. */
+static bool sr_spread(struct shared_reads *s, const struct read_fn *f, UINT32 differ)
+{
+    UINT32 pos, wc, k, id, n = 0;
+
+    for (pos = f->start; pos < f->end; pos += wc)
+    {
+        const UINT32 *w = s->w + pos;
+        UINT16 op = w[0] & 0xffffu;
+        bool d = false;
+
+        wc = w[0] >> 16;
+        if (op == OP_Function || op == OP_Label) continue;
+        if (op == OP_FunctionParameter) d = (differ >> n++) & 1u;
+        else for (k = 1; k < wc && !d; ++k) d = is_id_operand(w, wc, k, false) && s->differs[w[k]];
+        if ((id = inst_res_id(w))) s->differs[id] = d;
+        else if (d && op != OP_ReturnValue) return false;
+    }
+    return true;
+}
+
+/* A type of the new functions, which there must not be twice */
+static UINT32 sr_type(struct shared_reads *s, UINT32 *type, UINT32 wc)
+{
+    UINT32 pos;
+
+    type[0] |= wc << 16;
+    for (pos = 0; pos < s->types.count; pos += s->types.data[pos] >> 16)
+        if (s->types.data[pos] == type[0] && !memcmp(s->types.data + pos + 2, type + 2, (wc - 2) * sizeof(*type)))
+            return s->types.data[pos + 1];
+    type[1] = s->next_id++;
+    sr_put(s, &s->types, type, wc);
+    return type[1];
+}
+
+static void sr_copy_function(struct shared_reads *s, struct read_group *g)
+{
+    UINT32 type[3 + SHARED_READS_MAX_PARAMS * SHARED_READS_MAX_CALLS], out[3 + SHARED_READS_MAX_CALLS];
+    const struct read_fn *f = &s->fns[g->fn];
+    const UINT32 *head = s->w + f->start, *fn_type = s->w + s->def[head[4]];
+    UINT32 pos, wc, i, k, c, n = 3, id, new_type;
+
+    sr_spread(s, f, g->differ);
+    type[0] = OP_TypeStruct;
+    for (c = 0; c < g->copies; ++c) type[2 + c] = head[1];
+    g->result_type = sr_type(s, type, 2 + g->copies);
+    type[0] = OP_TypeFunction;
+    type[2] = g->result_type;
+    for (i = 0; i < f->param_cnt; ++i)
+        for (c = 0; c < ((g->differ >> i) & 1u ? g->copies : 1u); ++c) type[n++] = fn_type[3 + i];
+    new_type = sr_type(s, type, n);
+    g->id = s->next_id++;
+
+    for (pos = f->start; pos < f->end; pos += s->w[pos] >> 16)
+    {
+        if (pos == f->start || !(id = inst_res_id(s->w + pos))) continue;
+        s->copy_id[id] = s->next_id;
+        s->next_id += s->differs[id] ? g->copies : 1u;
+    }
+    for (pos = f->start; pos < f->end; pos += wc)
+    {
+        const UINT32 *w = s->w + pos;
+        UINT16 op = w[0] & 0xffffu;
+        UINT32 res = inst_res_id(w), at;
+
+        wc = w[0] >> 16;
+        if (op == OP_Function)
+        {
+            out[0] = w[0];
+            out[1] = g->result_type;
+            out[2] = g->id;
+            out[3] = 0; /* no wish about inlining */
+            out[4] = new_type;
+            sr_put(s, &s->code, out, 5);
+            continue;
+        }
+        if (op == OP_ReturnValue)
+        {
+            out[0] = ((3u + g->copies) << 16) | OP_CompositeConstruct;
+            out[1] = g->result_type;
+            out[2] = s->next_id++;
+            for (c = 0; c < g->copies; ++c)
+                out[3 + c] = s->copy_id[w[1]] ? s->copy_id[w[1]] + (s->differs[w[1]] ? c : 0u) : w[1];
+            sr_put(s, &s->code, out, 3 + g->copies);
+            out[0] = w[0];
+            out[1] = s->next_id - 1u;
+            sr_put(s, &s->code, out, 2);
+            continue;
+        }
+        for (c = 0; c < (res && s->differs[res] ? g->copies : 1u); ++c)
+        {
+            at = s->code.count;
+            sr_put(s, &s->code, w, wc);
+            if (s->failed) return;
+            for (k = 1; k < wc; ++k)
+            {
+                bool is_res = res && k == (inst_res_type(w) ? 2u : 1u);
+                if ((is_res || is_id_operand(w, wc, k, false)) && s->copy_id[w[k]])
+                    s->code.data[at + k] = s->copy_id[w[k]] + (s->differs[w[k]] ? c : 0u);
+            }
+        }
+    }
+    for (pos = 5; pos < s->body; pos += wc)
+    {
+        const UINT32 *w = s->w + pos;
+
+        wc = w[0] >> 16;
+        if ((w[0] & 0xffffu) != OP_Decorate || s->def[w[1]] <= f->start || s->def[w[1]] >= f->end) continue;
+        for (c = 0; c < (s->differs[w[1]] ? g->copies : 1u); ++c)
+        {
+            UINT32 at = s->decorations.count;
+            sr_put(s, &s->decorations, w, wc);
+            if (s->failed) return;
+            s->decorations.data[at + 1] = s->copy_id[w[1]] + c;
+        }
+    }
+    /* The ids of other functions are not in there. */
+    for (pos = f->start; pos < f->end; pos += s->w[pos] >> 16)
+        if ((id = inst_res_id(s->w + pos))) s->copy_id[id] = 0;
+}
+
+static UINT32 sr_group(struct shared_reads *s, UINT32 fn, UINT32 differ, UINT32 copies)
+{
+    struct read_group *g;
+    UINT32 i;
+
+    for (i = 0; i < s->group_cnt; ++i)
+        if (s->groups[i].fn == fn && s->groups[i].differ == differ && s->groups[i].copies == copies) return i;
+    if (s->group_cnt == s->group_cap)
+    {
+        UINT32 cap = s->group_cap ? s->group_cap * 2u : 16u;
+        g = s->groups ? HeapReAlloc(GetProcessHeap(), 0, s->groups, cap * sizeof(*g))
+                      : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*g));
+        if (!g) { s->failed = true; return 0; }
+        s->groups = g;
+        s->group_cap = cap;
+    }
+    g = &s->groups[s->group_cnt];
+    memset(g, 0, sizeof(*g));
+    g->fn = fn;
+    g->differ = differ;
+    g->copies = copies;
+    sr_copy_function(s, g);
+    return s->group_cnt++;
+}
+
+/* Finds the calls that can be one with the call at POS, in its block, and takes them. */
+static void sr_collect(struct shared_reads *s, UINT32 pos, UINT32 max_calls)
+{
+    const UINT32 *w = s->w + pos;
+    struct read_fn *f = sr_function(s, w[3]);
+    UINT32 found[SHARED_READS_MAX_CALLS], n = 1, differ = 0, at, i, k, group;
+
+    if (!f || !f->reads || !f->param_cnt || f->param_cnt > SHARED_READS_MAX_PARAMS || f->param_cnt + 4u != w[0] >> 16) return;
+    found[0] = pos;
+    for (at = pos + (w[0] >> 16); at < s->wc && n < max_calls; at += s->w[at] >> 16)
+    {
+        const UINT32 *o = s->w + at;
+        UINT32 op = o[0] & 0xffffu, more = differ;
+
+        if (op != OP_FunctionCall)
+        {
+            /* Votes and shuffles don't touch memory. */
+            if (is_read_or_pure_op(op) || is_group_vote_op(op)
+                    || (op >= OP_GroupNonUniformAll && op <= OP_GroupNonUniformQuadSwap)) continue;
+            break; /* the end of the block, or something that writes or orders */
+        }
+        if (o[3] != w[3])
+        {
+            const struct read_fn *other = sr_function(s, o[3]);
+            if (other && other->reads) continue;
+            break;
+        }
+        if (s->call_at[at]) continue;
+        for (k = 0; k < f->param_cnt; ++k)
+        {
+            if (s->def[o[4 + k]] >= pos) break;
+            if (o[4 + k] != w[4 + k]) more |= 1u << k;
+        }
+        if (k < f->param_cnt || !more || !sr_spread(s, f, more)) continue;
+        differ = more;
+        found[n++] = at;
+    }
+    if (n < 2) return;
+    group = sr_group(s, f - s->fns, differ, n);
+    if (s->failed) return;
+    f->calls -= n;
+    for (i = 0; i < n; ++i)
+    {
+        struct read_call *c = &s->calls[++s->call_cnt];
+        c->pos = found[i];
+        c->group = group;
+        c->first = !i;
+        c->next = i + 1u < n ? s->call_cnt + 1u : 0u;
+        s->call_at[found[i]] = s->call_cnt;
+    }
+}
+
+/* The one call for C and those after it, and its results under the names they had */
+static void sr_emit_call(struct shared_reads *s, struct word_pool *out, UINT32 c)
+{
+    const struct read_group *g = &s->groups[s->calls[c].group];
+    const UINT32 *w = s->w + s->calls[c].pos;
+    UINT32 head[4], extract[5], at = out->count, k, i, n = 0;
+
+    head[0] = OP_FunctionCall;
+    head[1] = g->result_type;
+    head[2] = s->next_id++;
+    head[3] = g->id;
+    sr_put(s, out, head, 4);
+    for (k = 0; k < s->fns[g->fn].param_cnt; ++k)
+        for (i = c; i; i = (g->differ >> k) & 1u ? s->calls[i].next : 0u) sr_put(s, out, s->w + s->calls[i].pos + 4 + k, 1);
+    if (s->failed) return;
+    out->data[at] |= (out->count - at) << 16;
+    extract[0] = (5u << 16) | OP_CompositeExtract;
+    extract[1] = w[1];
+    extract[3] = head[2];
+    for (i = c; i; i = s->calls[i].next)
+    {
+        extract[2] = s->w[s->calls[i].pos + 2];
+        extract[4] = n++;
+        sr_put(s, out, extract, 5);
+    }
+}
+
+/* Leaves the module as it is if there is nothing to share, or no memory. */
+static void mod_share_reads(UINT32 **words_inout, UINT32 *wc_inout, UINT32 max_calls)
+{
+    struct shared_reads s = {0};
+    struct word_pool out = {0};
+    UINT32 pos, wc, id, fn_cap = 0, calls = 0, decor_end = 0, bound, i;
+    struct read_fn *f = NULL;
+
+    s.w = *words_inout;
+    s.wc = *wc_inout;
+    if (max_calls > SHARED_READS_MAX_CALLS) max_calls = SHARED_READS_MAX_CALLS;
+    if (s.wc < 5u || max_calls < 2u) return;
+    bound = s.next_id = s.w[3];
+    for (pos = 5; pos < s.wc; pos += wc)
+    {
+        UINT32 op = s.w[pos] & 0xffffu;
+        wc = s.w[pos] >> 16;
+        if (!wc || wc > s.wc - pos) return;
+        if (op == OP_Function) { if (!fn_cap++) s.body = pos; }
+        else if (op == OP_FunctionCall) calls++;
+        else if (op == OP_Decorate || op == OP_MemberDecorate) decor_end = pos + wc;
+    }
+    if (calls < 2u) return;
+
+    s.fns = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn_cap * sizeof(*s.fns));
+    s.calls = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (calls + 1u) * sizeof(*s.calls));
+    s.call_at = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, s.wc * sizeof(*s.call_at));
+    s.def = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bound * sizeof(*s.def));
+    s.copy_id = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bound * sizeof(*s.copy_id));
+    s.differs = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bound);
+    if (!s.fns || !s.calls || !s.call_at || !s.def || !s.copy_id || !s.differs) goto done;
+
+    for (pos = 5; pos < s.wc; pos += s.w[pos] >> 16)
+    {
+        const UINT32 *w = s.w + pos;
+        UINT32 op = w[0] & 0xffffu;
+
+        if ((id = inst_res_id(w)))
+        {
+            if (id >= bound) goto done;
+            s.def[id] = pos;
+        }
+        if (pos < s.body) continue;
+        if (op == OP_Function)
+        {
+            f = &s.fns[s.fn_cnt++];
+            f->id = w[2];
+            f->start = pos;
+            f->reads = true;
+        }
+        else if (op == OP_FunctionParameter) f->param_cnt++;
+        else if (op == OP_FunctionEnd) f->end = pos + 1u;
+        /* No loops: then what an instruction uses is always before it. */
+        else if (op != OP_Label && op != OP_SelectionMerge && op != OP_Unreachable && op != OP_ReturnValue
+                && op != OP_Branch && op != OP_BranchConditional && op != OP_Switch && !is_read_or_pure_op(op))
+            f->reads = false;
+    }
+    for (pos = s.body; pos < s.wc; pos += s.w[pos] >> 16)
+        if ((s.w[pos] & 0xffffu) == OP_FunctionCall && (f = sr_function(&s, s.w[pos + 3]))) f->calls++;
+
+    for (pos = s.body; pos < s.wc && !s.failed; pos += s.w[pos] >> 16)
+        if ((s.w[pos] & 0xffffu) == OP_FunctionCall && !s.call_at[pos]) sr_collect(&s, pos, max_calls);
+    if (s.failed || !s.call_cnt) goto done;
+
+    /* A helper that nothing calls any more goes, with what decorates its ids. */
+    for (i = 0; i < s.fn_cnt; ++i) s.fns[i].gone = s.fns[i].reads && !s.fns[i].calls && s.fns[i].param_cnt;
+    sr_put(&s, &out, s.w, 5);
+    for (pos = 5; pos < s.wc && !s.failed; pos += wc)
+    {
+        const UINT32 *w = s.w + pos;
+        UINT32 op = w[0] & 0xffffu;
+
+        wc = w[0] >> 16;
+        if (pos == s.body)
+        {
+            if (s.types.count) sr_put(&s, &out, s.types.data, s.types.count);
+            if (s.code.count) sr_put(&s, &out, s.code.data, s.code.count);
+        }
+        if (op == OP_Function && (f = sr_function(&s, w[2])) && f->gone)
+        {
+            wc = f->end - pos;
+            continue;
+        }
+        if (s.call_at[pos])
+        {
+            if (s.calls[s.call_at[pos]].first) sr_emit_call(&s, &out, s.call_at[pos]);
+            continue;
+        }
+        if (op == OP_Decorate)
+        {
+            for (i = 0; i < s.fn_cnt; ++i)
+                if (s.fns[i].gone && s.def[w[1]] > s.fns[i].start && s.def[w[1]] < s.fns[i].end) break;
+            if (i == s.fn_cnt) sr_put(&s, &out, w, wc);
+        }
+        else sr_put(&s, &out, w, wc);
+        if (pos + wc == decor_end && s.decorations.count) sr_put(&s, &out, s.decorations.data, s.decorations.count);
+    }
+    if (s.failed) goto done;
+    out.data[3] = s.next_id;
+    HeapFree(GetProcessHeap(), 0, *words_inout);
+    *words_inout = out.data;
+    *wc_inout = out.count;
+    out.data = NULL;
+
+done:
+    HeapFree(GetProcessHeap(), 0, out.data);
+    HeapFree(GetProcessHeap(), 0, s.types.data);
+    HeapFree(GetProcessHeap(), 0, s.decorations.data);
+    HeapFree(GetProcessHeap(), 0, s.code.data);
+    HeapFree(GetProcessHeap(), 0, s.groups);
+    HeapFree(GetProcessHeap(), 0, s.fns);
+    HeapFree(GetProcessHeap(), 0, s.calls);
+    HeapFree(GetProcessHeap(), 0, s.call_at);
+    HeapFree(GetProcessHeap(), 0, s.def);
+    HeapFree(GetProcessHeap(), 0, s.copy_id);
+    HeapFree(GetProcessHeap(), 0, s.differs);
 }
 
 /* ============================================================================
@@ -9460,6 +11692,23 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
     m.licm_auto = !hdr_env && xs_spv_feature_on("XS_SPV_LICM_AUTO");
     m.demand = xs_spv_feature_on("XS_SPV_DEMAND");
     m.own_bits = xs_spv_feature_on("XS_SPV_OWN_BITS");
+    m.full_masks = m.own_bits && xs_spv_feature_opt_in("XS_SPV_FULL_MASKS");
+    m.late_demand = m.demand && xs_spv_feature_opt_in("XS_SPV_LATE_DEMAND");
+    m.memory_states = xs_spv_feature_on("XS_SPV_MEMORY_STATES");
+    m.waterfalls = xs_spv_feature_opt_in("XS_SPV_WATERFALLS");
+    m.store_runs = xs_spv_feature_opt_in("XS_SPV_STORE_RUNS");
+    m.loop_loads = xs_spv_feature_opt_in("XS_SPV_LOOP_LOADS");
+    m.join_ballots = xs_spv_feature_opt_in("XS_SPV_JOIN_BALLOTS");
+    m.pass_loads = m.entry_exec_model == 5365u /* MeshEXT */ && xs_spv_feature_opt_in("XS_SPV_PASS_LOADS");
+    for (fi = 0; fi < m.fn_cnt; ++fi) m.pass_loads = m.pass_loads && !m.fns[fi].has_mem_write;
+    /* Only what exports no attributes, like shadows. There the time follows the number of instructions. With attributes
+     * the same change took from 0.82 to 1.15 of the time, for no reason that is known. 2 is for those as well. */
+    for (fi = 0; fi < m.ginst_cnt && m.pass_loads && strtoul(getenv("XS_SPV_PASS_LOADS"), NULL, 10) < 2u; ++fi)
+        if (!m.ginsts[fi].dead && m.ginsts[fi].op == OP_Decorate && m.ginsts[fi].wc == 4u
+                && m.wp.data[m.ginsts[fi].w_off + 2u] == 30u /* Location */) m.pass_loads = false;
+    /* With memory the same from start to end, a function that only reads gives the same for the same arguments. */
+    for (fi = 0; fi < m.fn_cnt && m.pass_loads; ++fi)
+        if (m.fns[fi].only_reads && m.fns[fi].fn_id < m.id_cap) m.id_flags[m.fns[fi].fn_id] |= IDF_PURE_FN;
 
     /* Step 1: Build CFG + Dominators and run pruned mem2reg on every function.
      * On massive CFGs (>4096 reachable BBs, e.g. 20k-32k-BB megakernels), skip
@@ -9495,7 +11744,8 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
         for (round = 0; round < 4u; ++round)
         {
             bool any_changed = false;
-            if (round < 2u) mod_strip_const_nonuniform(&m, &any_changed);
+            if (round < 2u || m.strip_again) mod_strip_const_nonuniform(&m, &any_changed);
+            m.strip_again = false;
             for (fi = 0; fi < m.fn_cnt; ++fi)
             {
                 struct opt_fn *fn = &m.fns[fi];
@@ -9505,6 +11755,7 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 {
                     if (!fn_local_mem2reg(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 }
+                if (m.join_ballots && !fn_join_ballots(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!giant_fn && m.own_bits && !fn_own_bits(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_simplify_guarded_nested_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_combine_nested_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
@@ -9516,10 +11767,21 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 if (round < 2u) fn_opt_mul_legacy(&m, fn, opt_flags, &any_changed);
                 if (round < 2u && !giant_fn)
                 {
-                    if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                    bool again = true;
+                    while (again)
+                    {
+                        if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                        again = false;
+                        if (m.pass_loads && !fn_hoist_selections(&m, fn, &again)) { mod_free(&m); return false; }
+                        any_changed = any_changed || again;
+                    }
                 }
                 fn_dedup_barriers(&m, fn, &any_changed);
+                if (m.store_runs && !giant_fn && !fn_merge_guards(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_simplify_cfg(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                /* Needs the loops simplified, and leaves something to simplify. */
+                if (m.waterfalls && !giant_fn && round < 3u && !fn_waterfalls(&m, fn, &any_changed))
+                { mod_free(&m); return false; }
             }
             if (round == 0u) mod_strip_const_nonuniform(&m, &any_changed);
             if (!mod_dce(&m)) { mod_free(&m); return false; }
@@ -9573,6 +11835,12 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 {
                     struct opt_fn *fn = &m.fns[fi];
                     if (fn->dead) continue;
+                    /* The selects are new, and so is what they make redundant. */
+                    if (m.late_demand && fn->rpo_cnt <= 4096u)
+                    {
+                        if (m.own_bits && !fn_own_bits(&m, fn, &cleanup_changed)) { mod_free(&m); return false; }
+                        fn_demand(&m, fn, &cleanup_changed);
+                    }
                     if (!fn_simplify_guarded_nested_selects(&m, fn, &cleanup_changed))
                     { mod_free(&m); return false; }
                     if (!fn_combine_nested_selects(&m, fn, &cleanup_changed))
@@ -9610,5 +11878,12 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
     HeapFree(GetProcessHeap(), 0, *words_inout);
     *words_inout = new_words;
     *word_count_inout = new_wc;
+
+    /* Step 4: One helper call for reads through the same descriptor. A number above 1 is how many at most. */
+    if (xs_spv_feature_opt_in("XS_SPV_SHARED_READS"))
+    {
+        UINT32 max_calls = strtoul(getenv("XS_SPV_SHARED_READS"), NULL, 10);
+        mod_share_reads(words_inout, word_count_inout, max_calls < 2u ? 2u : max_calls);
+    }
     return true;
 }

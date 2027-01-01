@@ -1361,6 +1361,32 @@ static FORCEINLINE void copy_tile_span(BYTE *linear, BYTE *tile, const UINT32 *o
             count - grouped, bpe, 1, detile, disjoint);
 }
 
+/* Thin single-sample tiles without XOR have independent X and Y bits.
+ * For 8 and 16 byte elements the first 16 bytes are contiguous. Each
+ * 64-byte group repeats the same two low X contributions, so we only
+ * need a table lookup for the group origin. */
+static FORCEINLINE void detile_full_row(BYTE *dst, const BYTE *src, const UINT32 *offsets,
+        UINT32 elements, UINT32 tile_width, UINT32 block_log2, UINT32 bpe)
+{
+    UINT32 step = offsets[16 / bpe], pair = offsets[32 / bpe];
+    UINT32 x, i;
+
+    for (x = 0; x < elements; x += tile_width)
+    {
+        for (i = 0; i < tile_width; i += 64 / bpe)
+        {
+            const BYTE *p = src + offsets[i];
+
+            memcpy(dst, p, 16);
+            memcpy(dst + 16, p + step, 16);
+            memcpy(dst + 32, p + pair, 16);
+            memcpy(dst + 48, p + pair + step, 16);
+            dst += 64;
+        }
+        if (x + tile_width < elements) src += 1u << block_log2;
+    }
+}
+
 HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_swizzle *swiz,
         void *tiled_base, UINT32 subresource, void *linear_data,
         UINT32 row_pitch, UINT32 slice_pitch, bool detile, UINT32 first_row, UINT32 end_row,
@@ -1440,6 +1466,8 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                 + (UINT64)ml->WidthElements * bpe;
         bool disjoint = tiled_start <= linear_start ? linear_start - tiled_start >= (tiled_size ? tiled_size : plane->SizeBytes)
                 : tiled_start - linear_start >= linear_size;
+        bool full_rows = detile && disjoint && !tx && !swiz->is_xor && !swiz->thick && swiz->samples == 1
+                && swiz->block_log2 >= 12 && (bpe == 8 || bpe == 16) && !(ml->WidthElements & (bw - 1));
         UINT32 max_run = 1;
 
         /* Preserve the original element copy order for overlapping ranges. */
@@ -1464,6 +1492,17 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                 BYTE *lin_row = lin_slice + (UINT64)(y - linear_first_row) * row_pitch;
                 UINT32 column_xor = first_x;
                 UINT32 bx = first_bx, first = first_el;
+
+                if (full_rows)
+                {
+                    const BYTE *src = tiled + row_block_base + y_pat;
+
+                    if (bpe == 8)
+                        detile_full_row(lin_row, src, table->pat_x, ml->WidthElements, bw, swiz->block_log2, 8);
+                    else
+                        detile_full_row(lin_row, src, table->pat_x, ml->WidthElements, bw, swiz->block_log2, 16);
+                    continue;
+                }
 
                 for (x = 0; x < ml->WidthElements; ++bx, first = 0)
                 {

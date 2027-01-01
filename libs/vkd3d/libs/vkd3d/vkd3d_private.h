@@ -298,7 +298,8 @@ struct vkd3d_fence_worker
     struct vkd3d_waiting_fence *fences;
     size_t fences_size;
 
-    struct vkd3d_queue *queue;
+    /* A logical queue can be redirected before its first submission. */
+    struct d3d12_command_queue *owner;
     struct d3d12_device *device;
 };
 
@@ -846,7 +847,7 @@ struct vkd3d_resource_view
         VkImageView vk_image_view;
         VkSampler vk_sampler;
     } u;
-    VkBufferView vk_counter_view;
+    struct vkd3d_view *counter_view;
     const struct vkd3d_format *format;
     union
     {
@@ -1783,7 +1784,10 @@ struct vkd3d_queue
     uint64_t retire_next_seq;
     uint64_t retire_inflight_seq;
     uint64_t retire_completed_seq;
+    struct vkd3d_mutex retire_mutex;
+    struct list retire_pending;
     uint64_t retire_enqueued_execs;
+    /* Enqueue sequence through which all executes have submitted or been cancelled. */
     uint64_t retire_submitted_execs;
 
     uint64_t completed_sequence_number;

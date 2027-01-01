@@ -251,6 +251,61 @@ static int check_mesh_pipeline_readiness(ID3D12Device9 *device, struct xs_cmd_li
     return 0;
 }
 
+/* Exercise the Scarlett command-list slots with a mock domain PSO. A
+ * descriptor-free host shader pair also checks for actual raster output.
+ * The closed list must read the current source on every submission. */
+#define DOMAIN_RECORDS 75
+static UINT domain_offset(UINT i)
+{
+    return i < 70 ? 260 + 32 * i : 65536 - 12 - (DOMAIN_RECORDS - i - 1) * 32;
+}
+
+static int record_domain(struct xs_cmd_list *cl, struct xs_pso *pso, struct xs_cmd_sig *sig,
+        struct xs_resource *records, ID3D12Resource *readback, UINT *offsets, bool batch)
+{
+    typedef UINT32 (WINAPI *barrier_fn)(void *, UINT, const D3D12_RESOURCE_BARRIER *);
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    UINT groups = 0, i;
+
+    pso->domain_mesh_1d = true;
+    METHOD(cl, 25, set_root_fn)(cl, pso);
+    for (i = 0; i < DOMAIN_RECORDS; ++i)
+    {
+        UINT64 old = cl->indirect_scratch_used;
+
+        if (i == 67) METHOD(cl, 26, barrier_fn)(cl, 0, NULL);
+        pso->indirect_read_only = i != 68;
+        METHOD(cl, 61, indirect_fn)(cl, sig, 1, records, domain_offset(i), NULL, 0);
+        EXPECT(cl->indirect_scratch);
+        if (old != cl->indirect_scratch_used)
+        {
+            offsets[i] = old;
+            ++groups;
+        }
+        else
+        {
+            EXPECT(batch && cl->ei_batch.jobs > 1);
+            offsets[i] = cl->ei_batch.scratch_offset + XS_INDIRECT_BATCH_STRIDE * (cl->ei_batch.jobs - 1);
+        }
+    }
+    METHOD(cl, 26, barrier_fn)(cl, 0, NULL);
+    EXPECT(!cl->ei_batch.table);
+    /* Full group, remainder, barrier, writer, single, distant tail. */
+    EXPECT(groups == (batch ? 6 : DOMAIN_RECORDS));
+    EXPECT(cl->dev->ei_clamped[3] == groups);
+    EXPECT(cl->indirect_scratch_used <= 65536 - 512);
+    barrier.Transition.pResource = cl->indirect_scratch;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &barrier);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, readback, 512, cl->indirect_scratch, 0, cl->indirect_scratch_used);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &barrier);
+    printf("Domain calls %u groups %u\n", DOMAIN_RECORDS, groups);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const UINT32 colours[] = {0xff0000ff, 0xff00ff00, 0xffff0000};
@@ -293,19 +348,21 @@ int main(int argc, char **argv)
     const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
     const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
     const bool rate_combiner = argc == 6 && !strcmp(argv[3], "--guest-rate-combiner");
-    const bool guest = full || fallback || time_guest || shared_view || null_root || reject_address || sparse_mix || ssbo
+    const bool domain_batch = argc == 4 && !strcmp(argv[3], "--domain-batch");
+    const bool domain = domain_batch || (argc == 4 && !strcmp(argv[3], "--domain-control"));
+    const bool guest = domain || full || fallback || time_guest || shared_view || null_root || reject_address || sparse_mix || ssbo
             || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
     const bool split = paged_split || (guest && !strcmp(argv[3], "--guest-split"));
-    const bool control = short_control || (guest && !strcmp(argv[3], "--guest-control"));
+    const bool control = domain || short_control || (guest && !strcmp(argv[3], "--guest-control"));
     const bool fail_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-fallback");
     const bool address_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-address");
     const bool captured = address_pipeline || fail_pipeline || (argc == 5 && !strcmp(argv[4], "--materialize"));
     const bool translated = guest || (argc == 4 && !strcmp(argv[3], "--translated"));
     const bool unsupported = argc == 4 && !strcmp(argv[3], "--unsupported");
     const bool time_views = argc == 4 && !strcmp(argv[3], "--time-views");
-    const D3D12_ROOT_SIGNATURE_DESC sig = {translated ? ARRAYSIZE(params) - !table : 0, params, 1, &sampler};
+    const D3D12_ROOT_SIGNATURE_DESC sig = {translated && !domain ? ARRAYSIZE(params) - !table : 0, params, !domain, &sampler};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
     const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
@@ -315,7 +372,7 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0,
-        time_offsets ? 32768 : wide ? 8192 : sparse_mix ? 4096 : full || time_guest ? 2048 : 1024,
+        domain ? 65536 : time_offsets ? 32768 : wide ? 8192 : sparse_mix ? 4096 : full || time_guest ? 2048 : 1024,
         1, 1, 1, 0, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -381,6 +438,8 @@ int main(int argc, char **argv)
     UINT64 va, token, replacement;
     UINT set, last_count = 0;
     UINT32 *words, *mapped, *alternate_mapped = NULL, *published_count = NULL;
+    static const UINT32 domain_args[][3] = {{1,0,0}, {0,0,0}, {3,0,1}, {2,3,0}, {1,2,1}, {0,1,1}, {2,1,3}, {65536,0,0}, {2,0,0}};
+    UINT domain_offsets[DOMAIN_RECORDS];
     bool rate_boundary, source_pinned = false;
     get_mesh_address_fn get_mesh_address;
 
@@ -472,8 +531,8 @@ int main(int argc, char **argv)
                     (void **)&guest_pso.mesh_merge_texel_pso));
         }
         stream.root.value = guest_root->host_rs;
-        stream.mesh.value = read_shader(argv[4], UINT_MAX);
-        stream.pixel.value = read_shader(argv[5], UINT_MAX);
+        stream.mesh.value = domain ? read_blob(argv[1]) : read_shader(argv[4], UINT_MAX);
+        stream.pixel.value = domain ? read_blob(argv[2]) : read_shader(argv[5], UINT_MAX);
         EXPECT(stream.mesh.value.pShaderBytecode && stream.pixel.value.pShaderBytecode);
         if (table) ((UINT32 *)stream.pixel.value.pShaderBytecode)[2] = WINE_D3D12_SCARLETT_SPIRV_GENERATOR;
         CHECK(ID3D12Device2_CreatePipelineState(device, &stream_desc, GUID_EXPORT(IID_ID3D12PipelineState), (void **)&pso));
@@ -658,7 +717,12 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList6_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList6_ClearRenderTargetView(list, rtv, zero, 0, NULL);
     va = ID3D12Resource_GetGPUVirtualAddress(records);
-    if (guest)
+    if (domain)
+    {
+        if (record_domain(guest_list, &guest_pso, guest_indirect, guest_records, readback, domain_offsets, domain_batch))
+            return 1;
+    }
+    else if (guest)
     {
         static const UINT32 constants[][2] = {{0, 4}, {1, 20}, {1, 36}};
         static const UINT32 out_of_bounds[] = {1, 512};
@@ -865,7 +929,12 @@ int main(int argc, char **argv)
         UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : fallback && !table ? colours[2]
                 : i || shared_oob || null_root ? 0 : colours[1];
 
-        if (sparse_mix)
+        if (domain)
+        {
+            for (unsigned j = 0; j < DOMAIN_RECORDS; ++j)
+                memcpy(mapped + domain_offset(j) / 4, domain_args[(i + j) % ARRAY_SIZE(domain_args)], 12);
+        }
+        else if (sparse_mix)
         {
             if (i) EXPECT(MapUserPhysicalPages(sparse_root.data, 1, sparse_root.frames + 1));
             right = colours[1 + i];
@@ -895,6 +964,24 @@ int main(int argc, char **argv)
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&words));
         printf("Mesh submission %u yielded %#x and %#x\n", i + 1, words[0], words[3]);
+        if (domain)
+        {
+            for (unsigned j = 0; j < DOMAIN_RECORDS; ++j)
+            {
+                const UINT32 *arg = domain_args[(i + j) % ARRAY_SIZE(domain_args)];
+                UINT32 expected[3];
+
+                EXPECT(!memcmp(mapped + domain_offset(j) / 4, arg, 12));
+                memcpy(expected, arg, 12);
+                if (expected[0] > 65535) memset(expected, 0, 12);
+                if (expected[0] && !expected[1] && !expected[2]) expected[1] = expected[2] = 1;
+                EXPECT(!memcmp(words + 128 + domain_offsets[j] / 4, expected, 12));
+            }
+            for (unsigned j = 0; j < 8; ++j) EXPECT(words[(j >> 2) * 64 + (j & 3)] == colours[1]);
+            ID3D12Resource_Unmap(readback, 0, NULL);
+            printf("Verified %u records including replay %u\n", DOMAIN_RECORDS, i);
+            continue;
+        }
         if (guest && !scarlett->mesh_merge_direct && !two_sources)
             EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
                 && words[136] == (sparse_mix || (!i && !full)));
@@ -902,13 +989,13 @@ int main(int argc, char **argv)
         if (guest) EXPECT(words[64] == colours[0] && words[67] == (table ? colours[2] : split ? 0 : right));
         ID3D12Resource_Unmap(readback, 0, NULL);
     }
-    if (two_sources)
+    if (domain || two_sources)
     {
         typedef HRESULT (WINAPI *reset_allocator_fn)(void *);
 
-        ID3D12Resource_Unmap(alternate_records->host_res, 0, NULL);
+        if (two_sources) ID3D12Resource_Unmap(alternate_records->host_res, 0, NULL);
         CHECK(METHOD(guest_allocator, 8, reset_allocator_fn)(guest_allocator));
-        if (!source_pinned) EXPECT(!IUnknown_Release((IUnknown *)alternate_records));
+        if (two_sources && !source_pinned) EXPECT(!IUnknown_Release((IUnknown *)alternate_records));
     }
     else CHECK(ID3D12CommandAllocator_Reset(allocator));
     if (sparse_mix)

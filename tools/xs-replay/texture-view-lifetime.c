@@ -24,6 +24,12 @@ static PFN_vkFreeMemory free_memory_fn;
 static PFN_vkCreateImageView create_view;
 static PFN_vkDestroyImageView destroy_view;
 static PFN_vkUpdateDescriptorSets update_sets;
+static PFN_vkCreateBufferView create_buffer_view_fn;
+static PFN_vkDestroyBufferView destroy_buffer_view_fn;
+static PFN_vkDestroyBuffer destroy_buffer_fn;
+static VkBufferView uav_counter_view;
+static VkBuffer uav_counter_buffer;
+static volatile LONG track_uav, uav_seq, counter_view_destroyed, counter_buffer_destroyed;
 
 static VkImageView views[VIEWS], current, sampled_current, placed_vk_view;
 static VkImage placed_vk_image;
@@ -37,6 +43,34 @@ static HANDLE changed;
 static HANDLE resume_update;
 static volatile LONG cbv_phase;
 static VkDescriptorBufferInfo first_cbv, last_cbv;
+
+static VkResult WINAPI create_buffer_view(VkDevice device, const VkBufferViewCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkBufferView *view)
+{
+    VkResult vr = create_buffer_view_fn(device, info, allocator, view);
+
+    if (vr == VK_SUCCESS && InterlockedCompareExchange(&track_uav, 0, 0)
+            && info->format == VK_FORMAT_R32_UINT && info->range == sizeof(UINT))
+    {
+        uav_counter_view = *view;
+        uav_counter_buffer = info->buffer;
+    }
+    return vr;
+}
+
+static void WINAPI destroy_buffer_view(VkDevice device, VkBufferView view, const VkAllocationCallbacks *allocator)
+{
+    if (InterlockedCompareExchange(&track_uav, 0, 0) && view && view == uav_counter_view)
+        InterlockedExchange(&counter_view_destroyed, InterlockedIncrement(&uav_seq));
+    destroy_buffer_view_fn(device, view, allocator);
+}
+
+static void WINAPI destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator)
+{
+    if (InterlockedCompareExchange(&track_uav, 0, 0) && buffer && buffer == uav_counter_buffer)
+        InterlockedExchange(&counter_buffer_destroyed, InterlockedIncrement(&uav_seq));
+    destroy_buffer_fn(device, buffer, allocator);
+}
 
 static VkResult WINAPI create_semaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkSemaphore *semaphore)
@@ -170,6 +204,18 @@ static void WINAPI update_descriptors(VkDevice device, uint32_t count, const VkW
     }
 
     update_sets(device, count, writes, copy_count, copies);
+    if (InterlockedCompareExchange(&track_uav, 0, 0))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            const VkWriteDescriptorSet *w = &writes[i];
+
+            if (w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && w->dstArrayElement <= SLOT
+                    && SLOT - w->dstArrayElement < w->descriptorCount
+                    && w->pTexelBufferView[SLOT - w->dstArrayElement] == uav_counter_view)
+                SetEvent(changed);
+        }
+    }
     if (finish_cbv)
     {
         InterlockedExchange(&cbv_phase, 0);
@@ -239,6 +285,21 @@ static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
 
+    if (orig && !strcmp(name, "vkCreateBufferView"))
+    {
+        create_buffer_view_fn = (void *)orig;
+        return (PFN_vkVoidFunction)create_buffer_view;
+    }
+    if (orig && !strcmp(name, "vkDestroyBufferView"))
+    {
+        destroy_buffer_view_fn = (void *)orig;
+        return (PFN_vkVoidFunction)destroy_buffer_view;
+    }
+    if (orig && !strcmp(name, "vkDestroyBuffer"))
+    {
+        destroy_buffer_fn = (void *)orig;
+        return (PFN_vkVoidFunction)destroy_buffer;
+    }
     if (orig && !strcmp(name, "vkCreateSemaphore"))
     {
         create_semaphore_fn = (void *)orig;
@@ -297,6 +358,45 @@ static PFN_vkVoidFunction WINAPI instance_proc(VkInstance instance, const char *
         return (PFN_vkVoidFunction)device_proc;
     }
     return orig;
+}
+
+static int prepare_uav_counter(ID3D12Device *device, ID3D12DescriptorHeap **out)
+{
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = SLOT + 1};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 8192,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {.ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+            .Buffer = {.NumElements = 64, .StructureByteStride = 16, .CounterOffsetInBytes = 4096}};
+    D3D12_CPU_DESCRIPTOR_HANDLE src, dst;
+    ID3D12DescriptorHeap *cpu, *gpu;
+    ID3D12Resource *data, *counter;
+
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &hp, 0, &rd,
+            D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&data)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &hp, 0, &rd,
+            D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&counter)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&cpu)));
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&gpu)));
+    src = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(cpu);
+    dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(gpu);
+    dst.ptr += SLOT * ID3D12Device_GetDescriptorHandleIncrementSize(device, hd.Type);
+    ResetEvent(changed);
+    InterlockedExchange(&track_uav, 1);
+    ID3D12Device_CreateUnorderedAccessView(device, data, counter, &uav, src);
+    CHECK(uav_counter_view && uav_counter_buffer);
+    ID3D12Device_CopyDescriptorsSimple(device, 1, dst, src, hd.Type);
+    CHECK(WaitForSingleObject(changed, 2000) == WAIT_OBJECT_0);
+    CHECK(!ID3D12DescriptorHeap_Release(cpu));
+    CHECK(!ID3D12Resource_Release(counter));
+    CHECK(!counter_buffer_destroyed);
+    CHECK(!counter_view_destroyed);
+    CHECK(!ID3D12Resource_Release(data));
+    CHECK(!counter_view_destroyed && !counter_buffer_destroyed);
+    *out = gpu;
+    return 0;
 }
 
 static int check_concurrent_cbvs(HMODULE backend, ID3D12Device *device)
@@ -498,13 +598,14 @@ int main(int argc, char **argv)
                 .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                 .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 .Texture2D = {.MipLevels = 1}};
-        ID3D12DescriptorHeap *placed_dh;
+        ID3D12DescriptorHeap *placed_dh, *counter_dh;
         ID3D12Resource *placed_image;
         ID3D12Heap *placed_heap;
         ID3D12CommandQueue *queue = NULL;
         ID3D12CommandAllocator *allocator = NULL;
         ID3D12GraphicsCommandList *list = NULL;
 
+        CHECK(!prepare_uav_counter(device, &counter_dh));
         InterlockedExchange(&creating_heap, 1);
         CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap,
                 (void **)&placed_dh)));
@@ -550,9 +651,11 @@ int main(int argc, char **argv)
         CHECK(!placed_view_destroy_seq && !placed_image_destroy_seq && !placed_mem_free_seq);
 
         CHECK(!ID3D12DescriptorHeap_Release(placed_dh));
+        CHECK(!ID3D12DescriptorHeap_Release(counter_dh));
         if (test_counter)
         {
             CHECK(counter_errors && !placed_view_destroy_seq && !placed_image_destroy_seq && !placed_mem_free_seq);
+            CHECK(!counter_view_destroyed && !counter_buffer_destroyed);
             InterlockedExchange(&fail_counter, 0);
             CHECK(!ID3D12CommandQueue_Release(queue));
             ID3D12GraphicsCommandList_Release(list);
@@ -561,6 +664,9 @@ int main(int argc, char **argv)
         }
         CHECK(placed_view_destroy_seq == 1 && placed_image_destroy_seq == 2 && placed_mem_free_seq == 3);
         InterlockedExchange(&placed_tracking, 0);
+        CHECK(counter_view_destroyed == 1 && counter_buffer_destroyed == 2);
+        InterlockedExchange(&track_uav, 0);
+        puts("Copied UAV retained its counter buffer until view retirement.");
     }
 
     CHECK(!check_concurrent_cbvs(backend, device));

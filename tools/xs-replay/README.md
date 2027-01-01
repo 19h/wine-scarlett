@@ -33,7 +33,18 @@ path as `XS_DUMP_TRIGGER`, with `XS_DUMP_TARGETS=trigger`,
 `XS_CAPTURE_PRESENT_ONLY=1`, `XS_DUMP_DIR` and `XS_CORPUS_DIR`.
 The trigger arms the next two PresentX source readbacks. It does not retain
 frames from before the key press. The raw images precede the host HUD and
-frame generation. Trigger-only mode keeps indirect batching and normal
+frame generation. For present-only triggers a queue worker waits for the
+readback fence and writes the images in submission order. A full queue
+holds up to four images and leaves the next request on disk until both
+images fit. Each 3840×2160 RGBA8 readback takes about 32 MiB. Once the
+copy and file write finish, the queue can retain two tightly packed
+readback buffers of up to 64 MiB each for reuse at the same byte size.
+`DUMP_BUFFER` reports reuse and allocation time in QPC ticks. The
+capture index follows the original frame numbers even if the next press
+precedes completion of the previous pair. The HUD reports success after
+the files close. Set `XS_CAPTURE_ASYNC=0` for synchronous comparison.
+RenderDoc and multi-target dumps keep synchronous readback.
+Trigger-only mode keeps indirect batching and normal
 resource sweeps available. Recorder timestamps describe command recording,
 which can precede execution. Check the event and resource IDs to confirm
 coverage. Keep the session private since it can contain GPU memory.
@@ -88,8 +99,10 @@ allocation sender and actual LDS dependencies for Wave32 and Wave64.
 
 For mesh plane exports, use a fresh scratch directory in `$out`. The
 synthetic FSSM cases cover low, high, mixed clip and cull vectors, a
-preceding miscellaneous vector and disabled planes. Check both direct
-stores and the deferred output path with the same input.
+preceding miscellaneous vector, disabled planes, a missing export and a
+plane without an enabled source vector. Unwritten distances default to
+zero and explicit exports take precedence. Check both direct stores and
+the deferred output path with the same input.
 
 ```sh
 python3 work/wine/tools/xs-replay/check-mesh-distances.py generate "$out/planes"
@@ -114,6 +127,18 @@ in the per-vertex built-in block, including in depth-only pipelines.
   bypass the shader cache and are saved as `corpus/probe-KEY.spv`.
   `XS_CAPTURE_WATCH=256x256:2` logs matching texture bindings by size and
   DXGI format during a capture.
+* `XS_CAPTURE_ARGS` accepts the same stage tags for argument-only F7
+  readbacks on native indirect and converted domain calls. A matching
+  full pass takes precedence. The recorder skips direct draws and avoids
+  copying attachments and descriptor tables for argument-only events.
+  Selected calls can split merged work and add GPU barriers during F7.
+  The ordinary submission fence still gates publication. Inspect
+  `passes[].copies[]` entries with role `args` for the buffer offset and
+  `words` (little-endian unsigned 32-bit values for copies up to 32 bytes).
+  Longer records remain in the binary payload. `arguments` on the event
+  describes the signature kind, maximum count and stride. The argument
+  buffer alone does not establish how many records a count buffer allowed
+  or whether a predicated call executed. A hang can prevent publication.
 * To inspect a tessellation domain dispatch, set both `XS_CAPTURE_PASSES`
   and `XS_CAPTURE_VERTICES` to its mesh tag. The `domain` event contains
   the converted arguments consumed by ExecuteIndirect. Mesh export mode
@@ -162,9 +187,22 @@ Each session contains the following evidence.
   bindings and shader candidates. Tag matches alone do not prove identity.
 * `corpus/bindings.jsonl` maps captured pipeline IDs to original stage SHA-256
   hashes and root signature hashes, including uncompiled inputs where
-  present. Use `blobs/`, `rs/`, `state/`, `used-pso.jsonl` and `manifest.jsonl`
+  present. Loading workers prepare mappings for F7 before the first shot.
+  Use the IDs in that frame's `CAPTURE_PSO` records to identify observed
+  bindings. A mapping by itself does not establish that a draw ran.
+  Use `blobs/`, `rs/`, `state/`, `used-pso.jsonl` and `manifest.jsonl`
   under `corpus/` for offline compilation. `spv/` holds available matching
   cached modules. A missing cache entry does not prove a missing shader.
+  New manifests and F7 shader candidates include a `variant` object. Its
+  `kind` is `ordinary`, `compute_batch` or `mesh_batch`. Batched variants
+  include the record layout used to translate the stage. A mesh batch
+  can include a pixel shader. When a batch bypasses the shared cache,
+  Wine saves the compiled module as `corpus/probe-KEY.spv`. F7 and
+  `xs-fault-report.py --manifest` prefer that file over a disk entry
+  with the same key. The report keeps the logical cache name and records
+  the session filename in `captured`. Older rows without a variant have unknown
+  layout. Match the cache file in the queue report to distinguish variants
+  with identical guest inputs. A candidate alone cannot establish execution.
 * `scene.json` lists completed Vulkan captures. An app-controlled capture can
   report UINT32_MAX as its RenderDoc frame. Only for these single-frame
   entries the runner accepts the separately recorded `xs_present` number.
@@ -185,6 +223,11 @@ Use `check-capture-index.py` to test indexing, `mod/play-kbm.sh --test` for
 key edges, and `xs-present-parity.exe --capture` with the above environment
 on the software Vulkan fixture. Expect captures at frames 3 and 6 and
 source readbacks in red, green, green, red order.
+Repeat in an empty output directory with `--capture-gated` and
+`XS_MAX_INFLIGHT=0 XS_DIRECT_PRESENT=0` on the software fixture.
+The first present of each pair must return while a host fence blocks
+execution. Its raw file must be absent until the gate opens. Compare
+all four files byte for byte with the synchronous control.
 
 ## Device loss reports
 
@@ -252,6 +295,26 @@ the corresponding `corpus/blobs/` and `corpus/rs/` files for offline tests.
 With `--output`, the terminal also prints the device loss summary, including
 only Xids with a matching PID. Without it, stdout remains JSON.
 
+The report keeps the last 16 explicit queue fence timeouts and the eight
+longest individual 3D frame intervals of at least 250 ms in
+`queue_fence_timeouts` and `long_frames.longest`. A timeout on its own
+does not establish device loss. The frame number at a wait is the latest
+heartbeat or timing record seen so far. A heartbeat can precede the wait.
+Each fence wait's `followup` records the first higher `PRESENT_HB` or
+`FRAME_T` number or an intervening Wine console exit, whichever comes
+first. A timing line for the same frame can follow a failed wait. When
+both records identify a Wine process, only matching IDs count.
+`elapsed_ms` measures time between the two Wine log timestamps when both
+are available and ordered. It cannot measure GPU execution time. A null
+followup means the starting frame or a subsequent event is missing.
+
+For long frames, `next_frame` is the next higher single-frame timing record
+observed in the log. It shows CPU progress and cannot verify that an image reached the
+display. `dump_logged` identifies matching frame dump records.
+`timings_ms` contains available counters that can overlap across threads
+or include one another. Keep them separate. Sampled draw and staging
+estimates are omitted. All of this analysis runs after exit.
+
 On Linux add `--journal --pid PID --start START --end END` with Unix
 seconds from the current boot to correlate kernel events. Xids without a
 PID are marked as time-only evidence. The report also accepts `--exit-code N`.
@@ -267,6 +330,13 @@ when recorded. A null location means the dump listed no image there.
 On AMD64 the first 4 KiB from the saved exception stack pointer can supply
 up to 16 `stack_candidates`. These pointers can include data or stale
 values. They do not prove a call chain or ownership of the fault.
+
+If Wine logs its default console handler entering process shutdown before
+an unhandled SEH exception on the same Wine thread, the first exception
+includes `preceding_console_exit`. This records the log line, Wine thread
+prefix, hexadecimal Wine process ID, console event and last frame observed
+before shutdown. The exception stays in the report. Check earlier GPU waits
+and kernel events separately when diagnosing a freeze.
 
 A Wine critical-section timeout appears as `critical_section_timeout`.
 The report keeps the last 32 observations in `critical_section_waits`.
@@ -292,6 +362,47 @@ peaks and changes since the first sample after two minutes, falling back
 to the start on shorter runs. Data sizes use bytes. The cgroup's shmem is
 included in file, and process RSS can count aliases multiple times.
 When available, the journal supplies the matching cgroup's OOM snapshot.
+
+The same monitor checks new log bytes every two seconds. On the first
+explicit queue fence failure, Vulkan timeout report or device loss report,
+it tries to write `run.stall.jsonl` while the title is still in the scope.
+No GPU call, debugger attach or F7 request is involved. A fast exit can
+leave fewer than two observations. The post-exit report still runs.
+A long frame or a pause alone does not trigger a sample.
+
+The monitor keeps four scope pressure readings in memory at the same
+two-second cadence until it detects a wait. In `run.stall.jsonl` and
+`run.live.json`, `event.pressure_intervals` covers up to three intervals.
+Each interval has monotonic `start` and `end` times in seconds and changes in
+`delta_us` for CPU, memory and I/O pressure. Missing and reset counters
+are omitted. The last interval can include time after the wait was logged.
+These are scope-wide observations around detection. They can show
+contention during a freeze without identifying which thread or GPU command
+caused it.
+
+Each line includes the event's byte offset in the log, the most recent
+frame message within 256 KiB if available, the matching memory sample
+time, cumulative CPU, memory and I/O pressure totals for the scope in
+microseconds, and thread data from Linux procfs. Compare the two samples
+about 250 ms apart by Linux TID and `start_ticks`. Where available,
+`cpu_ns` and `runqueue_ns` are cumulative counters. The kernel wait
+channel is sampled separately from the thread state and may be hidden.
+These observations can show a runnable thread consuming CPU during a
+wait. They cannot establish which shader the GPU was executing.
+
+If the title stays in scope for two more polls (about four seconds), the
+monitor writes a preliminary `run.live.json` once. It reads at most 8 MiB
+of log records starting up to 256 KiB before the event. The report includes
+recent scope samples with observed log sizes, the queue summary, and only
+Xids attributed to this PID in the last minute since attachment. Check
+`warnings` for journal access errors. A later kernel event or a partial
+queue dump may only appear in the final report.
+
+`log_begin` and `log_end` bound the complete records in bytes, excluding
+the end offset. `capped` flags a longer log. `partial_line` flags an
+incomplete last line in the window. `next_logged_frame` requires a larger
+frame number after the wait. The same frame can log its timing even when
+the wait times out. A larger number alone cannot confirm GPU completion.
 
 The report also preserves recent upload and texture pool counters. Each
 `UPLOAD_SLAB` heap holds 32 one-MiB pages. Available pages include unused
@@ -373,11 +484,20 @@ On confirmed loss the backend also walks the submission interval between
 the bottom and top markers on each queue. Both recordings must have unique
 positions in the retained queue history. `QUEUE_SPAN` records the inclusive
 command bounds per list, including any partial groups on the ends.
-`QUEUE_WORK` carries matching operation details in submission order. Only
-tracked operations are covered. An empty interval has `first == last + 1`.
+`QUEUE_WORK` carries matching operation details in submission order. The
+optional `recorder` field identifies the backend function that recorded a
+command. This distinguishes internal UAV clears, buffer uploads and guest
+dispatches even when their workgroup counts match. Older logs lack this
+field. Only tracked operations are covered. An empty interval has
+`first == last + 1`.
 The additional dump is capped per queue at 4,096 commands and 64 nonempty
 list scans. The resolver attaches `pending_span` to the bottom marker,
 with `complete` false for missing command records or a clipped interval.
+On a complete span with matching marker bounds, `between_markers` counts
+commands recorded between the two markers. The final `after_top` commands
+follow the top marker and remain in the same list. This can be a whole
+group, a short tail, or one command following its begin marker. Neither
+count establishes execution or completion of an individual command.
 The dump can be absent on ambiguous resubmissions, incomplete history or
 allocation failure.
 
@@ -389,6 +509,26 @@ queue. Its `complete` field refers to coverage of the CPU history. Completed
 GPU work can still be present, since the cached value can lag the hardware.
 No NV marker query is issued on a timeout. A fence worker checks for a
 confirmed device loss on a separate semaphore counter query before retrying.
+
+At level 2, once the CPU dump for a physical queue is complete, the next
+timed-out timeline fence worker on that queue can sample its retirement
+semaphore once. The watchdog itself does not call the driver. This adds
+no Vulkan calls on successful waits. The optional `QUEUE_RECHECK` result
+appears in `timeout_span.recheck`. A successful reading gives a later
+`completed` value and the `first_remaining` recorded batch beyond it, or
+null if the entire recorded window is covered. This is a later observation,
+not the GPU position at the original stall. The original commands remain
+available. Missing or ambiguous history can prevent this mapping. A failed
+query supplies only its Vulkan result. Device loss follows the usual fault
+path. A worker stuck inside the driver or a wait that recovers before the
+sample may leave only the original CPU dump.
+
+The `--probe-async` fixture requests the XS auxiliary direct queue and
+checks the single-queue fallback and a distinct second backend queue.
+It forwards both to one real software-driver queue. The retirement
+observation must follow the physical queue selected before first submit.
+This checks the fence worker's bookkeeping without relying on concurrent
+hardware execution.
 
 For large timeout reports, build the optional host helper once from the
 Wine source tree. Set `build` to the absolute Wine build directory. The
@@ -412,7 +552,10 @@ application stage attached.
 
 The `operation` field identifies the one-based tracked command within the
 recording. Its `boundary` describes the driver marker immediately before or
-after that command. The device retains details for 131,072 recent commands.
+after that command. Each recording publishes blocks of 32 command details
+and publishes the remaining commands at Close, before submission. This
+does not change GPU marker placement. The device retains the most recent
+131,072 published commands, including those from lists closed out of order.
 An evicted entry retains its recording and ordinal. Ordinals saturate at
 8,388,607 with `detail=overflow`. Commands such as barriers between markers
 are outside this count. The three logged arguments have these meanings.
@@ -443,8 +586,11 @@ test are expected.
 
 The companion `enhanced-barriers.c` records barriers on a direct list and
 checks the Vulkan stage and access masks before forwarding each call. It
-closes the list without submitting it. Run both indirect modes in separate
-processes and enable Vulkan validation. On a device with acceleration
+closes the list without submitting it. Run the indirect modes in separate
+processes and enable Vulkan validation. Both clamping and domain mesh
+conversion read guest arguments in compute. The tests check the producer
+and reuse barriers and keep the internal scratch fetch limited to indirect
+execution. On a device with acceleration
 structures, set `XS_HW_RT=1` to cover the native build and copy stages.
 The `build-to-query` line then shows `2000000->800`. A device without this
 extension must retain the conservative `10000->800` path.
@@ -454,21 +600,37 @@ x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
     -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
     -I"$src/libs/vkd3d/include" -I"$src/libs/vkd3d/include/vulkan" \
     -o enhanced-barriers.exe "$src/tools/xs-replay/enhanced-barriers.c" -lucrt -luuid
-VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=0 "$build/wine" enhanced-barriers.exe
-VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=1 "$build/wine" enhanced-barriers.exe --clamp
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=0 XS_TESS_MESH_1D=0 "$build/wine" enhanced-barriers.exe
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=1 XS_TESS_MESH_1D=0 "$build/wine" enhanced-barriers.exe --clamp
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation XS_INDIRECT_CLAMP=0 XS_TESS_MESH_1D=1 "$build/wine" enhanced-barriers.exe --domain
 ```
+
+To include the XS command list entry points, add `-DTEST_XS_BARRIERS`
+and `-I"$src/dlls/d3d12_xs" -I"$src/libs/zlib"` to that compile command.
+Use the matching XS DLL and `WINE_GAMEOS=1`. Run the domain case with
+`XS_DEFER_BARRIERS=1` and `0`. Both should report one dependency in
+`xs-legacy-to-indirect`. The `xs-global-read-indirect`,
+`xs-buffer-read-indirect` and `xs-legacy-read-indirect` checks each expect
+one dependency as well. They cover the second step of a write made visible
+first to a shader and then to an indirect command. The backend checks also cover a copy
+reader and a merged indirect read and copy destination.
+With deferral off, `xs-uav-pairs` should report
+three barriers, or four with `XS_BARRIER_COALESCE=0`. The last dependency
+must always run from compute to fragment shading.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
     -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
     -I"$src/libs/vkd3d/include" -I"$src/libs/vkd3d/include/vulkan" \
-    -o queue-checkpoints.exe "$src/tools/xs-replay/queue-checkpoints.c" -lucrt -luuid
+    -o queue-checkpoints.exe "$src/tools/xs-replay/queue-checkpoints.c" -lucrt -luuid \
+    "$build/dlls/ntdll/x86_64-windows/libntdll.a"
 unset XS_CHECKPOINTS VKD3D_QUEUE_CHECKPOINTS
 "$build/wine" queue-checkpoints.exe
 VKD3D_DISABLE_EXTENSIONS=VK_EXT_shader_subgroup_vote "$build/wine" queue-checkpoints.exe
 VKD3D_DISABLE_EXTENSIONS=VK_EXT_shader_subgroup_ballot "$build/wine" queue-checkpoints.exe
 "$build/wine" queue-checkpoints.exe --wait-loss
 "$build/wine" queue-checkpoints.exe --view-loss
+"$build/wine" queue-checkpoints.exe --retire-order
 export VKD3D_QUEUE_CHECKPOINTS=1
 "$build/wine" queue-checkpoints.exe --enabled
 "$build/wine" queue-checkpoints.exe --wrap
@@ -476,6 +638,8 @@ export VKD3D_QUEUE_CHECKPOINTS=1
 XS_CHECKPOINTS=1 "$build/wine" queue-checkpoints.exe --ops
 export VKD3D_QUEUE_CHECKPOINTS=2
 "$build/wine" queue-checkpoints.exe --probe-loss
+"$build/wine" queue-checkpoints.exe --probe-retire >retire.log 2>&1
+"$build/wine" queue-checkpoints.exe --probe-async >async.log 2>&1
 "$build/wine" queue-checkpoints.exe --work >work.log 2>&1
 "$build/wine" queue-checkpoints.exe --evict >evict.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log
@@ -485,7 +649,8 @@ VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group-evict >gr
 VKD3D_CHECKPOINT_STRIDE=32 "$build/wine" queue-checkpoints.exe --span >span.log 2>&1
 VKD3D_CHECKPOINT_STRIDE=32 "$build/wine" queue-checkpoints.exe --span-evict >span-evict.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log \
-    --group group.log short.log group-evict.log --span span.log span-evict.log
+    --group group.log short.log group-evict.log --span span.log span-evict.log \
+    --retire retire.log --async-retire async.log
 ```
 
 The default test injects device loss on a submission without an attached
@@ -495,6 +660,12 @@ new waits on unrelated fences wake and that the device reports removal.
 The watchdog probes before the failure must leave the device healthy.
 With `--probe-loss`, the first injected timeout recovers. The second
 returns device loss through the counter query and must wake blocked waiters.
+The probe modes also exercise the Scarlett timed fence helper. One waiter
+remains armed while 64 shorter waits expire on the same fence. Signalling
+their thresholds must invoke no cancelled callbacks. The final signal must
+wake exactly the remaining waiter. Check the polling fallback. Both a wait
+already armed at device removal and one started afterwards must report
+failure even when the fence reads UINT64_MAX.
 
 The test also compares the subgroup vote and ballot features reported by
 CheckFeatureSupport with the extension list passed to vkCreateDevice. Run
@@ -502,6 +673,14 @@ each disabled-extension case in a fresh process. The experimental
 `XS_SPV_KHR_BALLOT=1` path uses SPV_KHR_shader_ballot only for compute
 shaders on a device with the ballot extension enabled. It uses a distinct
 shader cache key. Other stages and unsupported devices keep core ballots.
+
+The `--retire-order` case uses three logical DIRECT queues on a single
+Vulkan queue with timeline semaphores. Two wait on a gate. The third
+continues submitting while the test tracks destruction of two unused
+buffers released after the blocked executes. The expected destruction
+masks are `0 1 3` when the older execute is released first and `0 0 3`
+when the newer execute is released first. This case passes through
+the driver's queue selection and simulates no device loss.
 
 Run `xs-present-parity.exe --removed` on the same isolated software stack
 with `XS_LINEAR_READBACK=0` and `1`. The test removes the host device through
@@ -760,6 +939,35 @@ distant view of the same terrain. Look for `Converting tessellation mesh`
 and check surface color, material and depth along with frame time. The
 extra dispatch and barrier per execute can cost time. Keep this opt-in
 until other domain producers, shadows and performance are verified.
+
+With `XS_TESS_MESH_1D=1 XS_EI_BATCH=1 XS_EI_MERGE=0`, opt in to
+`XS_EI_DOMAIN_BATCH=1` to share a conversion dispatch across consecutive
+read-only, mesh-only domain draws. Each execute must request one record
+without a count buffer. Adjacent offsets on the same backing must be 32
+bytes apart. A group holds at most 64 records. Closing the group publishes
+its exact length, so the GPU reads only the requested records, including
+on resubmission. Barriers, possible writers and list cuts end the group.
+The original draws retain their state and order. The ordinary conversion
+preserves multidimensional arguments. With other clamps disabled compare
+the fourth `FRAME_T ei_clamp` counter (mesh conversions) and `ei_window`
+(additional records served). Both count recording activity.
+
+On a mesh-capable device build the two test modules and run the fixture
+with the switches above and `XS_INDIRECT_CLAMP=0`.
+
+```sh
+glslangValidator --target-env vulkan1.1 --target-env spirv1.4 -V -S mesh -DDOMAIN_MESH=1 -o domain.mesh.spv domain-batch.glsl
+glslangValidator --target-env vulkan1.1 --target-env spirv1.4 -V -S frag -o domain.frag.spv domain-batch.glsl
+spirv-val --target-env vulkan1.1spv1.4 domain.mesh.spv
+spirv-val --target-env vulkan1.1spv1.4 domain.frag.spv
+mesh-root-record.exe domain.mesh.spv domain.frag.spv --domain-batch
+```
+
+Repeat with `XS_EI_OPT=0` for legacy barriers. For the control, use
+`XS_EI_DOMAIN_BATCH=0` and replace `--domain-batch` with `--domain-control`.
+The fixture checks six groups versus 75 individual conversions, all 75
+records and rendered pixels on both submissions. Run the translator with
+`--ordinary-ssbo` to check the write exclusions separately.
 
 Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
 `--ordinary` and `--shared-guest-records` to generate the two shader pairs for
@@ -1063,6 +1271,19 @@ exercises 4,353 raw views without a large native descriptor set. A single
 scan confirms the idle set after the first observation. Three presents
 drain it while retaining both views reused after the first batch and the
 original live binding. Add `XS_TEST_SWEEP_STOP=1` to exit with a pending batch.
+For asynchronous cleanup, add `XS_TEST_SWEEP_BORROW=1` and run with
+`XS_STATIC_PRIVATE_WATCH=1` and `=0`. After the worker selects candidates,
+the fixture holds the corresponding snapshot flag through application of
+the entire batch. All views must survive. After the flag clears, the next
+scan must drain the idle views while preserving reactivated bindings.
+Repeat the backlog test with `XS_TEST_SWEEP_TAIL=1` to put the two slots on
+a partial page after a full rotation of empty descriptor stripes. In async
+mode this also publishes an idle view into the first empty page between
+the worker scan and application. It must survive all three batches. Compare
+the default page locks with `XS_DESC_STRIPE_LOCK=0` for global exclusion.
+Separately, `XS_TEST_SWEEP_DENSE=1 XS_TEST_SWEEP_INDEX=1` fills the fixed
+descriptor range from slot 16 to the start of the ring with ordinary views.
+The bitmap must exclude those views while retaining the live raw descriptors.
 
 Run `raw-sweep-parity.exe` with `XS_TEST_RETIRE_WINDOW=1` to check a pooled
 texture released before later work enters the host queue. The test advances
@@ -1539,6 +1760,14 @@ and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
 
+Run `xs-descriptor-watch --paged-timing` with `XS_COALESCE_MS=0` to check
+page retirement. After the measured lists have completed, the fixture
+simulates a newer reader by advancing one page's GPU epoch. Refreshing
+its frame through a descriptor copy must preserve that epoch. The test
+then advances past it, fills the pool, and checks that the original views
+are republished when their page is mapped again. Use virtual heaps for
+software drivers that cannot allocate the full 1,048,320 descriptors.
+
 Run `xs-descriptor-watch --watch-masks` with `XS_COALESCE_MS=0` to check
 all 128 slots in a watched page. Each submission makes one inline buffer
 view valid by clearing a single bit in the upper half of its record. The
@@ -1593,6 +1822,13 @@ of alternating ranges before retry and checks the entire fenced readback,
 including unchanged GPU data. Repeat with `XS_WATCH_PARALLEL=0` for the
 serial path.
 
+Run `xs-descriptor-watch --upload-watch-chunks` with `XS_COALESCE_MS=0`
+and `XS_NO_UAV_WW` unset. It alternates dense and sparse writes after
+Close across 513 separate 64 KiB allocations, including a final chunk
+with just one interval. All 26 fenced readbacks must match the CPU writes
+and preserve the untouched GPU seed. Repeat with `XS_WATCH_PARALLEL=0`
+for the serial path.
+
 Run `xs-descriptor-watch --upload-fullscan-batch-wide` with
 `XS_COALESCE_MS=0 XS_NO_UAV_WW=1` to exercise large placed buffers without
 a write watch. The fixture seeds five 6 MiB buffers on the GPU. It writes
@@ -1606,6 +1842,13 @@ It creates sixteen large views with an initially absent tail. Once the GPU
 has seeded their contents, both reservations become readable. The test
 clears the dirty bits before the retry and checks the full fenced readback
 after the initial comparison and subsequent ordinary writes.
+
+Run `xs-descriptor-watch --upload-fullscan-dense` with `XS_COALESCE_MS=0`
+and write watch enabled to test a 144 MiB batch of 96 rearmed buffers.
+It writes more than one worker can snapshot and checks the GPU seed between
+dirty runs. A simulated shadow merge before first upload must cause a
+single additional zero line to be copied. Repeat with `XS_WATCH_PARALLEL=0`
+for the serial path. Allow space for both the CPU and GPU copies.
 
 Run `xs-native-srv-parity --scan-layout` to check bounded scan results on
 ordinary memory, including empty and partial results, guards, decommit,
@@ -1689,7 +1932,9 @@ The readback publication fixture checks delayed copies across two and three
 layout regions, including same-address replacement, decommit, reset,
 protection changes, row padding and write watch. A 4 MiB unaligned copy must
 survive an unrelated protection change and reject decommit and recommit in
-any of its three regions. Run it against the matching Unix NTDLL.
+any of its three regions. Packed copies also check the 32 KiB streaming
+threshold, unaligned addresses, adjacent bytes and exact dirty pages.
+Run it against the matching Unix NTDLL.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -Wall -idirafter include \
@@ -1728,6 +1973,11 @@ Pass `--large-private` to `static-upload-gpu-parity.exe` with both watch
 modes. Its unaligned 4 MiB view spans three layout regions. It checks a
 page update after Close and a subsequent recommit without a store. With
 private watch enabled and audit modes off it also requires a page refresh.
+
+Run `--mixed-private` with both watch modes to exercise the cached placed
+array alongside those views. The test adds a third view after a warm
+scan and checks fenced readback through a swap-delete, a cold rebuild
+and reuse. It checks private view order when the snapshot is borrowed.
 
 Pass `--raw-keys` to `static-upload-gpu-parity.exe` to test the exact raw
 view cache with the default stable typed SRVs. It creates 128 widths at
@@ -1863,6 +2113,9 @@ continues to report only the pages that were written.
 x86_64-w64-mingw32-gcc -O2 -I dlls/d3d12_xs -I "$wine_build/include" \
     -I include -I libs/vkd3d/include/vulkan \
     -o "$scene/detile-parity.exe" tools/xs-replay/detile-parity.c
+# Check CPU row ranges and band snapshots against per-element offsets
+# for both whole and partial tile widths. This test needs no GPU device.
+"$wine_build/wine" "$scene/detile-parity.exe" --cpu-rows
 XS_GPU_DETILE=1 "$wine_build/wine" "$scene/detile-parity.exe" 28 0x105 1
 XS_GPU_DETILE=1 "$wine_build/wine" "$scene/detile-parity.exe" 28 0x119 0
 XS_GPU_DETILE=1 XS_TEST_DETILE_RETRY=1 \
@@ -1959,8 +2212,10 @@ Wake the descriptor worker on every write so the fixture can observe each
 publication independently.
 On a timeline device, `--timeline-failure` forces allocation of the first
 queue timeline to fail. `--counter-failure` injects unsuccessful counter
-reads after a real submission. The placed image and view must survive
-until the queue completion can be verified.
+reads after a real submission. The fixture copies a structured UAV to a
+shader-visible heap, releases the CPU heap and both resources, and checks
+that the separate counter buffer outlives its view. Both the counter and
+the placed image must survive until queue completion can be verified.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
@@ -2080,14 +2335,50 @@ python3 tools/xs-replay/check-queue-intervals.py
 ```
 
 The report converts device timestamps between adjacent calibration points
-using integer differences. It requires a contiguous sequence from the start
+using integer differences. A quiet queue can go seconds between samples.
+When `VKCAL` records identify the same device, the reader uses the intervening
+samples from its other queues, keeping each queue's original endpoints.
+It rejects changes of device, inconsistent clock periods and ambiguous
+sample order. Older logs use each queue's own samples.
+
+The report requires a contiguous sequence from the start
 of each queue, including an enqueue at or beyond the last frame boundary.
 Results collected on slot reuse can leave several final frames uncovered.
 Keep recording after the intended interval. A missing slot, an ambiguous
 interruption in a record or an uncovered tail makes analysis fail.
 
+With the same interval switch, XS emits a `PRESENT_QPC` record at the end
+of each PresentX call. `--queue-overlap` adds `present_ms` if these records
+are available. It requires one complete call per selected frame. The
+`call` interval includes the following synchronous sections when used.
+
+* `submit_lock` covers entry into the submission lock for the final drain.
+* `drain` covers scheduling held work through release of that lock.
+* `swap` covers the copy path's swapchain call and surrounding frame
+  generation and source tracking.
+* `inflight` covers checking or waiting for the frame limit fence.
+
+The report gives means per frame. `timed` overlaps GPU timestamps,
+`uncovered` lies outside all tracked pending submissions, and
+`uncovered_upload` is the part of `uncovered` inside a CPU upload.
+Each is part of `total`. The unlabelled remainder includes time with
+submissions pending between GPU intervals. These overlaps describe
+concurrency. They cannot establish how much faster a frame could run.
+Sections on another thread, such as asynchronous swapchain calls, are
+outside these synchronous measurements. Older logs omit `present_ms`.
+
+Newer interval logs also record the QPC tick when `vkQueueSubmit`
+returns. `submit_ms` partitions the union of host submit calls across
+queues into `timed`, `pending_only` and `uncovered` using the same frame
+boundaries. GPU execution can finish before the driver returns. The
+`pending_only_in_submit_ms` field on a missed frame measures time in
+the driver with pending work and no measured GPU execution. It includes
+overlaps with other queues and can include CPU preemption. The report
+omits these fields on older logs without return ticks.
+
 Four mean durations partition the frame. `timed_ms` is the union of measured
-device intervals. `pending_only_ms` covers submitted work outside that
+device intervals. `timed_over_budget` counts application frame intervals where
+that union alone exceeds the deadline. `pending_only_ms` covers submitted work outside that
 union. `uncovered_upload_ms` and `uncovered_other_ms` divide the remaining
 time. `upload_zone_ms` includes the overlapping portion. Nested phases can
 overlap one another and omit short spans. The count
@@ -2113,12 +2404,27 @@ pre-barrier. Copy lists and alternate barrier paths can be unmarked.
 `prefix_ms` measures the union of those leading intervals across queues.
 It includes barriers and time waiting on earlier work. `prefix_only_ms`
 excludes any overlap with the rest of the measured lists, so it sums with
-`other_timed_ms` to `timed_ms`. `late_without_uncovered_and_prefix_only`
-also subtracts that exclusive time from each frame after removing uncovered
-CPU upload time. This calculation holds the remaining work fixed. GPU
+`other_timed_ms` to `timed_ms`. `other_timed_over_budget` counts intervals
+where measured device time outside the leading uploads alone exceeds the
+deadline. These counts clip work to each application interval. A submission
+can span several intervals or carry work from an earlier frame.
+`late_without_uncovered_and_prefix_only` subtracts exclusive upload time
+and uncovered CPU upload time from each frame, retaining pending time and
+other gaps. This calculation holds the remaining work fixed. GPU
 stages may overlap the marker and removing work can change the schedule.
 A tagged list after an ordinary list, inconsistent formats or a boundary
 outside its batch invalidates the breakdown. Legacy logs omit this section.
+
+Run the host-side queue dependency test from the Wine source root. It
+checks interleaved graphics and compute submissions with independent
+fence counters, including when a queue's own upload has a larger number
+than a newer upload on its peer. It also checks label waits and repeated
+waits covered by an earlier submission.
+
+```sh
+cc -std=c99 -O2 -Wall -Wextra -I dlls/d3d12_xs tools/xs-replay/queue-sync.c -o "$scene/queue-sync"
+"$scene/queue-sync"
+```
 
 The queue coalescing fixture holds a producer behind a CPU fence, queues a
 dependent copy on another Scarlett queue, then releases the producer. It
@@ -2177,11 +2483,21 @@ while any recording or submission holds a slot.
 x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \
     -I include -I libs/vkd3d/include -I libs/vkd3d/include/vulkan \
     -o "$scene/xs-linear-readback.exe" tools/xs-replay/xs-linear-readback.c
-for ms in 0 2; do
-    env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_COALESCE_MS="$ms" \
-        XS_LINEAR_READBACK=1 XS_ASYNC_COMPUTE_Q=1 "$wine_build/wine" "$scene/xs-linear-readback.exe"
+for mode in 1 paired; do
+    for ms in 0 2; do
+        env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_COALESCE_MS="$ms" \
+            XS_LINEAR_READBACK=1 XS_ASYNC_COMPUTE_Q="$mode" "$wine_build/wine" "$scene/xs-linear-readback.exe"
+    done
 done
 ```
+
+With the bundled backend, `XS_ASYNC_COMPUTE_Q=paired` places two logical
+DIRECT queues on the primary Vulkan queue. This preserves the compute
+queue's waits, signal stream and completion fence while avoiding switches
+between graphics queues on one physical engine. The fixture checks that the
+two host queues have distinct fences and acquire the same Vulkan queue.
+Mode `1` requests a second Vulkan queue where available. Mode `0` shares a
+single logical DIRECT queue and does not exercise this two-queue test.
 
 The fixture checks row padding, mapping reuse, interior aliases, registration
 changes, and a dependent compute signal while CPU publication is delayed.

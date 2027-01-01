@@ -552,15 +552,17 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
 static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, const char *mode)
 {
-    enum { MAX_BUFFERS = 33, RUN = 64, WARMUP = 4, PASSES = 24 };
+    enum { MAX_BUFFERS = 513, RUN = 64, WARMUP = 4, PASSES = 24 };
+    const bool chunks = !strcmp(mode, "--upload-watch-chunks");
     const bool tail = !strcmp(mode, "--upload-fullscan-batch-tail");
     const bool holes = !strcmp(mode, "--upload-fullscan-batch-holes");
     const bool wide = !strcmp(mode, "--upload-fullscan-batch-wide");
     const bool physical = !strcmp(mode, "--upload-fullscan-physical");
     const bool split = !strcmp(mode, "--upload-fullscan-split");
-    const bool rearm = split || !strcmp(mode, "--upload-fullscan-rearm");
-    const UINT count = wide || physical ? 5 : tail ? MAX_BUFFERS : 16;
-    const UINT span = wide || physical ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
+    const bool dense = !strcmp(mode, "--upload-fullscan-dense");
+    const bool rearm = split || dense || !strcmp(mode, "--upload-fullscan-rearm");
+    const UINT count = chunks ? MAX_BUFFERS : wide || physical ? 5 : tail ? 33 : dense ? 96 : 16;
+    const UINT span = chunks ? 65536 : wide || physical ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
     const UINT bytes = count * span;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -633,7 +635,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         else if (!rearm) EXPECT((data[i] = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data[i], &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
-        if (!physical) EXPECT(!placed[i]->uav_watch_active);
+        if (!physical) EXPECT(!!placed[i]->uav_watch_active == chunks);
         if (rearm)
         {
             BYTE *tail = data[i] + span - 65536;
@@ -711,7 +713,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             {
                 /* A failed publication can change the shadow alone. */
                 EnterCriticalSection(&device->upload_lock);
-                xs_uav_invalidate_tiles(placed[2], off, RUN);
+                xs_uav_invalidate_shadow(placed[2], off, RUN);
                 placed[2]->uav_buf_shadow[off] ^= 0xff;
                 LeaveCriticalSection(&device->upload_lock);
                 memcpy(expected + 2 * span + off, data[2] + off, RUN);
@@ -769,6 +771,21 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             EXPECT(VirtualProtect(data[0] + span / 2, PAGE, PAGE_READWRITE, &old_protection));
             memset(data[0] + span / 2, pass, RUN);
             memset(expected + span / 2, pass, RUN);
+        }
+        if (chunks && (pass == 2 || pass == 12))
+        {
+            /* Dirty several pages per allocation, then return to sparse
+             * updates. Include the last, single-interval chunk. */
+            for (i = 0; i < count; ++i)
+            {
+                UINT j;
+
+                for (j = 0; j < span; j += PAGE)
+                {
+                    memset(data[i] + j, i % 200 + pass, RUN);
+                    memset(expected + i * span + j, i % 200 + pass, RUN);
+                }
+            }
         }
         for (i = pass % 3; i < count; i += 3)
         {
@@ -832,6 +849,31 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             }
             if (pass > 1) CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
         }
+        if (dense && pass == 1)
+        {
+            /* Exceed one worker's snapshot. Leave GPU-written gaps at the
+             * end of every four pages, across slices and reservations. */
+            const UINT block = 4 * PAGE, changed = block - 28 * RUN;
+            UINT j;
+
+            for (i = 0; i < count; ++i)
+            {
+                EXPECT(placed[i]->uav_shadow_pristine);
+                for (j = 0; j < span; j += block)
+                {
+                    memset(data[i] + j, i + 1, changed);
+                    memset(expected + i * span + j, i + 1, changed);
+                }
+            }
+
+            /* A shadow merge before first upload invalidates the zero
+             * comparison. Only this cache line in the gap must become zero. */
+            EnterCriticalSection(&device->upload_lock);
+            xs_uav_invalidate_shadow(placed[0], changed, RUN);
+            placed[0]->uav_buf_shadow[changed] = 1;
+            LeaveCriticalSection(&device->upload_lock);
+            memset(expected + changed, 0, RUN);
+        }
         if (rearm && (pass == 1 || split))
             for (i = 0; i < count; ++i)
             {
@@ -848,8 +890,10 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
         EXPECT(!memcmp(actual, expected, bytes));
-        if (rearm)
+        if (rearm || chunks)
             for (i = 0; i < count; ++i) EXPECT(placed[i]->uav_watch_active);
+        if (dense)
+            for (i = 0; i < count; ++i) EXPECT(!placed[i]->uav_shadow_pristine);
         if (split)
             for (i = 0; i < count; ++i)
             {
@@ -875,7 +919,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         EXPECT(info.Protect & PAGE_GUARD);
     }
     printf("%u %s buffers matched fenced readback, %.3f ms/submit\n",
-            count, physical ? "physical" : rearm ? "rearmed" : "fallback",
+            count, chunks ? "watched" : physical ? "physical" : rearm ? "rearmed" : "fallback",
             1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
@@ -2119,10 +2163,11 @@ int main(int argc, char **argv)
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small") || !strcmp(argv[1], "--remap-wide"));
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
+            || !strcmp(argv[1], "--upload-watch-chunks")
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-wide")
             || !strcmp(argv[1], "--upload-fullscan-physical") || !strcmp(argv[1], "--upload-fullscan-rearm")
-            || !strcmp(argv[1], "--upload-fullscan-split")
+            || !strcmp(argv[1], "--upload-fullscan-split") || !strcmp(argv[1], "--upload-fullscan-dense")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-fragments-large")
@@ -2704,12 +2749,22 @@ int main(int argc, char **argv)
         {
             unsigned int xpage = first_slot >> XS_DESC_PAGE_SHIFT, old_page = heap->ring_pt[xpage];
             unsigned int page, host_page;
+            UINT64 newer_epoch = device->submit_epoch + 2;
 
-            /* Recording stamps the next epoch. All measured lists are
-             * fenced, so advance beyond that stamp before replacing pages. */
+            /* All measured lists are fenced. Model a concurrent reader that
+             * already published a newer stamp while our lookup was delayed.
+             * Force the lookup to refresh the frame on the same host page. */
             EXPECT(old_page >= XS_DESC_RING_PAGE0 && old_page < XS_DESC_NULL_PAGE);
+            heap->pool_touch[old_page - XS_DESC_RING_PAGE0] = (UINT32)device->dbg_present_count - 1;
+            heap->pool_touch_epoch[old_page - XS_DESC_RING_PAGE0] = newer_epoch;
+            METHOD(device, 24, copy_fn)(device, 1, handle(heap, first_slot + ACTIVE), handle(heap, 0), heap_desc.Type);
+            EXPECT(heap->ring_pt[xpage] == old_page);
+            EXPECT(heap->pool_touch[old_page - XS_DESC_RING_PAGE0] == device->dbg_present_count);
+            EXPECT(heap->pool_touch_epoch[old_page - XS_DESC_RING_PAGE0] == newer_epoch);
+
+            /* Advance beyond that stamp before replacing pages. */
             device->dbg_present_count += 50;
-            device->submit_epoch += 2;
+            device->submit_epoch = newer_epoch + 1;
             for (page = end_slot >> XS_DESC_PAGE_SHIFT; page <= xpage + XS_DESC_POOL_PAGES; ++page)
                 METHOD(device, 24, copy_fn)(device, 1, handle(heap, page << XS_DESC_PAGE_SHIFT), handle(heap, 0), heap_desc.Type);
             EXPECT(!heap->ring_pt[xpage]);

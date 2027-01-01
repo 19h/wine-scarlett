@@ -9,6 +9,7 @@
 #include <string.h>
 #include "wine/d3d12_private.h"
 #include "vkd3d.h"
+#include "../../dlls/d3d12_xs/fence_wait.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d failed: %s\n", __LINE__, #x); return 1; } } while (0)
 static PFN_vkGetInstanceProcAddr get_instance_proc;
@@ -21,6 +22,12 @@ static PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions;
 static PFN_vkGetPhysicalDeviceQueueFamilyProperties get_families;
 static PFN_vkGetDeviceQueue get_queue;
 static PFN_vkQueueSubmit submit;
+static PFN_vkCreateBuffer create_buffer;
+static PFN_vkDestroyBuffer destroy_buffer;
+static BOOL retire_order;
+static VkBuffer watched[2];
+static VkBuffer *watch;
+static LONG destroyed;
 static PFN_vkCreateBufferView create_view;
 static BOOL view_loss, fail_view;
 static unsigned int view_failures;
@@ -29,7 +36,10 @@ static PFN_vkGetSemaphoreCounterValueKHR get_counter;
 static VkSemaphore timed_out;
 static unsigned int probes;
 static LONG fail_wait;
-static BOOL wait_loss, probe_loss;
+static BOOL wait_loss, probe_loss, probe_retire, probe_async;
+static HRESULT (CDECL *create_async)(ID3D12Device *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+static VkQueue primary_queue;
+static unsigned int rechecks;
 static PFN_vkQueueWaitIdle wait_idle;
 static PFN_vkGetPhysicalDeviceProperties get_properties;
 static uintptr_t markers[12];
@@ -283,7 +293,11 @@ static VkResult WINAPI make_device(VkPhysicalDevice physical, const VkDeviceCrea
 static void WINAPI lookup_queue(VkDevice device, uint32_t family, uint32_t index, VkQueue *out)
 {
     if (index) *out = (VkQueue)&second_queue;
-    else get_queue(device, family, index, out);
+    else
+    {
+        get_queue(device, family, index, out);
+        primary_queue = *out;
+    }
 }
 
 static void WINAPI checkpoint(VkCommandBuffer buffer, const void *value)
@@ -337,7 +351,13 @@ static void WINAPI read_checkpoints(VkQueue queue, uint32_t *count, VkCheckpoint
 
 static VkResult WINAPI queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence)
 {
-    if (queue == (VkQueue)&second_queue) { ++errors; return VK_ERROR_INITIALIZATION_FAILED; }
+    /* The CPU driver has one real queue. Only the async fixture submits
+     * via the second backend queue, then forwards its work to the driver. */
+    if (queue == (VkQueue)&second_queue)
+    {
+        if (!probe_async || !primary_queue) { ++errors; return VK_ERROR_INITIALIZATION_FAILED; }
+        queue = primary_queue;
+    }
     if (fail_submit) { ++faults; return VK_ERROR_DEVICE_LOST; }
     return submit(queue, count, info, fence);
 }
@@ -370,9 +390,22 @@ static VkResult WINAPI read_counter(VkDevice device, VkSemaphore semaphore, uint
     if (timed_out && semaphore == timed_out)
     {
         timed_out = VK_NULL_HANDLE;
-        /* First wait must recover. Only the second query reports loss. */
-        if (++probes == 2)
+        /* The first wait recovers before the watchdog. In the retirement
+         * test, let the second wait reach the independent queue query. */
+        if (++probes == 2 && probe_retire) InterlockedExchange(&fail_wait, 1);
+        if (probes == (probe_retire ? 3 : 2))
         {
+            ++faults;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+    else if (probe_retire && probes == 2)
+    {
+        ++rechecks;
+        if (extra_queue)
+        {
+            /* The output of a failed call must be ignored. */
+            *value = UINT64_MAX;
             ++faults;
             return VK_ERROR_DEVICE_LOST;
         }
@@ -391,9 +424,42 @@ static VkResult WINAPI create_buffer_view(VkDevice device, const VkBufferViewCre
     return create_view(device, info, alloc, view);
 }
 
+static VkResult WINAPI watch_create_buffer(VkDevice device, const VkBufferCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkBuffer *buffer)
+{
+    VkResult vr = create_buffer(device, info, allocator, buffer);
+
+    if (vr == VK_SUCCESS && watch)
+    {
+        if (*watch) ++errors;
+        *watch = *buffer;
+    }
+    return vr;
+}
+
+static void WINAPI watch_destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator)
+{
+    unsigned int i;
+
+    for (i = 0; buffer && i < 2; ++i)
+        if (buffer == watched[i]) InterlockedOr(&destroyed, 1u << i);
+    destroy_buffer(device, buffer, allocator);
+}
+
 static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
+    if (retire_order && !strcmp(name, "vkCreateBuffer"))
+    {
+        create_buffer = (void *)orig;
+        return (PFN_vkVoidFunction)watch_create_buffer;
+    }
+    if (retire_order && !strcmp(name, "vkDestroyBuffer"))
+    {
+        destroy_buffer = (void *)orig;
+        return (PFN_vkVoidFunction)watch_destroy_buffer;
+    }
+    if (retire_order) return orig;
     if (view_loss && !strcmp(name, "vkCreateBufferView"))
     {
         create_view = (void *)orig;
@@ -440,6 +506,7 @@ static PFN_vkVoidFunction WINAPI instance_proc(VkInstance instance, const char *
         return (PFN_vkVoidFunction)features;
     }
     if (!strcmp(name, "vkGetDeviceProcAddr")) { get_device_proc = (void *)orig; return (PFN_vkVoidFunction)device_proc; }
+    if (retire_order) return orig;
     if (!strcmp(name, "vkCreateDevice")) { create_vk_device = (void *)orig; return (PFN_vkVoidFunction)make_device; }
     if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties"))
     {
@@ -520,6 +587,157 @@ static int failed_root_binding(ID3D12Device *device, ID3D12CommandQueue *queue,
     return 0;
 }
 
+/* Two logical DIRECT queues wait on different gates. A third queue
+ * sharing their VkQueue repeatedly passes both. Use unreferenced buffers
+ * as retirement witnesses so a failure never submits invalid GPU work. */
+static int check_retire_order(ID3D12Device *device, BOOL reverse)
+{
+    D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 4096,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_COMMAND_QUEUE_DESC desc = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue *queues[3];
+    ID3D12GraphicsCommandList *lists[3];
+    ID3D12CommandAllocator *allocator;
+    ID3D12Fence *gate, *done[3];
+    ID3D12Resource *resource;
+    unsigned int i, phase, j, serial = 0;
+    LONG observed[3];
+    HANDLE event;
+
+    CHECK((event = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, 0, &IID_ID3D12Fence, (void **)&gate)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommandAllocator(device, desc.Type,
+            &IID_ID3D12CommandAllocator, (void **)&allocator)));
+    for (i = 0; i < 3; ++i)
+    {
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queues[i])));
+        CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, 0, &IID_ID3D12Fence, (void **)&done[i])));
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator,
+                NULL, &IID_ID3D12GraphicsCommandList, (void **)&lists[i])));
+        CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(lists[i])));
+    }
+    destroyed = 0;
+    memset(watched, 0, sizeof(watched));
+    for (i = 0; i < 2; ++i)
+    {
+        CHECK(SUCCEEDED(ID3D12CommandQueue_Wait(queues[i], gate, reverse ? 2 - i : i + 1)));
+        ID3D12CommandQueue_ExecuteCommandLists(queues[i], 1, (ID3D12CommandList *const *)&lists[i]);
+        CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queues[i], done[i], 1)));
+        watch = &watched[i];
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &heap, 0, &buffer,
+                D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&resource)));
+        watch = NULL;
+        CHECK(watched[i] && !errors);
+        ID3D12Resource_Release(resource);
+    }
+    for (phase = 0; phase < 3; ++phase)
+    {
+        if (phase)
+        {
+            CHECK(SUCCEEDED(ID3D12Fence_Signal(gate, phase)));
+            CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(done[reverse ? 2 - phase : phase - 1], 1, event)));
+            CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+        }
+        for (j = 0; j < 8; ++j)
+        {
+            ID3D12CommandQueue_ExecuteCommandLists(queues[2], 1, (ID3D12CommandList *const *)&lists[2]);
+            ++serial;
+            CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queues[2], done[2], serial)));
+            CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(done[2], serial, event)));
+            CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+        }
+        for (i = 0; i < 2; ++i)
+            CHECK(ID3D12Fence_GetCompletedValue(done[i]) == ((reverse ? 2 - i : i + 1) <= phase));
+        observed[phase] = InterlockedCompareExchange(&destroyed, 0, 0);
+    }
+    printf("Retired buffer masks %ld %ld %ld.\n", observed[0], observed[1], observed[2]);
+    CHECK(SUCCEEDED(ID3D12Device_GetDeviceRemovedReason(device)) && !errors);
+    for (i = 0; i < 3; ++i)
+    {
+        ID3D12GraphicsCommandList_Release(lists[i]);
+        ID3D12Fence_Release(done[i]);
+        ID3D12CommandQueue_Release(queues[i]);
+    }
+    ID3D12CommandAllocator_Release(allocator);
+    ID3D12Fence_Release(gate);
+    CloseHandle(event);
+    CHECK(!observed[0] && observed[1] == (reverse ? 0 : 1) && observed[2] == 3);
+    return 0;
+}
+
+static PFN_vkd3d_fence_set_completion_callback fence_notify;
+static HANDLE armed;
+static LONG wakes;
+
+static HRESULT count_wake(HANDLE data)
+{
+    InterlockedIncrement(&wakes);
+    return xs_wake_fence_waiter(data);
+}
+
+static HRESULT track_wait(ID3D12Fence *fence, UINT64 value, HANDLE data, PFN_vkd3d_signal_event fn, BOOL enable)
+{
+    HRESULT hr;
+
+    if (fn != xs_wake_fence_waiter) return E_INVALIDARG;
+    hr = fence_notify(fence, value, data, count_wake, enable);
+
+    if (enable && hr == S_OK && value == 65) SetEvent(armed);
+    return hr;
+}
+
+static DWORD WINAPI wait_later(void *arg)
+{
+    return xs_wait_timed_fence(arg, 65, 5000, track_wait);
+}
+
+static int start_timed_wait(ID3D12Fence *fence, HANDLE *thread)
+{
+    CHECK((armed = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    wakes = 0;
+    CHECK((*thread = CreateThread(NULL, 0, wait_later, fence, 0, NULL)));
+    CHECK(WaitForSingleObject(armed, 2000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+static int finish_timed_wait(HANDLE thread, DWORD expected)
+{
+    DWORD result;
+
+    CHECK(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(thread, &result) && result == expected);
+    CHECK(wakes == 1);
+    CloseHandle(thread);
+    CloseHandle(armed);
+    return 0;
+}
+
+static int check_timed_waits(ID3D12Device *device)
+{
+    ID3D12Fence *fence;
+    HANDLE thread;
+    UINT i;
+
+    CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, 0, &IID_ID3D12Fence, (void **)&fence)));
+    CHECK(!start_timed_wait(fence, &thread));
+    for (i = 1; i <= 64; ++i)
+    {
+        CHECK(xs_wait_timed_fence(fence, i, 1, track_wait) == WAIT_TIMEOUT);
+        CHECK(SUCCEEDED(ID3D12Fence_Signal(fence, i)));
+        CHECK(!ReadAcquire(&wakes));
+        CHECK(xs_wait_timed_fence(fence, i, 1, track_wait) == WAIT_OBJECT_0);
+    }
+    CHECK(WaitForSingleObject(thread, 0) == WAIT_TIMEOUT);
+    CHECK(xs_wait_timed_fence(fence, 65, 1, NULL) == WAIT_TIMEOUT);
+    CHECK(SUCCEEDED(ID3D12Fence_Signal(fence, 65)));
+    CHECK(!finish_timed_wait(thread, WAIT_OBJECT_0));
+    CHECK(xs_wait_timed_fence(fence, 65, 1, NULL) == WAIT_OBJECT_0);
+    ID3D12Fence_Release(fence);
+    return 0;
+}
+
 static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
 {
     const struct vkd3d_application_info app = {.type = VKD3D_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -543,7 +761,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12CommandQueue *queue;
     ID3D12Device *device;
     ID3D12Fence *fence, *idle;
-    HANDLE event, idle_event;
+    HANDLE event, idle_event, waiting = NULL;
     BOOL vote = -1, ballot = -1;
 
     fail_submit = FALSE;
@@ -552,6 +770,13 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     dispatch_count = indirect_count = 0;
     binding_requests = fault_requests = fault_queries = 0;
     CHECK(SUCCEEDED(create(&info, &IID_ID3D12Device, (void **)&device)));
+    if (probe_loss) CHECK(!check_timed_waits(device));
+    if (retire_order)
+    {
+        int rc = check_retire_order(device, extra_queue);
+        ID3D12Device_Release(device);
+        return rc;
+    }
     CHECK(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SHADER_SUBGROUP_VOTE,
             NULL, sizeof(vote)) == E_INVALIDARG);
     CHECK(ID3D12Device_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SHADER_SUBGROUP_BALLOT,
@@ -564,7 +789,10 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(fault_requests == !!fault_info);
     CHECK(binding_requests == (bindings && !no_binding_feature));
     CHECK(!!messenger.pfnUserCallback == !!bindings);
-    CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue)));
+    if (probe_async)
+        CHECK(SUCCEEDED(create_async(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue)));
+    else
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandAllocator(device, desc.Type, &IID_ID3D12CommandAllocator, (void **)&allocator)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&list)));
     ID3D12GraphicsCommandList_SetMarker(list, 0, &marker, sizeof(marker));
@@ -669,7 +897,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK((event = CreateEventW(NULL, FALSE, FALSE, NULL)));
     if (probe_loss)
     {
-        probes = 0;
+        probes = rechecks = 0;
         InterlockedExchange(&fail_wait, 1);
     }
     CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 1)));
@@ -732,6 +960,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(idle, UINT64_MAX, idle_event)));
     CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
     CHECK(WaitForSingleObject(idle_event, 0) == WAIT_TIMEOUT);
+    if (probe_loss) CHECK(!start_timed_wait(idle, &waiting));
     if (view_loss)
     {
         CHECK(!failed_root_binding(device, queue, allocator, list, extra_queue));
@@ -751,18 +980,17 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     }
     CHECK(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(idle_event, 1000) == WAIT_OBJECT_0);
-    if (probe_loss) CHECK(probes == 2);
-    printf("extra=%d requested=%u markers=%u faults=%u queries=%u errors=%u\n",
-            extra_queue, extension_requests, marker_count, faults, queries, errors);
-    CHECK(faults == (view_loss ? 0 : wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
-    CHECK(queried_queues == (enabled || operations ? (extra_queue ? 3 : 1) : 0));
-    CHECK(fault_queries == (fault_info ? 2 : 0));
     for (i = 0; i < 2; ++i)
         if (placed[i]) ID3D12Resource_Release(placed[i]);
     if (live) ID3D12Resource_Release(live);
     CHECK(ID3D12Device_GetDeviceRemovedReason(device) == (view_loss ? DXGI_ERROR_INVALID_CALL : DXGI_ERROR_DEVICE_REMOVED));
     CHECK(ID3D12Fence_GetCompletedValue(fence) == UINT64_MAX);
     CHECK(ID3D12Fence_GetCompletedValue(idle) == UINT64_MAX);
+    if (probe_loss)
+    {
+        CHECK(!finish_timed_wait(waiting, WAIT_FAILED));
+        CHECK(xs_wait_timed_fence(idle, 1, 500, fence_notify) == WAIT_FAILED);
+    }
     CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(idle, 1, idle_event)));
     CHECK(WaitForSingleObject(idle_event, 0) == WAIT_OBJECT_0);
     ID3D12Fence_Release(idle);
@@ -773,6 +1001,15 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12CommandAllocator_Release(allocator);
     ID3D12CommandQueue_Release(queue);
     ID3D12Device_Release(device);
+    /* Removal wakes fence waiters before the worker finishes querying
+     * checkpoints. Queue destruction joins that worker. */
+    if (probe_retire) CHECK(probes == (extra_queue ? 2 : 3) && rechecks == 1);
+    else if (probe_loss) CHECK(probes == 2);
+    printf("extra=%d requested=%u markers=%u faults=%u queries=%u errors=%u\n",
+            extra_queue, extension_requests, marker_count, faults, queries, errors);
+    CHECK(faults == (view_loss ? 0 : wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
+    CHECK(queried_queues == (enabled || operations ? (extra_queue ? 3 : 1) : 0));
+    CHECK(fault_queries == (fault_info ? 2 : 0));
     CHECK(!messenger.pfnUserCallback && !errors);
     return 0;
 }
@@ -794,15 +1031,20 @@ int main(int argc, char **argv)
     no_binding_feature = argc == 2 && !strcmp(argv[1], "--bindings-unsupported");
     bindings = no_binding_feature || (argc == 2 && !strcmp(argv[1], "--bindings"));
     fault_info = bindings || fault_only || (argc == 2 && !strcmp(argv[1], "--fault"));
-    work = grouped || evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
-    probe_loss = argc == 2 && !strcmp(argv[1], "--probe-loss");
+    probe_async = argc == 2 && !strcmp(argv[1], "--probe-async");
+    probe_retire = probe_async || (argc == 2 && !strcmp(argv[1], "--probe-retire"));
+    work = probe_retire || grouped || evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
+    probe_loss = probe_retire || (argc == 2 && !strcmp(argv[1], "--probe-loss"));
     enabled = wrap || work || probe_loss || (argc == 2 && !strcmp(argv[1], "--enabled"));
     wait_loss = probe_loss || (argc == 2 && !strcmp(argv[1], "--wait-loss"));
     view_loss = argc == 2 && !strcmp(argv[1], "--view-loss");
-    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || view_loss || fault_only);
+    retire_order = argc == 2 && !strcmp(argv[1], "--retire-order");
+    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || view_loss || fault_only || retire_order);
 
     CHECK((backend = LoadLibraryA("wined3d.dll")) && (vulkan = LoadLibraryA("vulkan-1.dll")));
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));
+    if (probe_loss) CHECK((fence_notify = (void *)GetProcAddress(backend, "vkd3d_fence_set_completion_callback")));
+    if (probe_async) CHECK((create_async = (void *)GetProcAddress(backend, "vkd3d_create_async_direct_queue")));
     CHECK((serialize = (void *)GetProcAddress(backend, "vkd3d_serialize_root_signature")));
     CHECK((get_instance_proc = (void *)GetProcAddress(vulkan, "vkGetInstanceProcAddr")));
     CHECK((get_properties = (void *)GetProcAddress(vulkan, "vkGetPhysicalDeviceProperties")));

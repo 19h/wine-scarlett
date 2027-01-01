@@ -726,7 +726,7 @@ static int check_pool_fit(HMODULE dll, struct xs_device *device, struct xs_cmd_q
     return 0;
 }
 
-static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL async)
+static int collect_sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL async)
 {
     unsigned int i;
 
@@ -737,8 +737,14 @@ static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL asyn
         for (i = 0; i < 500 && !InterlockedCompareExchangePointer((void **)&device->raw_sweep_result, NULL, NULL); ++i)
             Sleep(2);
         EXPECT(i < 500);
-        CHECK(present(queue));
     }
+    return 0;
+}
+
+static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL async)
+{
+    if (collect_sweep(device, queue, async)) return 1;
+    if (async) CHECK(present(queue));
     return 0;
 }
 
@@ -748,10 +754,12 @@ static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL asyn
 static int check_sweep_backlog(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, BOOL async)
 {
     enum { VIEWS = 4353 };
-    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+    /* Put both live slots in a partial page after a full turn of empty stripes. */
+    const UINT first = getenv("XS_TEST_SWEEP_TAIL") ? (XS_DESC_STRIPE_COUNT << XS_DESC_PAGE_SHIFT) + 1 : 0;
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, first + 2,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
-    struct xs_resource *last, *reused[2];
+    struct xs_resource *last, *reused[2], *published = NULL;
     D3D12_CPU_DESCRIPTOR_HANDLE dst;
     struct xs_desc_heap *heap;
     BYTE *data;
@@ -764,18 +772,57 @@ static int check_sweep_backlog(HMODULE dll, struct xs_device *device, struct xs_
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Buffer.NumElements = 8;
-    dst.ptr = (UINT_PTR)heap->shadow_cpu;
+    dst.ptr = (UINT_PTR)heap->shadow_cpu + first * heap->xbox_inc;
     for (i = 0; i < VIEWS; ++i)
     {
         srv.ResourceLocation = (UINT_PTR)data + 4 + 16 * i;
         METHOD(device, 46, srv_fn)(device, NULL, &srv, dst);
     }
-    last = heap->entries[0].res;
+    last = heap->entries[first].res;
     EXPECT(last && device->raw_placed_count == VIEWS);
     if (sweep(device, queue, async)) return 3;
     EXPECT(!device->raw_dropped);
     Sleep(1050);
-    if (sweep(device, queue, async)) return 4;
+    if (collect_sweep(device, queue, async)) return 4;
+    if (async)
+    {
+        if (getenv("XS_TEST_SWEEP_BORROW"))
+        {
+            bool private_watch = last->static_upload_watch;
+            bool *active = private_watch ? &device->placed_watch_snapshot_active : &device->static_upload_snapshot_active;
+
+            /* The worker already collected the idle views. Model the interval
+             * after borrowing the array and before returning it. No submit
+             * thread runs in this fixture. Check both owners independently. */
+            EXPECT((private_watch ? device->static_upload_watch_count : device->static_upload_count) == VIEWS);
+            EnterCriticalSection(&device->lock);
+            EXPECT(!*active);
+            *active = true;
+            LeaveCriticalSection(&device->lock);
+            for (i = 0; i < 8 && device->raw_sweep_result; ++i)
+                CHECK(present(queue));
+            EXPECT(!device->raw_sweep_result && !device->raw_dropped && device->raw_placed_count == VIEWS);
+            EnterCriticalSection(&device->lock);
+            *active = false;
+            LeaveCriticalSection(&device->lock);
+            if (collect_sweep(device, queue, async)) return 5;
+        }
+        if (first)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE empty = {(UINT_PTR)heap->shadow_cpu};
+            UINT64 generation;
+
+            /* The worker observed an empty first page. Publish an idle candidate
+             * there before the first batch and keep it through all three batches. */
+            published = device->raw_placed_res[0];
+            EXPECT(published != last && published->raw_idle == XS_RAW_UNNAMED);
+            generation = published->raw_use_generation;
+            srv.ResourceLocation = published->xbox_va;
+            METHOD(device, 46, srv_fn)(device, NULL, &srv, empty);
+            EXPECT(heap->entries[0].res == published && published->raw_use_generation != generation);
+        }
+        CHECK(present(queue));
+    }
     EXPECT(device->raw_dropped == 2048 && device->raw_sweep_busy);
     EXPECT(device->raw_placed_count == VIEWS - 2048 && device->raw_sweep_result);
     if (getenv("XS_TEST_SWEEP_STOP"))
@@ -789,11 +836,11 @@ static int check_sweep_backlog(HMODULE dll, struct xs_device *device, struct xs_
     {
         struct xs_resource *r = device->raw_placed_res[i];
 
-        if (r == last) continue;
+        if (r == last || r == published) continue;
         reused[n++] = r;
         srv.ResourceLocation = r->xbox_va;
         METHOD(device, 46, srv_fn)(device, NULL, &srv, dst);
-        EXPECT(heap->entries[1].res == r);
+        EXPECT(heap->entries[first + 1].res == r);
     }
     EXPECT(n == 2);
     CHECK(present(queue));
@@ -801,17 +848,18 @@ static int check_sweep_backlog(HMODULE dll, struct xs_device *device, struct xs_
     /* A new scan may already be due when the last batch arrives. */
     Sleep(1050);
     CHECK(present(queue));
-    EXPECT(device->raw_sweep_count == 2);
-    EXPECT(device->raw_dropped == VIEWS - 3 && device->raw_placed_count == 3);
+    EXPECT(device->raw_sweep_count == 2u + (async && !!getenv("XS_TEST_SWEEP_BORROW")));
+    EXPECT(device->raw_placed_count == 3u + !!published && device->raw_dropped == VIEWS - device->raw_placed_count);
     EXPECT(!device->raw_sweep_result && !device->raw_sweep_busy);
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < device->raw_placed_count; ++i)
     {
         struct xs_resource *r = device->raw_placed_res[i];
 
-        EXPECT(r == last || r == reused[0] || r == reused[1]);
+        EXPECT(r == last || r == reused[0] || r == reused[1] || r == published);
         EXPECT(r->raw_index == i && r->raw_hash_prev && *r->raw_hash_prev == r);
     }
-    EXPECT(heap->entries[0].res == last && heap->entries[1].res == reused[1]);
+    if (published) EXPECT(heap->entries[0].res == published && published->raw_idle == XS_RAW_ACTIVE);
+    EXPECT(heap->entries[first].res == last && heap->entries[first + 1].res == reused[1]);
     IUnknown_Release((IUnknown *)heap);
     puts("Drained idle copies over three presents and retained all reactivated views");
     return 0;
@@ -1106,7 +1154,7 @@ static int check_mip_publication(HMODULE dll, struct xs_device *device, struct x
     CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     srv.ResourceLocation = (UINT_PTR)a;
-    for (i = 0; i < ARRAY_SIZE(slots); ++i)
+    for (i = 0; i < ARRAYSIZE(slots); ++i)
     {
         slots[i].ptr = (UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc;
         METHOD(device, 70, srv_fn)(device, &tex, &srv, slots[i]);
@@ -1438,7 +1486,7 @@ int main(void)
 
     if (dense)
     {
-        enum { FIRST = 16, VIEWS = 262144 };
+        enum { FIRST = 16, VIEWS = XS_DESC_RING_BASE - FIRST };
         const D3D12_SHADER_RESOURCE_VIEW_DESC srv = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
                 .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                 .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D.MipLevels = 1};
@@ -1453,7 +1501,7 @@ int main(void)
         {
             D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + i * heap->xbox_inc};
 
-            METHOD(device, 24, copy_fn)(device, i, dst, src, heap_desc.Type);
+            METHOD(device, 24, copy_fn)(device, min(i, VIEWS - i), dst, src, heap_desc.Type);
         }
         EXPECT(heap->entries[FIRST + VIEWS - 1].res == ordinary);
     }

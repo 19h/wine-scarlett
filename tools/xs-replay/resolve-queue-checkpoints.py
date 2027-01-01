@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 
-EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|QUEUE_PENDING|QUEUE_SPAN|QUEUE_WORK|CHECKPOINT_NEAR|CHECKPOINT) (.*)")
+EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|QUEUE_PENDING|QUEUE_RECHECK|QUEUE_SPAN|QUEUE_WORK|CHECKPOINT_NEAR|CHECKPOINT) (.*)")
 FIELD = re.compile(r"(\w+)=([\w-]+)")
 
 
@@ -33,6 +33,9 @@ def read_reports(lines, batch_order=False):
         queue = queues[report, data["queue"]]
         if kind == "QUEUE_WINDOW":
             queue["first"], queue["count"] = int(data["first"]), int(data["count"])
+        elif kind == "QUEUE_RECHECK":
+            # A second line for the same report makes the observation ambiguous.
+            queue["recheck"] = data if "recheck" not in queue else None
         elif kind == "QUEUE_PENDING":
             try:
                 queue["pending"] = {k: int(data[k]) for k in ("completed", "first", "last", "sequence", "index")}
@@ -60,7 +63,9 @@ def read_reports(lines, batch_order=False):
             queue["markers"].append(data)
         else:
             pos = int(data["pos"])
-            if batch_order:
+            if "retire" in data and data["retire"].isdigit():
+                queue.setdefault("retire", {})[pos] = int(data["retire"])
+            if batch_order or "retire" in data:
                 # FIELD only retains the numerator of index=i/count.
                 pair = re.search(r"\bindex=(\d+)/(\d+)(?:\s|$)", payload)
                 if pos in queue["entries"] or not pair:
@@ -101,22 +106,59 @@ def operation(data):
         work["detail"] = data["detail"]
     else:
         work.update(command=data["op"], arguments=[int(data[k]) for k in ("a", "b", "c")])
+        if "recorder" in data:
+            work["recorder"] = data["recorder"]
         for key, size in (("shader", "bytes"), ("ps", "ps_bytes")):
             if int(data[size]):
                 work[key] = dict(fnv64=data[key], size=int(data[size]))
     return work
 
 
-def pending_span(queue, first):
+def marker_bounds(marker, entry, stride):
+    """Return the number of preceding commands and the dump's upper limit in this list."""
+    if marker & ~0xffffff != entry["begin"] or not 1 <= stride <= 32:
+        return None
+    count = entry["operations"]
+    ordinal = (marker & 0xffffff) >> 1
+    end = marker & 1
+    if ordinal == 0x7fffff or ordinal > count:
+        return None
+    if not ordinal and end:
+        return count, count
+    if stride > 1:
+        if ordinal and (not end or ordinal % stride):
+            return None
+        return ordinal, min(ordinal + stride, count)
+    return (ordinal - 1 if ordinal and not end else ordinal), ordinal
+
+
+def pending_span(queue, first, stride):
     """Keep the stage interval in submission order, even across Reset and interleaved recorders."""
     entries = queue["entries"]
-    tops = [int(m["marker"], 0) & ~0xffffff for m in queue["markers"] if int(m["stage"], 0) == 1]
-    if len(tops) != 1 or not tops[0]:
+    tops = [int(m["marker"], 0) for m in queue["markers"] if int(m["stage"], 0) == 1]
+    if len(tops) != 1 or not (recording := tops[0] & ~0xffffff):
         return None
-    ends = [pos for pos, entry in entries.items() if entry["begin"] == tops[0]]
+    ends = [pos for pos, entry in entries.items() if entry["begin"] == recording]
     if len(ends) != 1 or ends[0] < first:
         return None
-    return command_span(queue, first, ends[0])
+    span = command_span(queue, first, ends[0])
+    if not span["complete"]:
+        return span
+
+    # The backend includes the next unmarked group, or the command
+    # following a per-command begin marker. Keep it in the report but
+    # distinguish it from commands bracketed by both stage markers.
+    bottoms = [int(m["marker"], 0) for m in queue["markers"] if int(m["stage"], 0) == 0x2000]
+    if len(bottoms) != 1:
+        return span
+    bottom = marker_bounds(bottoms[0], entries[first], stride)
+    top = marker_bounds(tops[0], entries[ends[0]], stride)
+    head, tail = span["lists"][0], span["lists"][-1]
+    if bottom and top and head["first"] == bottom[0] + 1 and tail["last"] == top[1] and tail["first"] <= top[0] + 1:
+        following = top[1] - top[0]
+        span["between_markers"] = span["retained"] - following
+        span["after_top"] = following
+    return span
 
 
 def command_span(queue, first, last):
@@ -146,6 +188,43 @@ def command_span(queue, first, last):
                           commands=commands, complete=intact))
     return dict(first_pos=first, last_pos=last, lists=lists, complete=complete,
                 retained=sum(len(item["commands"]) for item in lists))
+
+
+def retirement_recheck(queue, pending):
+    """Locate a later fence observation in the original window without discarding the CPU evidence."""
+    data = queue.get("recheck")
+    if not data or not re.fullmatch(r"0|-[1-9][0-9]*", data.get("result", "")):
+        return None
+    if data["result"] != "0":
+        return dict(result=int(data["result"]))
+    if queue.get("bad_order") or not data.get("completed", "").isdigit():
+        return None
+    done = int(data["completed"])
+    if not pending["completed"] <= done < (1 << 64) - 1 or pending["index"]:
+        return None
+
+    # A failed submit can reuse its signal value. Check each whole batch
+    # against the recorded sequence, never infer retirements from batch IDs.
+    pos, last = pending["first"], pending["last"]
+    sequence = pending["sequence"]
+    entries, counts = queue["entries"], queue.get("counts", {})
+    retire = queue.get("retire", {})
+    first = None
+    while pos <= last:
+        count = counts.get(pos, 0)
+        batch = entries[pos]["batch"]
+        if not 0 < count <= last + 1 - pos:
+            return None
+        for i in range(count):
+            entry = entries[pos + i]
+            if (int(entry["index"]) != i or counts.get(pos + i) != count
+                    or entry["batch"] != batch or retire.get(pos + i) != sequence):
+                return None
+        if sequence > done and first is None:
+            first = dict(pos=pos, batch=batch, sequence=sequence)
+        sequence += 1
+        pos += count
+    return dict(result=0, completed=done, first_remaining=first)
 
 
 def resolve(lines, batch_order=False):
@@ -182,6 +261,8 @@ def resolve(lines, batch_order=False):
                                     first_batch=entries[start]["batch"])
                         if pending["sequence"] != pending["completed"] + 1 or pending["index"]:
                             span["complete"] = False
+                        if recheck := retirement_recheck(queue, pending):
+                            span["recheck"] = recheck
                         context["timeout_span"] = span
                 yield dict(context, status="CPU history only" if reason == "timeout" else "no marker")
             for data in queue["markers"]:
@@ -228,7 +309,7 @@ def resolve(lines, batch_order=False):
                     batch = entries[pos]["batch"]
                     if (reason == "loss" and complete and int(data["stage"], 0) == 0x2000
                             and ("spans" in queue or "bad_span" in queue)):
-                        if span := pending_span(queue, pos):
+                        if span := pending_span(queue, pos, stride):
                             result["pending_span"] = span
                     if batch_order and batch in orders:
                         same = [b for b, ranks in orders.items() if ranks == orders[batch]]
@@ -273,7 +354,7 @@ def shader_hasher():
     return shader_hash
 
 
-def match_shaders(results, directory):
+def match_shaders(results, directory, corpus=None):
     """Keep all matching cache names, including aliases. A stage need not be cached."""
     wanted = collections.defaultdict(dict)
     for row in results:
@@ -284,14 +365,27 @@ def match_shaders(results, directory):
     if not wanted:
         return
     hash_code = shader_hasher()
-    for path in sorted(directory.glob("*.spv")):
+    # Mirror capture-index.py. A module saved with this session supersedes
+    # the ordinary disk entry for the same key, even if its bytes differ.
+    captures = {}
+    if corpus:
+        for path in corpus.glob("probe-*.spv"):
+            if re.fullmatch(r"probe-[0-9a-f]{32}\.spv", path.name) and path.is_file():
+                captures[path.name[6:]] = path
+    paths = {p.name: p for p in directory.glob("*.spv") if p.parent != corpus
+             or not p.name.startswith("probe-")} if directory else {}
+    paths.update(captures)
+    for name, path in sorted(paths.items()):
         if path.stat().st_size not in wanted:
             continue
         code = path.read_bytes()
         value = hash_code(code)
         matches = wanted.get(len(code), {}).get(f"{value:016x}")
         if matches is not None:
-            matches.append(dict(name=path.name, sha256=hashlib.sha256(code).hexdigest()))
+            match = dict(name=name, sha256=hashlib.sha256(code).hexdigest())
+            if name in captures:
+                match["captured"] = path.name
+            matches.append(match)
 
 
 if __name__ == "__main__":

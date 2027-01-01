@@ -2,7 +2,10 @@
 #define WIDL_C_INLINE_WRAPPERS
 #include <initguid.h>
 #include "d3d12_xs_private.h"
+#include "vkd3d.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define METHOD(o, n, t) ((t)(*(void ***)(o))[n])
 #define IID_XS(name) ((const GUID *)GetProcAddress(dll, "IID_ID3D12" #name))
@@ -113,9 +116,32 @@ static int run(HMODULE dll, struct xs_device *device, void *queue, ID3D12Fence *
     if (pass == 9)
     {
         D3D12_COMMAND_QUEUE_DESC desc = {.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        const char *mode = getenv("XS_ASYNC_COMPUTE_Q");
 
         CHECK(METHOD(device, 8, queue_fn)(device, &desc, IID_XS(CommandQueue), (void **)&other));
         EXPECT(other->host_queue != producer->host_queue);
+        if (mode && !strcmp(mode, "paired"))
+        {
+            HMODULE w3d = GetModuleHandleW(L"wined3d.dll");
+            PFN_vkd3d_acquire_vk_queue acquire;
+            PFN_vkd3d_release_vk_queue release;
+            uintptr_t graphics, compute;
+
+            EXPECT(w3d && other->is_async_compute_host && device->cmp_sync_fence && device->gfx_sync_fence);
+            EXPECT(device->cmp_sync_fence != device->gfx_sync_fence);
+            acquire = (void *)GetProcAddress(w3d, "vkd3d_acquire_vk_queue");
+            release = (void *)GetProcAddress(w3d, "vkd3d_release_vk_queue");
+            EXPECT(acquire && release);
+            /* The two handles may use the same non-recursive queue lock. */
+            graphics = (uintptr_t)acquire(producer->host_queue);
+            EXPECT(graphics);
+            release(producer->host_queue);
+            compute = (uintptr_t)acquire(other->host_queue);
+            EXPECT(compute);
+            release(other->host_queue);
+            EXPECT(graphics == compute);
+            puts("Paired DIRECT queues share one Vulkan queue and keep separate fences.");
+        }
         CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, IID_XS(Fence), (void **)&consumer));
         CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, &IID_ID3D12Fence, (void **)&gate));
         CHECK(ID3D12CommandQueue_Wait(producer->host_queue, gate, 1));

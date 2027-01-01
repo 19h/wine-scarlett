@@ -200,6 +200,11 @@ int __cdecl main(int argc, char **argv)
         EXPECT(!test_container(argv[i] + 1, argv[i][0] == '+'));
     }
     printf("Checked %d containers\n", argc - 1);
+    /* This kernel declares four root constants without a translated guest stage. */
+    EXPECT(xs_spirv_build_indirect_initializer_cs(&shader));
+    EXPECT(shader.words && shader.word_count > 5);
+    HeapFree(GetProcessHeap(), 0, shader.words);
+    memset(&shader, 0, sizeof(shader));
     EXPECT(xs_spirv_build_indirect_clamp_cs(&shader));
     ret = test_dispatch(&shader);
     HeapFree(GetProcessHeap(), 0, shader.words);

@@ -11,16 +11,19 @@ import subprocess
 
 
 def cases():
-    # disabled, low, high only, both vectors with misc, cull only
-    for ctrl in (0, 0x400001, 0x40000f, 0x800080, 0xe02481, 0x400500):
+    # Disabled, low, high only, both vectors with misc, cull only,
+    # missing export, and a high plane without its source vector.
+    for ctrl in (0, 0x400001, 0x40000f, 0x800080, 0xe02481, 0x400500, 0x400802, 0x400581):
         code = []
         target = 13
         if ctrl & 1 << 21:
             target += 1
         for group in range(2):
-            if ctrl & 1 << (22 + group):
+            if ctrl != 0x400802 and ctrl & 1 << (22 + group):
                 channels = ((ctrl | ctrl >> 8) >> (4 * group)) & 15
-                code.extend([0xf8000000 | target << 4 | channels, 0x03020100])
+                # Read v0 (lane index) in every channel so the real exports
+                # are distinguishable from constant zero initialization.
+                code.extend([0xf8000000 | target << 4 | channels, 0])
                 target += 1
         # EXP POS0 (done), S_ENDPGM
         code.extend([0xf80008cf, 0x03020100, 0xbf810000])
@@ -53,12 +56,19 @@ def check(root):
         # Match stores into the nested arrays of the per-vertex output block.
         members = dict(re.findall(r"OpMemberDecorate %\S+ (\d+) BuiltIn ((?:Clip|Cull)Distance)", text))
         writes = re.findall(r"(%\S+) = OpAccessChain %_ptr_Output_float %\S+ %\S+ %uint_(\d+) %uint_(\d+)", text)
-        stores = set(re.findall(r"OpStore (%\S+) ", text))
+        stores = re.findall(r"OpStore (%\S+) (%\S+)", text)
+        planes = {ptr: (members[member], int(i)) for ptr, member, i in writes if member in members}
         for shift, name in ((0, "ClipDistance"), (8, "CullDistance")):
             count = (ctrl >> shift & 255).bit_count()
-            actual = {int(i) for ptr, member, i in writes if members.get(member) == name and ptr in stores}
+            actual = {planes[ptr][1] for ptr, _ in stores if ptr in planes and planes[ptr][0] == name}
             if actual != set(range(count)) or (name in members.values()) != bool(count):
                 raise ValueError(f"{ctrl:#x} {name} expected {count} planes, got {actual}")
+            channels = [bit for bit in range(8) if ctrl & 1 << (shift + bit)]
+            for i, channel in enumerate(channels):
+                values = [value for ptr, value in stores if planes.get(ptr) == (name, i)]
+                exported = ctrl != 0x400802 and bool(ctrl & 1 << (22 + channel // 4))
+                if (values[-1] != "%float_0") != exported:
+                    raise ValueError(f"{ctrl:#x} {name}[{i}] unexpected final store {values}")
         print(f"PASS {ctrl:#08x}")
 
 

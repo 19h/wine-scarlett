@@ -18,6 +18,8 @@ typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *,
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef void (WINAPI *srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *close_fn)(void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
@@ -176,7 +178,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     for (pass = 1; pass <= submissions; ++pass)
     {
         static const unsigned int counts[] = {192, 193, 231, 357, 4096, 4097, 4099};
-        unsigned int active = growth && pass <= ARRAY_SIZE(counts) ? counts[pass - 1] : VIEWS;
+        unsigned int active = growth && pass <= ARRAYSIZE(counts) ? counts[pass - 1] : VIEWS;
 
         /* Exercise both growth across a reallocation and new registrations
          * in spare capacity. Keep every previously registered view live. */
@@ -326,11 +328,13 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
 
 int main(int argc, char **argv)
 {
-    const bool large = argc > 1 && !strcmp(argv[1], "--large-private");
+    enum { PLACED = 4 * GAMEOS_WATCH_GROUP_SIZE + 1, STRIDE = 65536 };
+    const bool mixed = argc > 1 && !strcmp(argv[1], "--mixed-private");
+    const bool large = mixed || (argc > 1 && !strcmp(argv[1], "--large-private"));
     const bool wide = large || (argc > 1 && !strcmp(argv[1], "--wide"));
     const bool reset_small = argc > 1 && !strcmp(argv[1], "--reset-small");
     const bool compare = argc > 1 && !strcmp(argv[1], "--physical-compare");
-    const unsigned int submissions = reset_small ? 7 : 6;
+    const unsigned int submissions = reset_small || mixed ? 7 : 6;
     /* Four MiB at a nonzero offset spans three two-MiB layout regions. */
     const UINT32 width = (large ? 1024 : wide ? 16 : 2) * PAGE, first_offset = wide ? 16 : 0;
     const UINT32 overlap_offset = (wide ? 4 : 1) * PAGE;
@@ -340,7 +344,8 @@ int main(int argc, char **argv)
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_HEAP_PROPERTIES read_heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
-    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = width + PAGE,
+    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Width = width + PAGE + (mixed ? PAGE : 0),
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
     D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
@@ -348,7 +353,8 @@ int main(int argc, char **argv)
     struct xs_device *device;
     struct xs_cmd_queue *queue;
     struct xs_desc_heap *heap;
-    struct xs_resource *views[2];
+    struct xs_resource *views[2], *placed[PLACED], *extra = NULL;
+    BYTE *pool = NULL;
     struct xs_cmd_list *list;
     ID3D12Resource *readback;
     ID3D12Fence *fence;
@@ -400,6 +406,20 @@ int main(int argc, char **argv)
     EXPECT(views[0]->static_upload_watch == (!watch || strcmp(watch, "0")));
     EXPECT(views[1]->static_upload_watch == views[0]->static_upload_watch);
 
+    if (mixed)
+    {
+        D3D12_RESOURCE_DESC desc = read_desc;
+        unsigned int i;
+
+        desc.Width = STRIDE;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        EXPECT((pool = VirtualAlloc(NULL, PLACED * STRIDE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+        for (i = 0; i < PLACED; ++i)
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(pool + i * STRIDE), &desc,
+                    D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
+    }
+
     for (pass = 1; pass <= submissions; ++pass)
     {
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
@@ -408,7 +428,25 @@ int main(int argc, char **argv)
                 views[0]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[0]->host_pool_off : 0, width);
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, width, views[1]->host_res,
                 views[1]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[1]->host_pool_off : 0, PAGE);
+        /* Grow the private suffix after one warm scan. */
+        if (mixed && pass == 3)
+        {
+            srv.ResourceLocation = (UINT_PTR)data + 2 * PAGE;
+            handle.ptr += heap->xbox_inc;
+            METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
+            EXPECT((extra = heap->entries[2].res) && extra != views[0] && extra != views[1]);
+        }
+        if (extra)
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, width + PAGE, extra->host_res,
+                    extra->host_pool_idx == XS_MEM_POOL_RAW_SRV ? extra->host_pool_off : 0, PAGE);
         CHECK(METHOD(list, 9, close_fn)(list));
+        if (extra && pass != 4) data[2 * PAGE + 9] = 13 * pass;
+        /* First a swap-delete, then a cold scan below the update threshold. */
+        if (mixed && (pass == 5 || pass == 6))
+        {
+            IUnknown_Release((IUnknown *)placed[pass]);
+            placed[pass] = NULL;
+        }
         if (pass != 4) data[overlap_offset + 13] = pass * 17;
         if (pass & 1) data[27] = pass * 13;
         if (wide)
@@ -433,6 +471,21 @@ int main(int argc, char **argv)
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
         EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        if (mixed && pass > 1)
+        {
+            EXPECT(device->wbuf_count == PLACED - (pass >= 5) - (pass >= 6));
+            EXPECT(!device->placed_watch_snapshot_active);
+            if (extra) EXPECT(!memcmp(read + width + PAGE, data + 2 * PAGE, PAGE));
+            if (views[0]->static_upload_watch && pass != 6)
+            {
+                struct xs_resource **suffix = device->wbuf_cache + device->wbuf_count;
+
+                EXPECT(device->wbuf_private_count == 2u + !!extra);
+                if (extra) EXPECT(*suffix++ == extra);
+                EXPECT(suffix[0] == views[1] && suffix[1] == views[0]);
+            }
+            else EXPECT(!device->wbuf_private_count);
+        }
         if (large && pass == 2) refreshed_pages = views[0]->static_upload_partial;
         if (memcmp(read, data + first_offset, width) || memcmp(read + width, data + overlap_offset, PAGE))
         {
@@ -442,6 +495,13 @@ int main(int argc, char **argv)
         IUnknown_Release((IUnknown *)list);
     }
 
+    if (mixed)
+    {
+        unsigned int i;
+
+        for (i = 0; i < PLACED; ++i)
+            if (placed[i]) IUnknown_Release((IUnknown *)placed[i]);
+    }
     if (large && views[0]->static_upload_watch && !getenv("XS_AUDIT_STATIC_PRIVATE_WATCH")
             && !getenv("XS_AUDIT_TYPED_UPLOAD"))
         EXPECT(refreshed_pages);
@@ -455,6 +515,7 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)device);
     CloseHandle(finished);
     VirtualFree(data, 0, MEM_RELEASE);
+    if (pool) VirtualFree(pool, 0, MEM_RELEASE);
     printf("Fenced GPU readback matched both overlapping typed views on all %u submissions\n", submissions);
     return 0;
 }

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import struct
 import tempfile
 import time
 
@@ -127,12 +128,18 @@ def passes(root, lines, wait=False):
     while pending:
         for path, (event, fields) in list(pending.items()):
             try:
+                size = int(fields["size"])
                 with path.open("rb") as stream:
                     line = stream.readline(1024)
                     meta = json.loads(line)
+                    if fields["role"] == "args" and 0 < size <= 32 and size % 4 == 0:
+                        payload = stream.read(size)
+                        if len(payload) != size:
+                            raise ValueError()
+                        meta["words"] = list(struct.unpack(f"<{size // 4}I", payload))
                 if (meta["version"] != 1 or meta["event"] != event or meta["role"] != fields["role"]
                         or meta["table"] != int(fields["table"]) or meta["slot"] != int(fields["slot"])
-                        or meta["size"] != int(fields["size"]) or not line.endswith(b"\n")
+                        or meta["size"] != size or not line.endswith(b"\n")
                         or path.stat().st_size != len(line) + meta["size"]):
                     raise ValueError()
             except FileNotFoundError:
@@ -206,6 +213,7 @@ def save(root, first, lines, scenes, cache):
 def index(root, parent, cache=None):
     cache = cache or root.parent.parent / "sc"
     scenes = {}
+    writing = {}
     first = None
     lines = []
     pending = ""
@@ -222,6 +230,16 @@ def index(root, parent, cache=None):
                 continue
             line = pending + line
             pending = ""
+            # The worker writes each pair in order. A later request can
+            # already be recording when the older files reach disk.
+            if writing and "DUMP_" in line and (match := re.search(r"\bDUMP_(FILE|TARGETS) f=(\d+)\b", line)):
+                frame = int(match[2])
+                owner = frame if frame in writing else frame - 1
+                if owner in writing:
+                    writing[owner].append(line)
+                    if frame == owner + 1 and match[1] == "TARGETS":
+                        save(root, owner, writing.pop(owner), scenes, cache)
+                    continue
             if "DUMP_TRIGGER at frame " in line and (match := re.search(r"DUMP_TRIGGER at frame (\d+)", line)):
                 if first is not None:
                     save(root, first, lines, scenes, cache)
@@ -230,9 +248,14 @@ def index(root, parent, cache=None):
                 continue
             if any(key in line for key in ("CAPTURE", "DUMP_", "FRAME_T ", "err:", "PSO_", "HELD_TOO_LONG")):
                 lines.append(line)
-            if f"DUMP_TARGETS f={first + 1}:" in line:
+            if line.rstrip().endswith(f"DUMP_QUEUED f={first + 1}"):
+                writing[first] = lines
+                first, lines = None, []
+            elif f"DUMP_TARGETS f={first + 1}:" in line:
                 save(root, first, lines, scenes, cache)
                 first, lines = None, []
+        for owner, group in writing.items():
+            save(root, owner, group, scenes, cache)
         if first is not None:
             save(root, first, lines, scenes, cache)
 

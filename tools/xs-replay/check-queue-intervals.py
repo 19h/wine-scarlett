@@ -61,6 +61,80 @@ def report(log):
 
 
 class TimingTests(unittest.TestCase):
+    def test_device_samples(self):
+        # A quiet queue misses a clock offset change observed on its peer.
+        mid = calibration("a", 400).replace(str(cpu(400)), str(cpu(401)))
+        log = trace().replace(calibration("a", 1100), mid + calibration("a", 1100))
+        log = log.replace(f"cpu={cpu(10)} ", f"cpu={cpu(45) + 200} ")
+        shared = log.replace("ticks=2", "ticks=2 device=aa")
+        separate = "".join(line.replace("device=aa", "device=bb") if "q=b " in line else line
+                           for line in shared.splitlines(True))
+        self.assertEqual(report(shared)["queue_overlap"]["max_early_start_us"], 0)
+        for bad in (log, separate, shared.replace(str(cpu(45) + 200), str(cpu(46)))):
+            with self.assertRaisesRegex(ValueError, "precedes enqueue"):
+                report(bad)
+        for bad in ("", " device=ff", " device=0", " device=z"):
+            with self.assertRaises(ValueError):
+                report(shared.replace(" device=aa", bad, 1))
+
+    def test_device_bounds(self):
+        def check(log, error):
+            with self.assertRaisesRegex(ValueError, error):
+                report(log.replace("ticks=2", "ticks=2 device=aa"))
+
+        end = calibration("b", 1100)
+        check(trace().replace(end, calibration("b", 55)), "Uncalibrated")
+        check(trace().replace(end, ""), "Missing calibration")
+        check(trace().replace(end, calibration("b", -110)), "Nonmonotonic")
+        different = "".join(line.replace("ns=1.", "ns=2.") if "q=b " in line else line
+                            for line in trace().splitlines(True))
+        check(different, "Inconsistent device")
+        early = calibration("b", 401).replace(str(cpu(401)), str(cpu(399)))
+        mixed = trace().replace(end, early + end)
+        check(mixed.replace(calibration("a", 1100), calibration("a", 400) + calibration("a", 1100)),
+              "Ambiguous device")
+
+    def test_driver_return(self):
+        # Two queues enter the driver concurrently. One call outlasts
+        # all GPU and pending work, including work from the other queue.
+        def append(log, times):
+            returns = iter(times)
+            return "".join(line.rstrip() + f" returned={cpu(next(returns))}\n"
+                           if line.startswith("VKSPAN ") else line for line in log.splitlines(True))
+
+        for log in (trace(), tagged_trace()):
+            calls = append(log, (30, 48, 72, 55, 1026, 1026))
+            before = report(log)["queue_overlap"]["all"]
+            after = report(calls)["queue_overlap"]["all"]
+            self.assertEqual(after.pop("submit_ms"), dict(total=7.2, timed=4.9, pending_only=1.6, uncovered=0.7))
+            self.assertEqual(after, before)
+            with self.assertRaisesRegex(ValueError, "return coverage"):
+                report(calls.replace(f" returned={cpu(72)}", ""))
+            for bad in (31, -11):
+                with self.assertRaisesRegex(ValueError, "overlapping"):
+                    report(calls.replace(f" returned={cpu(30)}", f" returned={cpu(bad)}"))
+
+    def test_present(self):
+        first = (f"PRESENT_QPC f=1 begin={cpu(0)} pump={cpu(10)},{cpu(25)},{cpu(55)}"
+                 f" swap={cpu(58)},{cpu(75)} limit={cpu(75)},{cpu(100)} end={cpu(105)}\n")
+        rest = "".join(f"PRESENT_QPC f={i} begin={cpu(i * 100)} pump=0,0,0"
+                       f" swap=0,0 limit=0,0 end={cpu(i * 100 + 5)}\n" for i in range(2, 11))
+        old = report(trace())["queue_overlap"]["all"]
+        row = report(trace() + first + rest)["queue_overlap"]["all"]
+        present = row.pop("present_ms")
+        self.assertEqual(row, old)
+        self.assertEqual(present["call"], dict(total=15, timed=4.9, uncovered=8.5, uncovered_upload=4))
+        self.assertEqual(present["submit_lock"], dict(total=1.5, timed=1, uncovered=0, uncovered_upload=0))
+        self.assertEqual(present["drain"], dict(total=3, timed=1.9, uncovered=0, uncovered_upload=0))
+        self.assertEqual(present["swap"], dict(total=1.7, timed=0.7, uncovered=1, uncovered_upload=1))
+        self.assertEqual(present["inflight"], dict(total=2.5, timed=0, uncovered=2.5, uncovered_upload=2.5))
+        for bad in ("", first + first, first.replace("f=1 ", "f=3 "), first.replace("limit=", "late="),
+                    first.replace(str(cpu(25)), "0"), first.replace(str(cpu(25)), str(cpu(56))),
+                    first.replace(str(cpu(55)), str(cpu(59))), first.replace(str(cpu(105)), str(cpu(121))),
+                    first.replace(str(cpu(105)), str(cpu(99)))):
+            with self.assertRaisesRegex(ValueError, "PresentX"):
+                report(trace() + bad + rest)
+
     def test_deadlines(self):
         records = [(i * 454545, (i + 1) * 454545, 10000000) for i in range(22)]
         a, b, hz = records[-1]
@@ -97,6 +171,7 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(q["all"]["late_without_uncovered_upload"], 0)
         first = q["slowest_percent"]
         self.assertEqual(first["timed_ms"], 49)
+        self.assertEqual(first["timed_over_budget"], 0)
         self.assertEqual(first["pending_only_ms"], 16)
         self.assertEqual(first["uncovered_upload_ms"], 55)
         self.assertEqual(first["uncovered_phases_ms"], {"ww_desc": 11, "up_tex": 24})
@@ -105,6 +180,7 @@ class TimingTests(unittest.TestCase):
         q = report(tagged_trace())["queue_overlap"]
         self.assertEqual(q["slowest_percent"]["tagged_uploads"], {
             "prefix_ms": 23, "prefix_only_ms": 16, "other_timed_ms": 33,
+            "other_timed_over_budget": 0,
             "late_without_uncovered_and_prefix_only": 0})
         self.assertEqual(q["all"]["tagged_uploads"]["prefix_only_ms"], 1.6)
         # With less CPU exposure the first frame misses its 100 ms
@@ -114,6 +190,23 @@ class TimingTests(unittest.TestCase):
         first = report(log)["queue_overlap"]["slowest_percent"]
         self.assertEqual(first["late_without_uncovered_upload"], 1)
         self.assertEqual(first["tagged_uploads"]["late_without_uncovered_and_prefix_only"], 0)
+
+    def test_timed_budget(self):
+        # A one ms extension gives 50 ms of coverage, including 16 ms
+        # exclusive to leading uploads. The two queues overlap for 7 ms.
+        def counts(extra_us, fps):
+            end = GPU + 21_000_000 + extra_us * 1000
+            log = tagged_trace().replace(f"end={GPU + 20_000_000} ", f"end={end} ")
+            queues = QueueTrace()
+            records, _ = budget["read"](queues.observe(log.encode().splitlines(True)), 1, 10, None)
+            row = queues.report(records, fps, budget["overlap"], {"first": [0]})["first"]
+            return (row["timed_over_budget"], row["tagged_uploads"]["other_timed_over_budget"],
+                    row["tagged_uploads"]["late_without_uncovered_and_prefix_only"])
+
+        self.assertEqual(counts(0, 20), (0, 0, 0))
+        self.assertEqual(counts(1, 20), (1, 0, 0))
+        self.assertEqual(counts(0, 21), (1, 0, 1))
+        self.assertEqual(counts(0, 30), (1, 1, 1))
 
     def test_deadline_excess(self):
         # The first frame is 20 ms late. The 5 ms in the next frame and the

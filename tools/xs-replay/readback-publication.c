@@ -102,6 +102,55 @@ static int test(DWORD flags)
     return 0;
 }
 
+/* Packed rows may use streaming stores. Exercise the size and alignment
+ * boundaries, including an unaligned source and watched destinations. */
+static int test_packed(DWORD flags)
+{
+    static const unsigned int sizes[] = {32767, 32768, 32769, 32896, 262144};
+    enum { PAGE = 4096, SIZE = 262144 };
+    struct gameos_readback copy = {0};
+    BYTE *base, *dst, *src;
+    unsigned int i, j;
+
+    CHECK((base = VirtualAlloc(NULL, SIZE + 2 * PAGE, MEM_RESERVE | MEM_COMMIT | flags, PAGE_READWRITE)));
+    CHECK((src = VirtualAlloc(NULL, SIZE + PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    for (i = 0; i < SIZE + PAGE; ++i) src[i] = (BYTE)((i * 17) ^ (i >> 6));
+    for (i = 0; i < ARRAYSIZE(sizes); ++i)
+    {
+        for (j = 0; j < 3; ++j)
+        {
+            unsigned int size = sizes[i];
+            unsigned int offset = j == 2 ? 1 : 0;
+
+            dst = base + PAGE + offset;
+            memset(base, 0xcb, SIZE + 2 * PAGE);
+            copy.address = (UINT_PTR)dst;
+            copy.source = (UINT_PTR)(src + j);
+            copy.rows = 1;
+            copy.pitch = copy.row_bytes = size;
+            CHECK(capture(&copy));
+            if (flags) CHECK(!ResetWriteWatch(base, SIZE + 2 * PAGE));
+            CHECK(!publish(&copy));
+            CHECK(!memcmp(dst, src + j, size));
+            CHECK(dst[-1] == 0xcb && dst[size] == 0xcb);
+            if (flags)
+            {
+                void *dirty[SIZE / PAGE + 2];
+                ULONG_PTR count = ARRAYSIZE(dirty);
+                DWORD granularity;
+                unsigned int k;
+
+                CHECK(!GetWriteWatch(0, base, SIZE + 2 * PAGE, dirty, &count, &granularity));
+                CHECK(granularity == PAGE && count == (size + offset + PAGE - 1) / PAGE);
+                for (k = 0; k < count; ++k) CHECK(dirty[k] == base + (k + 1) * PAGE);
+            }
+        }
+    }
+    CHECK(VirtualFree(src, 0, MEM_RELEASE));
+    CHECK(VirtualFree(base, 0, MEM_RELEASE));
+    return 0;
+}
+
 /* Start one page before a region boundary. A four MiB copy then touches
  * three consecutive layout regions. No single region can prove it current. */
 static int test_unaligned(DWORD flags)
@@ -156,6 +205,8 @@ int main(void)
     CHECK(call);
     CHECK(!test(0));
     CHECK(!test(MEM_WRITE_WATCH));
+    CHECK(!test_packed(0));
+    CHECK(!test_packed(MEM_WRITE_WATCH));
     CHECK(!test_unaligned(0));
     CHECK(!test_unaligned(MEM_WRITE_WATCH));
     puts("readback publication passed");

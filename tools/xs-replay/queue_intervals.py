@@ -4,10 +4,13 @@ from collections import defaultdict
 from math import ceil, isfinite
 import re
 
-CAL = re.compile(rb"VKCAL q=([\da-fA-F]+) clock=\d+ cpu=(\d+) freq=(\d+) gpu=(\d+) ns=([\d.]+) err=(\d+) ticks=(\d+)")
+CAL = re.compile(rb"VKCAL q=([\da-fA-F]+) clock=\d+ cpu=(\d+) freq=(\d+) gpu=(\d+) ns=([\d.]+) err=(\d+) ticks=(\d+)"
+                 rb"(?: device=([\da-fA-F]+))?")
 SPAN = re.compile(rb"VKSPAN q=([\da-fA-F]+) seq=(\d+) cpu=(\d+) begin=(\d+) end=(\d+) n=(\d+) wait=\d+ signal=\d+"
-                  rb"(?: up=(\d+) prefix=(\d+) extra=(\d+))?")
+                  rb"(?: up=(\d+) prefix=(\d+) extra=(\d+))?(?: returned=(\d+))?")
 ZONE = re.compile(rb"\bCPUZONE XS_FT_(\w+) (\d+) (\d+)\b")
+PRESENT = re.compile(rb"\bPRESENT_QPC f=(\d+) begin=(\d+) pump=(\d+),(\d+),(\d+)"
+                     rb" swap=(\d+),(\d+) limit=(\d+),(\d+) end=(\d+)\b")
 WINE = re.compile(rb"(\d+)\.\d{3}:[\da-fA-F]+:(?:warn|fixme|trace|err):")
 OTHER = re.compile(rb"vkd3d:[\da-fA-F]+:(?:warn|fixme|trace|err):vkd3d:|WAIT_EDGE "
                    rb"|Warning: program compiled against libxml \d+ using older \d+\r?$")
@@ -41,8 +44,12 @@ def intersection(left, right):
 class QueueTrace:
     def __init__(self):
         self.clocks = defaultdict(list)
+        self.devices = {}
         self.submissions = defaultdict(list)
+        self.submit_calls = defaultdict(list)
+        self.has_returns = None
         self.zones = defaultdict(list)
+        self.presents = []
         self.rejoined = 0
         self.tagged = None
 
@@ -52,6 +59,20 @@ class QueueTrace:
         second = None
         for line in lines:
             yield line
+            if b"PRESENT_QPC " in line:
+                match = PRESENT.search(line)
+                if not match:
+                    raise ValueError("Malformed PresentX timestamp")
+                frame, begin, wait, lock, pump, swap, done, limit, ready, end = map(int, match.groups())
+                last = begin
+                for section in ((wait, lock, pump), (swap, done), (limit, ready)):
+                    if any(section):
+                        if not all(section) or last > section[0] or tuple(sorted(section)) != section:
+                            raise ValueError("Invalid PresentX section")
+                        last = section[-1]
+                if end < last:
+                    raise ValueError("Reversed PresentX interval")
+                self.presents.append((frame, begin, end, wait, lock, pump, swap, done, limit, ready))
             if b"CPUZONE XS_FT_" in line:
                 match = ZONE.search(line)
                 if not match or int(match[2]) > int(match[3]):
@@ -99,6 +120,9 @@ class QueueTrace:
         if row.startswith(b"VKSPAN_SKIP"):
             raise ValueError("Missing GPU timing slot")
         if (m := CAL.fullmatch(row)):
+            device = int(m[8], 16) if m[8] else None
+            if device == 0 or self.devices.setdefault(m[1], device) != device:
+                raise ValueError("Invalid or changing calibration device")
             self.clocks[m[1]].append((int(m[2]), int(m[3]), int(m[4]), float(m[5]), int(m[6]), int(m[7])))
         elif (m := SPAN.fullmatch(row)):
             tagged = m[7] is not None
@@ -106,9 +130,19 @@ class QueueTrace:
                 raise ValueError("Inconsistent upload marker coverage")
             self.tagged = tagged
             seq, sent, begin, end, count = map(int, m.groups()[1:6])
+            has_return = m[10] is not None
+            if self.has_returns is not None and has_return != self.has_returns:
+                raise ValueError("Inconsistent submit return coverage")
+            self.has_returns = has_return
+            if has_return:
+                returned = int(m[10])
+                calls = self.submit_calls[m[1]]
+                if returned < sent or (calls and sent < calls[-1][1]):
+                    raise ValueError("Reversed or overlapping calls on one queue")
+                calls.append((sent, returned))
             boundary = None
             if tagged:
-                up, prefix, extra = map(int, m.groups()[6:])
+                up, prefix, extra = map(int, m.groups()[6:9])
                 if extra or prefix > count or (not prefix and up) or (prefix and not begin <= up <= end):
                     raise ValueError("Invalid or noncontiguous upload prefix")
                 if prefix and prefix == count and up != end:
@@ -118,6 +152,42 @@ class QueueTrace:
         elif row.startswith((b"VKSPAN", b"VKCAL")):
             raise ValueError("Malformed queue record")
 
+    def calibrations(self, hz):
+        """Use denser device samples inside each queue's own measured range."""
+        pools = defaultdict(list)
+        periods = {}
+        for queue, anchors in self.clocks.items():
+            if len(anchors) < 2:
+                raise ValueError("Missing calibration pair")
+            cpu, rate, gpu, ns, _, _ = zip(*anchors)
+            if set(rate) != {hz} or len(set(ns)) != 1 or not isfinite(ns[0]) or ns[0] <= 0:
+                raise ValueError("Inconsistent clock rates")
+            if any(a >= b for clock in (cpu, gpu) for a, b in zip(clock, clock[1:])):
+                raise ValueError("Nonmonotonic clock calibration")
+            device = self.devices.get(queue)
+            if device is not None:
+                if periods.setdefault(device, ns[0]) != ns[0]:
+                    raise ValueError("Inconsistent device clock rates")
+                pools[device].extend(anchors)
+
+        result = self.clocks.copy()
+        for pool in pools.values():
+            pool.sort(key=lambda row: row[2])
+        for queue, device in self.devices.items():
+            if device is None or queue not in self.clocks:
+                continue
+            own = self.clocks[queue]
+            if len(own) == len(pools[device]):
+                continue
+            # Keep both endpoints and every intermediate sample. Reject
+            # ambiguous ordering even when each queue alone is monotonic.
+            inner = [a for a in pools[device] if own[0][2] < a[2] < own[-1][2]]
+            samples = [own[0], *inner, own[-1]]
+            if any(a[0] >= b[0] or a[2] >= b[2] for a, b in zip(samples, samples[1:])):
+                raise ValueError("Ambiguous device clock calibration")
+            result[queue] = samples
+        return result
+
     def intervals(self, records, misses=None):
         first, last, hz = records[0][0], records[-1][1], records[0][2]
         if not hz or not self.submissions or self.submissions.keys() != self.clocks.keys():
@@ -126,13 +196,9 @@ class QueueTrace:
         self.prefixes, self.bodies = [], []
         ends = [r[1] for r in records] if misses is not None else None
         self.max_bracket = self.max_early = self.max_drift = 0
+        clocks = self.calibrations(hz)
         for queue, rows in self.submissions.items():
-            anchors = self.clocks[queue]
-            cpu, rate, gpu, ns, error, width = zip(*anchors)
-            if len(cpu) < 2 or set(rate) != {hz} or len(set(ns)) != 1 or not isfinite(ns[0]) or ns[0] <= 0:
-                raise ValueError("Missing calibration pair or inconsistent clock rates")
-            if any(a >= b for clock in (cpu, gpu) for a, b in zip(clock, clock[1:])):
-                raise ValueError("Nonmonotonic clock calibration")
+            cpu, _, gpu, ns, error, width = zip(*clocks[queue])
             uncertainty = [w * 5e5 / hz + e / 1000 for w, e in zip(width, error)]
             self.max_bracket = max(self.max_bracket, max(uncertainty))
             for i in range(len(cpu) - 1):
@@ -191,6 +257,31 @@ class QueueTrace:
             raise ValueError("Incomplete queue coverage")
         return merged(timed), merged(pending)
 
+    def present_sections(self, records):
+        """Require one complete PresentX call in each single-frame QPC interval."""
+        spans = {name: [] for name in ("call", "submit_lock", "drain", "swap", "inflight")}
+        ends = [r[1] for r in records]
+        previous = None
+        for frame, begin, end, wait, lock, pump, swap, done, limit, ready in self.presents:
+            if begin >= ends[-1] or end < records[0][0]:
+                continue
+            i = len(spans["call"])
+            if i >= len(ends) or begin < records[i][0] or end > ends[i] or (
+                    previous is not None and frame != previous + 1):
+                raise ValueError("Misaligned PresentX timestamp")
+            previous = frame
+            spans["call"].append((begin, end))
+            if wait:
+                spans["submit_lock"].append((wait, lock))
+                spans["drain"].append((lock, pump))
+            if swap:
+                spans["swap"].append((swap, done))
+            if limit:
+                spans["inflight"].append((limit, ready))
+        if len(spans["call"]) != len(records):
+            raise ValueError("Missing PresentX timestamp")
+        return spans
+
     def report(self, records, fps, overlap, cohorts, misses=None):
         timed, pending = self.intervals(records, misses)
         begin, end, rate = records[0][0], records[-1][1], records[0][2]
@@ -206,6 +297,19 @@ class QueueTrace:
         if cursor < end:
             gaps.append((cursor, end))
         exposed = list(intersection(gaps, uploads))
+        if self.has_returns:
+            calls = merged(pair for queue in self.submit_calls.values() for pair in queue)
+            submit = overlap(records, calls)
+            submit_timed = overlap(records, intersection(calls, timed))
+            submit_gap = overlap(records, intersection(calls, gaps))
+            submit_pending = [s - t - g for s, t, g in zip(submit, submit_timed, submit_gap)]
+        present = {}
+        if self.presents:
+            for name, spans in self.present_sections(records).items():
+                present[name] = dict(total=overlap(records, spans),
+                                     timed=overlap(records, intersection(spans, timed)),
+                                     uncovered=overlap(records, intersection(spans, gaps)),
+                                     uncovered_upload=overlap(records, intersection(spans, exposed)))
         zones = {name.decode().lower(): merged(self.zones[name]) for name in PHASES if self.zones[name]}
         phases = {name: overlap(records, intersection(exposed, spans)) for name, spans in zones.items()}
         labelled = merged(span for spans in zones.values() for span in spans)
@@ -230,6 +334,8 @@ class QueueTrace:
 
         if misses is not None:
             for i, row in misses.items():
+                if self.has_returns:
+                    row["pending_only_in_submit_ms"] = round(submit_pending[i] * 1000 / rate, 4)
                 for name, values in (("timed", gpu), ("pending_only", waiting),
                                      ("uncovered_upload", uncovered), ("uncovered_other", other)):
                     row[name + "_ms"] = round(values[i] * 1000 / rate, 4)
@@ -249,6 +355,7 @@ class QueueTrace:
             deadline = {"total": excess_ms(wall), "uncovered_upload": excess_ms(uncovered),
                         "uncovered_phases": dict(sorted(limits.items(), key=lambda item: -item[1]))}
             result = {"count": len(indices), "timed_ms": mean(gpu), "deadline_excess_ms": deadline,
+                      "timed_over_budget": sum(gpu[i] * fps > rate for i in indices),
                       "pending_only_ms": mean(waiting), "upload_zone_ms": mean(upload_time),
                       "uncovered_upload_ms": mean(uncovered), "uncovered_other_ms": mean(other),
                       "uncovered_phases_ms": {name: mean(values) for name, values in phases.items()},
@@ -257,8 +364,15 @@ class QueueTrace:
                 deadline["uncovered_and_prefix_only"] = excess_ms(combined)
                 result["tagged_uploads"] = {
                     "prefix_ms": mean(prefix), "prefix_only_ms": mean(exclusive), "other_timed_ms": mean(body),
+                    "other_timed_over_budget": sum(body[i] * fps > rate for i in indices),
                     "late_without_uncovered_and_prefix_only": sum(
                         (wall[i] - combined[i]) * fps > rate for i in indices)}
+            if self.has_returns:
+                result["submit_ms"] = dict(total=mean(submit), timed=mean(submit_timed),
+                                           pending_only=mean(submit_pending), uncovered=mean(submit_gap))
+            if present:
+                result["present_ms"] = {name: {key: mean(values) for key, values in measures.items()}
+                                        for name, measures in present.items()}
             return result
 
         return {"queues": len(self.clocks), "rejoined": self.rejoined,

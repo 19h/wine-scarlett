@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "vkd3d.h"
+#ifdef TEST_XS_BARRIERS
+#include "d3d12_xs_private.h"
+#endif
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d failed: %s\n", __LINE__, #expr); return 1; } } while (0)
 static PFN_vkGetInstanceProcAddr get_instance_proc;
@@ -21,7 +24,7 @@ struct dependency
 {
     VkPipelineStageFlags src, dst;
     VkAccessFlags before, after;
-    unsigned int count;
+    unsigned int count, indirect, indirect_read, legacy_read;
 };
 static struct dependency dep;
 static BOOL recording;
@@ -41,6 +44,22 @@ static void WINAPI barrier(VkCommandBuffer buf, VkPipelineStageFlags src, VkPipe
         {
             dep.before |= m[i].srcAccessMask;
             dep.after |= m[i].dstAccessMask;
+            if ((dst & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                    && (m[i].srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT)
+                    && (m[i].dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT))
+                ++dep.indirect;
+            if ((src & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                    && (dst & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                    && !m[i].srcAccessMask && (m[i].dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT))
+                ++dep.indirect_read;
+        }
+        for (i = 0; i < nb; ++i)
+        {
+            if ((src & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                    && (dst & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                    && (b[i].srcAccessMask & VK_ACCESS_SHADER_READ_BIT)
+                    && (b[i].dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT))
+                ++dep.legacy_read;
         }
         for (i = 0; i < ni; ++i)
         {
@@ -103,6 +122,132 @@ static HRESULT record(ID3D12GraphicsCommandList *list, UINT32 src, UINT32 dst, U
     return hr;
 }
 
+#ifdef TEST_XS_BARRIERS
+#define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
+#define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
+
+/* Use the instrumented list for the barrier calls only. The unrelated
+ * transfer forces a legacy barrier and then drains the deferred XS call. */
+static int check_xs_barriers(ID3D12Device *host, ID3D12GraphicsCommandList *list, ID3D12Resource **buffer)
+{
+    typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
+    typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+    typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+    typedef void (WINAPI *barrier_fn)(void *, UINT, const D3D12_BARRIER_GROUP *);
+    typedef UINT (WINAPI *legacy_fn)(void *, UINT, const D3D12_RESOURCE_BARRIER *);
+    const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    struct xs_resource other = {.desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 4096,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR}};
+    D3D12_RESOURCE_BARRIER legacy[2] = {
+            {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV},
+            {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    .Transition = {(ID3D12Resource *)&other, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE}}};
+    D3D12_GLOBAL_BARRIER g = {D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT};
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1, {.pGlobalBarriers = &g}};
+    D3D12_BUFFER_BARRIER bb = {D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            (ID3D12Resource *)&other, 0, ~(UINT64)0};
+    D3D12_BARRIER_GROUP buffers = {D3D12_BARRIER_TYPE_BUFFER, 1, {.pBufferBarriers = &bb}};
+    const char *defer = getenv("XS_DEFER_BARRIERS"), *merge = getenv("XS_BARRIER_COALESCE");
+    ID3D12GraphicsCommandList6 *orig;
+    struct xs_cmd_alloc *alloc;
+    struct xs_cmd_list *cl;
+    struct xs_device *d;
+    device_fn create;
+    HMODULE dll;
+    int errors = 0;
+
+    CHECK((dll = LoadLibraryA("d3d12_xs.dll")));
+    CHECK((create = (void *)GetProcAddress(dll, "D3D12XboxCreateDevice")));
+    CHECK(SUCCEEDED(create(NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&d)));
+    CHECK(SUCCEEDED(METHOD(d, 9, allocator_fn)(d, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&alloc)));
+    CHECK(SUCCEEDED(METHOD(d, 12, list_fn)(d, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&cl)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(host, &heap, 0, &other.desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)buffer)));
+    other.host_res = *buffer;
+    orig = cl->host_cl;
+    cl->host_cl = (ID3D12GraphicsCommandList6 *)list;
+    METHOD(cl, 26, legacy_fn)(cl, 2, legacy);
+    memset(&dep, 0, sizeof(dep));
+    recording = TRUE;
+    METHOD(cl, 146, barrier_fn)(cl, 1, &group);
+    legacy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    legacy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    METHOD(cl, 26, legacy_fn)(cl, 1, legacy + 1);
+    recording = FALSE;
+    printf("xs-legacy-to-indirect %u %s\n", dep.indirect, dep.indirect == 1 ? "pass" : "FAIL");
+    errors += dep.indirect != 1;
+
+    /* A preceding list may have made the writes visible only to compute.
+     * Exercise both entry points with an unrelated legacy call to drain deferred work. */
+    g.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    legacy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    legacy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    memset(&dep, 0, sizeof(dep));
+    recording = TRUE;
+    METHOD(cl, 146, barrier_fn)(cl, 1, &group);
+    METHOD(cl, 26, legacy_fn)(cl, 1, legacy + 1);
+    recording = FALSE;
+    printf("xs-global-read-indirect %u %s\n", dep.indirect_read, dep.indirect_read == 1 ? "pass" : "FAIL");
+    errors += dep.indirect_read != 1;
+
+    legacy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    legacy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    memset(&dep, 0, sizeof(dep));
+    recording = TRUE;
+    METHOD(cl, 146, barrier_fn)(cl, 1, &buffers);
+    METHOD(cl, 26, legacy_fn)(cl, 1, legacy + 1);
+    recording = FALSE;
+    printf("xs-buffer-read-indirect %u %s\n", dep.indirect_read, dep.indirect_read == 1 ? "pass" : "FAIL");
+    errors += dep.indirect_read != 1;
+    g.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+    legacy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    legacy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    METHOD(cl, 26, legacy_fn)(cl, 1, legacy + 1);
+    legacy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    legacy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    memset(&dep, 0, sizeof(dep));
+    recording = TRUE;
+    METHOD(cl, 26, legacy_fn)(cl, 1, legacy + 1);
+    recording = FALSE;
+    printf("xs-legacy-read-indirect %u %s\n", dep.legacy_read, dep.legacy_read == 1 ? "pass" : "FAIL");
+    errors += dep.legacy_read != 1;
+
+    /* With immediate calls, two independent dependencies must not suppress
+     * the first cross-stage dependency. Only its duplicate can be skipped. */
+    if (defer && defer[0] == '0')
+    {
+        unsigned int expected = merge && merge[0] == '0' ? 4 : 3;
+
+        memset(&dep, 0, sizeof(dep));
+        recording = TRUE;
+        g.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        g.SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        METHOD(cl, 146, barrier_fn)(cl, 1, &group);
+        g.SyncBefore = g.SyncAfter = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        METHOD(cl, 146, barrier_fn)(cl, 1, &group);
+        g.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        METHOD(cl, 146, barrier_fn)(cl, 1, &group);
+        METHOD(cl, 146, barrier_fn)(cl, 1, &group);
+        recording = FALSE;
+        printf("xs-uav-pairs %u %x->%x\n", dep.count, dep.src, dep.dst);
+        errors += dep.count != expected || dep.src != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                || dep.dst != VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    }
+    cl->host_cl = orig;
+    IUnknown_Release((IUnknown *)cl);
+    IUnknown_Release((IUnknown *)alloc);
+    IUnknown_Release((IUnknown *)d);
+    return errors;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const struct vkd3d_application_info app = {.type = VKD3D_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -126,7 +271,7 @@ int main(int argc, char **argv)
     const unsigned int as_read = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
     const unsigned int as_write = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
     D3D12_RESOURCE_DESC color = desc;
-    ID3D12Resource *ds;
+    ID3D12Resource *ds, *buffer = NULL;
     struct vkd3d_enhanced_image_barrier im = {0};
     ID3D12CommandAllocator *allocator;
     ID3D12GraphicsCommandList *list;
@@ -134,9 +279,9 @@ int main(int argc, char **argv)
     HMODULE backend, vulkan;
     PFN_vkd3d_create_device create;
     unsigned int errors = 0;
-    BOOL clamp = argc == 2 && !strcmp(argv[1], "--clamp");
+    BOOL compute_indirect = argc == 2 && (!strcmp(argv[1], "--clamp") || !strcmp(argv[1], "--domain"));
 
-    CHECK(argc == 1 || clamp);
+    CHECK(argc == 1 || compute_indirect);
     CHECK((backend = LoadLibraryA("wined3d.dll")) && (vulkan = LoadLibraryA("vulkan-1.dll")));
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));
     CHECK((enhanced = (void *)GetProcAddress(backend, "vkd3d_enhanced_barrier")));
@@ -154,14 +299,47 @@ int main(int argc, char **argv)
             uav, indirect, NULL)));
     errors += verify("indirect", (dep.dst & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
             && (dep.after & VK_ACCESS_INDIRECT_COMMAND_READ_BIT)
-            && !!(dep.dst & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) == clamp
-            && !!(dep.after & VK_ACCESS_SHADER_READ_BIT) == clamp
+            && !!(dep.dst & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) == compute_indirect
+            && !!(dep.after & VK_ACCESS_SHADER_READ_BIT) == compute_indirect
             && (!(dep.dst & VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT)
             || (dep.after & VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT)));
+
+    CHECK(SUCCEEDED(record(list, compute, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, indirect, NULL)));
+    errors += verify("read-indirect", dep.indirect_read == 1
+            && !!(dep.after & VK_ACCESS_SHADER_READ_BIT) == compute_indirect);
+
+    CHECK(SUCCEEDED(record(list, compute, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE, NULL)));
+    errors += verify("read-copy", dep.src == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            && dep.dst == VK_PIPELINE_STAGE_TRANSFER_BIT && !dep.before && dep.after == VK_ACCESS_TRANSFER_READ_BIT);
+
+    CHECK(SUCCEEDED(record(list, compute, D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, indirect | D3D12_BARRIER_ACCESS_COPY_DEST, NULL)));
+    errors += verify("read-indirect-and-reuse", dep.indirect_read == 1
+            && (dep.dst & VK_PIPELINE_STAGE_TRANSFER_BIT) && !(dep.after & VK_ACCESS_TRANSFER_WRITE_BIT));
+
+    CHECK(SUCCEEDED(record(list, compute | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, NULL)));
+    errors += verify("read-expand", (dep.src & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+            && !(dep.src & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+            && (dep.dst & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+            && !dep.before && dep.after == VK_ACCESS_SHADER_READ_BIT);
+
+    CHECK(SUCCEEDED(record(list, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, compute, indirect, uav, NULL)));
+    errors += verify("indirect-reuse", (dep.src & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+            && !!(dep.src & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) == compute_indirect
+            && dep.dst == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && !dep.before && !dep.after);
 
     CHECK(SUCCEEDED(record(list, compute, VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY, uav, indirect, NULL)));
     errors += verify("internal-indirect", dep.dst == VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
             && dep.after == VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+
+    CHECK(SUCCEEDED(record(list, VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY, compute,
+            D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS, NULL)));
+    errors += verify("internal-reuse", dep.src == VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+            && dep.dst == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && !dep.before && !dep.after);
 
     CHECK(SUCCEEDED(record(list, clear, compute, uav, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, NULL)));
     errors += verify("clear-source", dep.src == both && (dep.before & writes) == writes
@@ -243,11 +421,15 @@ int main(int argc, char **argv)
     CHECK(SUCCEEDED(record(list, 0, 0, 0, 0, &im)));
     errors += verify_elided("same-layout-no-access");
 
+#ifdef TEST_XS_BARRIERS
+    errors += check_xs_barriers(device, list, &buffer);
+#endif
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Resource_Release(im.resource);
     ID3D12Resource_Release(ds);
+    if (buffer) ID3D12Resource_Release(buffer);
     ID3D12Device_Release(device);
     printf("enhanced barrier failures %u\n", errors);
     return !!errors;

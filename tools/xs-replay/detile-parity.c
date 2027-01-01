@@ -610,9 +610,108 @@ check_output:
     return 0;
 }
 
+/* Check the CPU upload path against individual element addresses. In
+ * particular, a worker's band may start at a nonzero tile row and may
+ * have neither the first slice nor the start of the mip mapped. */
+static int check_cpu_rows(HMODULE xg)
+{
+    static const DXGI_FORMAT formats[] = {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    static const UINT layouts[] = {0x105, 0x106, 0x109, 0x10a, 0x119};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Height = 531, .DepthOrArraySize = 2, .MipLevels = 6, .SampleDesc.Count = 1};
+    create_comp_fn create = (void *)GetProcAddress(xg, "XGCreateTextureComputer");
+    xg_copy_texture_rows_fn rows = (void *)GetProcAddress(xg, "XGWineCopyTextureRows");
+    xg_copy_texture_band_fn band = (void *)GetProcAddress(xg, "XGWineCopyTextureBand");
+    xg_get_texture_band_layout_fn bands = (void *)GetProcAddress(xg, "XGWineGetTextureBandLayout");
+    UINT f, l, w, mip, checked = 0, strips = 0;
+    UINT32 seed = 1531;
+    HRESULT hr;
+
+    if (!create || !rows || !band || !bands) return 2;
+    for (f = 0; f < ARRAYSIZE(formats); ++f)
+    for (l = 0; l < ARRAYSIZE(layouts); ++l)
+    for (w = 512; w <= 513; ++w)
+    {
+        XG_RESOURCE_LAYOUT layout;
+        const XG_PLANE_LAYOUT *p = &layout.Plane[0];
+        void *computer;
+        BYTE *tiled;
+        UINT64 i;
+
+        desc.Width = w;
+        desc.Format = formats[f];
+        desc.Layout = layouts[l];
+        CHECK(create(&desc, &computer));
+        CHECK(METHOD(computer, 2, layout_fn)(computer, &layout));
+        if (!(tiled = malloc(layout.SizeBytes))) return 2;
+        for (i = 0; i < layout.SizeBytes; ++i)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            tiled[i] = seed >> 24;
+        }
+        for (mip = 0; mip < desc.MipLevels; ++mip)
+        {
+            const XG_MIPLEVEL_LAYOUT *m = &p->MipLayout[mip];
+            UINT sub = mip + desc.MipLevels, n = m->HeightElements, bpe = p->BytesPerElement;
+            UINT x, y, pitch = m->WidthElements * bpe + 13, bytes = n * pitch + 16;
+            BYTE *actual = malloc(bytes), *expected = malloc(bytes);
+
+            if (!actual || !expected || n < 3) return 2;
+            memset(actual, 0xcd, bytes);
+            memset(expected, 0xcd, bytes);
+            for (y = 0; y < n; ++y)
+            for (x = 0; x < m->WidthElements; ++x)
+            {
+                UINT64 off = METHOD(computer, 6, texel_offset_fn)(computer, 0, mip, x, y, 1, 0, NULL);
+
+                if (off + bpe > layout.SizeBytes) return 3;
+                memcpy(expected + 3 + pitch * y + x * bpe, tiled + off, bpe);
+            }
+            CHECK(rows(computer, actual + 3, sub, tiled, pitch, n, 1, n - 1));
+            for (x = 0; x < pitch; ++x)
+                if (actual[3 + x] != 0xcd || actual[3 + pitch * (n - 1) + x] != 0xcd) goto failed;
+            CHECK(rows(computer, actual + 3, sub, tiled, pitch, n, 0, 1));
+            CHECK(rows(computer, actual + 3, sub, tiled, pitch, n, n - 1, n));
+            if (memcmp(actual, expected, bytes)) goto failed;
+            if (!m->IsMipTail)
+            {
+                UINT64 base = p->BaseOffsetBytes + p->SliceSizeBytes + m->OffsetBytes, stride;
+                UINT height, block;
+
+                CHECK(bands(computer, sub, base, m->Slice2DSizeBytes, n, &height, &block, &stride));
+                if (!height || !stride) return 3;
+                memset(actual, 0xcd, bytes);
+                for (y = 0; y < n; y += height)
+                {
+                    UINT64 off = base + (y / height) * stride;
+
+                    if (off + stride > layout.SizeBytes) return 3;
+                    CHECK(band(computer, actual + 3 + pitch * y, sub, tiled + off, off, stride,
+                            pitch, y, min(y + height, n)));
+                    ++strips;
+                }
+                if (memcmp(actual, expected, bytes)) goto failed;
+            }
+            free(actual);
+            free(expected);
+            ++checked;
+            continue;
+failed:
+            fprintf(stderr, "CPU detile mismatch format %u layout %#x width %u mip %u.\n",
+                    desc.Format, desc.Layout, w, mip);
+            return 3;
+        }
+        free(tiled);
+        METHOD(computer, 1, release_comp_fn)(computer);
+    }
+    printf("CPU detile matched %u subresources and %u bands.\n", checked, strips);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    HMODULE dll = LoadLibraryA("d3d12_xs.dll"), xg = LoadLibraryA("xg_xs.dll");
+    HMODULE dll, xg = LoadLibraryA("xg_xs.dll");
     struct xs_device *device;
     struct xs_cmd_queue *queue;
     struct xs_cmd_list *list;
@@ -631,9 +730,12 @@ int main(int argc, char **argv)
     UINT64 row_size, size;
     BYTE *tiled, *linear, *output;
     BOOL expect_gpu;
-    HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE finished;
     HRESULT hr;
 
+    if (argc == 2 && !strcmp(argv[1], "--cpu-rows")) return xg ? check_cpu_rows(xg) : 2;
+    dll = LoadLibraryA("d3d12_xs.dll");
+    finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strncmp(argv[1], "--linear-planes", 15) || !strcmp(argv[1], "--batch")
             || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips") || !strcmp(argv[1], "--raw-tail")

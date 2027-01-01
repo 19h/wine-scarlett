@@ -24,9 +24,14 @@ with tempfile.TemporaryDirectory() as tmp:
         (corpus / "blobs" / (digest + ".bin")).write_bytes(b"DXBC" + bytes.fromhex(tag))
         if i == 0:
             (profile / "sc" / (key + ".spv")).write_bytes(b"cached")
+    records[0]["variant"] = dict(kind="ordinary")
+    records[1]["variant"] = dict(kind="mesh_batch", descriptor_set=2, index_location=1,
+                                 record_dwords=16, shared_root_view=False, addresses=True, address_offset=4)
     (corpus / "manifest.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records) + '{"partial"')
     binding = dict(id=17, vs=records[0]["sha256"], gs=records[2]["sha256"])
-    (corpus / "bindings.jsonl").write_text(json.dumps(binding) + "\n")
+    # A loading worker can prepare bindings that this frame never uses.
+    idle = dict(id=16, cs=records[3]["sha256"])
+    (corpus / "bindings.jsonl").write_text(json.dumps(idle) + "\n" + json.dumps(binding) + "\n")
     for frame in (111, 112, 120, 121):
         path = root / f"rt_{frame:05d}_0001_P_1x2_f87_p8_s0.raw"
         path.write_bytes(bytes.fromhex("0000ff000000000000ff000000000000"))
@@ -52,17 +57,27 @@ DUMP_TARGETS f=121: 1 of 1
     shot = json.loads((root / "frame-111.json").read_text())
     assert len(shot["passes"]) == 1
     event = shot["passes"][0]
-    assert event["copies"] == [dict(header, file=sample.name)] and len(event["incomplete"]) == 1
+    assert event["copies"] == [dict(header, file=sample.name, words=[0x74736574])] and len(event["incomplete"]) == 1
     assert event["arguments"] == [0, 1, 16] and event["user_data"] == "ffeeddcc"
     assert event["unbound"] == [dict(role="in", table=0, slot=7, kind=2)]
     lines = (root / "title.log").read_text().splitlines()
-    sample.write_bytes(sample.read_bytes()[:-1])
+    for size in (12, 20, 32, 36, 7):
+        payload = bytes.fromhex("ffffffff0000000078563412").ljust(size, b"\0")[:size]
+        sample.write_bytes(json.dumps(dict(header, size=size)).encode() + b"\n" + payload)
+        test = [line.replace("role=args table=0 slot=0 size=4", f"role=args table=0 slot=0 size={size}") for line in lines]
+        copy, = tools["passes"](root, test)[0]["copies"]
+        if size in (12, 20, 32):
+            assert copy["words"] == [0xffffffff, 0, 0x12345678] + [0] * (size // 4 - 3)
+        else:
+            assert "words" not in copy
+    sample.write_bytes(json.dumps(header).encode() + b"\ntes")
     assert tools["passes"](root, lines)[0]["incomplete"][-1] == "Invalid " + sample.name
     sample.unlink()
     assert tools["passes"](root, lines)[0]["incomplete"][-1] == "Missing " + sample.name
     (root / "finished").touch()
     assert shot["bindings"] == [binding] and len(shot["skipped"]) == 1
     assert len(shot["shader_candidates"]) == 3 and not shot["unmatched_tags"]
+    assert [r.get("variant") for r in shot["shader_candidates"]] == [r.get("variant") for r in records[:3]]
     assert (root / shot["shader_candidates"][0]["spv"]).read_bytes() == b"cached"
     assert shot["shader_candidates"][1]["spv"] is None
     assert shot["images"] == ["frame-111.png", "frame-112.png"]
@@ -89,4 +104,28 @@ DUMP_TARGETS f=121: 1 of 1
         pass
     else:
         raise AssertionError("invalid module key accepted")
+    (root / "title.log").write_text("""DUMP_TRIGGER at frame 111
+CAPTURE_PSO f=111 id=17 stage=vs sh=deadbeef/00000000
+DUMP_QUEUED f=111
+DUMP_QUEUED f=112
+DUMP_TRIGGER at frame 120
+DUMP_FILE f=111 order=0001
+CAPTURE_PSO f=120 id=20 stage=vs sh=12345678/00000000
+DUMP_TARGETS f=111: 1 of 1
+DUMP_QUEUED f=120
+DUMP_QUEUED f=121
+DUMP_FILE f=112 order=0001
+DUMP_TARGETS f=112: 1 of 1
+DUMP_FILE f=120 order=0001
+DUMP_TARGETS f=120: 1 of 1
+""")
+    index(root, None)
+    for frame, tag, other in [(111, "deadbeef", "12345678"), (120, "12345678", "deadbeef")]:
+        log = (root / f"frame-{frame}.log").read_text()
+        assert tag in log and other not in log
+        assert f"DUMP_FILE f={frame} " in log and f"DUMP_TARGETS f={frame}:" in log
+    assert "DUMP_TARGETS f=112:" in (root / "frame-111.log").read_text()
+    assert "DUMP_FILE f=111 " not in (root / "frame-120.log").read_text()
+    assert json.loads((root / "frame-111.json").read_text())["bindings"] == [binding]
+    assert not json.loads((root / "frame-120.json").read_text())["bindings"]
 print("Capture index checks passed.")

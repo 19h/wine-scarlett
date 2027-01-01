@@ -20,7 +20,8 @@ static bool check_ssbo_access(UINT32 *words, UINT32 count)
         if ((words[i] & 0xffff) != SpvOpDecorate || words[i + 2] != SpvDecorationNonWritable) continue;
         id = words[i + 1];
         words[i + 2] = SpvDecorationCoherent;
-        ok = !xs_indirect_stage_read_only(words, bytes, XS_INDIRECT_SSBO);
+        ok = !xs_indirect_stage_read_only(words, bytes, XS_INDIRECT_SSBO)
+                && xs_indirect_stage_read_only(words, bytes, XS_INDIRECT_DOMAIN);
         words[i + 2] = SpvDecorationNonWritable;
         if (!ok) return false;
         break;
@@ -31,13 +32,17 @@ static bool check_ssbo_access(UINT32 *words, UINT32 count)
     copy[count + 1] = id;
     copy[count + 2] = id;
     bytes += 3 * sizeof(*words);
-    ok = !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_SSBO);
+    ok = !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_SSBO)
+            && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_DOMAIN);
     copy[count] = (3 << 16) | SpvOpCopyMemory;
-    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS);
+    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS)
+            && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_DOMAIN);
     copy[count] = (3 << 16) | SpvOpAtomicStore;
-    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS);
+    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS)
+            && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_DOMAIN);
     copy[count] = (3 << 16) | SpvOpImageWrite;
-    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS);
+    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS)
+            && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_DOMAIN);
     HeapFree(GetProcessHeap(), 0, copy);
     return ok;
 }

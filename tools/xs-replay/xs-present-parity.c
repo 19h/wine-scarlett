@@ -110,6 +110,7 @@ int main(int argc, char **argv)
     static const float overwrite[4] = {1, 1, 1, 1};
     const bool expect_deferred = argc == 2 && !strcmp(argv[1], "--deferred");
     const bool removed = argc == 2 && !strcmp(argv[1], "--removed");
+    const bool gated_capture = argc == 2 && !strcmp(argv[1], "--capture-gated");
     const bool expect_direct = expect_deferred || (argc == 2 && !strcmp(argv[1], "--direct"));
     const bool expect_overlap = expect_direct || (argc == 2 && !strcmp(argv[1], "--overlap"));
     const bool throughput_direct = argc == 2 && !strcmp(argv[1], "--throughput-direct");
@@ -140,7 +141,7 @@ int main(int argc, char **argv)
     HWND hwnd;
     UINT i, step, index;
 
-    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput || removed
+    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput || removed || gated_capture
             || (argc == 2 && !strcmp(argv[1], "--capture"))));
     cls.hInstance = GetModuleHandleW(NULL);
     EXPECT(RegisterClassW(&cls));
@@ -210,7 +211,7 @@ int main(int argc, char **argv)
     submitted = (ID3D12CommandList *)list;
     ID3D12CommandQueue_ExecuteCommandLists(queue->host_queue, 1, &submitted);
     if (finish(queue->host_queue, done_fence, done, 1)) return 2;
-    if (argc == 2 && !strcmp(argv[1], "--capture"))
+    if (gated_capture || (argc == 2 && !strcmp(argv[1], "--capture")))
     {
         const char *path = getenv("XS_DUMP_TRIGGER");
         HANDLE file;
@@ -225,11 +226,34 @@ int main(int argc, char **argv)
             CHECK(present(queue, sources[0]));
             EXPECT(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
             if (getenv("XS_CAPTURE_LAYER")) EXPECT(queue->capture_active);
-            CHECK(present(queue, sources[i]));
+            if (gated_capture)
+            {
+                WIN32_FIND_DATAA data;
+                char pattern[MAX_PATH];
+                HANDLE match;
+
+                /* The first captured image must stay on the GPU queue. Neither
+                 * a slow fence nor an unfinished file can hold PresentX. */
+                EXPECT(getenv("XS_DUMP_DIR") && !getenv("XS_CAPTURE_LAYER"));
+                snprintf(pattern, sizeof(pattern), "%s\\rt_%05u_*_P_*.raw", getenv("XS_DUMP_DIR"), 3 + 3 * i);
+                CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, i + 1));
+                job = (struct present_job){queue, sources[i]};
+                EXPECT((thread = CreateThread(NULL, 0, present_thread, &job, 0, NULL)));
+                observation = WaitForSingleObject(thread, 500);
+                match = FindFirstFileA(pattern, &data);
+                if (match != INVALID_HANDLE_VALUE) FindClose(match);
+                CHECK(ID3D12Fence_Signal(gate, i + 1));
+                EXPECT(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
+                CloseHandle(thread);
+                EXPECT(observation == WAIT_OBJECT_0);
+                EXPECT(match == INVALID_HANDLE_VALUE);
+            }
+            else CHECK(present(queue, sources[i]));
             EXPECT(!queue->capture_active);
             CHECK(present(queue, sources[1 - i]));
         }
-        result = finish(queue->host_queue, done_fence, done, 2);
+        /* Release while the final readback can still be outstanding. */
+        if (!gated_capture) result = finish(queue->host_queue, done_fence, done, 2);
         goto cleanup;
     }
     if (throughput)
